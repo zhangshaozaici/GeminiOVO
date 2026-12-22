@@ -56,6 +56,8 @@ When a world starts, the mod writes the live endpoint URL and token to `~/.gemin
 
 ## Checks & Tests
 
+Forge builds and checks use JDK 17. Node.js is only needed for the optional stdio bridge.
+
 ```powershell
 node --check plugin/forge-mcp-bridge.mjs
 cd forge
@@ -63,7 +65,7 @@ $env:JAVA_HOME = "C:\path\to\jdk-17"
 .\gradlew.bat --no-daemon reviewGate check
 ```
 
-See [AGENTS.md](AGENTS.md), [docs/design-boundaries.md](docs/design-boundaries.md), and [docs/README.md](docs/README.md) for engineering invariants and architecture notes.
+See [AGENTS.md](AGENTS.md) and the [player interaction architecture](<docs/00. 顶层：伙伴通用交互.md>).
 
 ## License
 

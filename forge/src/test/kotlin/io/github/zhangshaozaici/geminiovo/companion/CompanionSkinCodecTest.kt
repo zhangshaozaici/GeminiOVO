@@ -156,4 +156,61 @@ class CompanionSkinCodecTest {
         assertTrue(ImageIO.write(image, "png", out))
         return out.toByteArray()
     }
+
+    @Test
+    fun `sha256 and isSameSyncState deduplicate identical skin sync state`() {
+        val uuidA = java.util.UUID.fromString("00000000-0000-0000-0000-000000000001")
+        val uuidB = java.util.UUID.fromString("00000000-0000-0000-0000-000000000002")
+        val png1 = encodePng(64, 64) { setRGB(0, 0, 0xFF111111.toInt()) }
+        val png2 = encodePng(64, 64) { setRGB(0, 0, 0xFF222222.toInt()) }
+        val d1 = CompanionSkinCodec.sha256(png1)
+        val d2 = CompanionSkinCodec.sha256(png2)
+        val empty = CompanionSkinCodec.sha256(ByteArray(0))
+
+        assertEquals(0, empty.size)
+        assertEquals(32, d1.size)
+        assertTrue(CompanionSkinCodec.isSameSyncState(true, uuidA, "slim", 3, d1, uuidA, "slim", 3, CompanionSkinCodec.sha256(png1)))
+        assertFalse(CompanionSkinCodec.isSameSyncState(false, uuidA, "slim", 3, d1, uuidA, "slim", 3, d1))
+        assertFalse(CompanionSkinCodec.isSameSyncState(true, uuidA, "slim", 3, d1, uuidA, "slim", 4, d1))
+        assertFalse(CompanionSkinCodec.isSameSyncState(true, uuidA, "slim", 3, d1, uuidA, "default", 3, d1))
+        assertFalse(CompanionSkinCodec.isSameSyncState(true, uuidA, "slim", 3, d1, uuidB, "slim", 3, d1))
+        assertFalse(CompanionSkinCodec.isSameSyncState(true, uuidA, "slim", 3, d1, uuidA, "slim", 3, d2))
+        assertFalse(CompanionSkinCodec.isSameSyncState(true, uuidA, "slim", 3, empty, uuidA, "slim", 3, d1))
+    }
+
+    @Test
+    fun `normalizeLegacySkinPng converts 64x32 and 128x64 skins to mirrored square UV layout without mutating square skins`() {
+        val square64 = encodePng(64, 64) { setRGB(10, 10, 0xFF123456.toInt()) }
+        val sameSquare = CompanionSkinCodec.normalizeLegacySkinPng(square64)
+        assertArrayEquals(square64, sameSquare)
+
+        val legColor = 0xFFAA1122.toInt()
+        val armFrontColor = 0xFF33BB44.toInt()
+        val armOuterColor = 0xFF5566CC.toInt()
+        val legacy64 = encodePng(64, 32) {
+            setRGB(4, 20, legColor)     // right leg front top-left -> mirrors to left leg (23, 52)
+            setRGB(44, 20, armFrontColor) // right arm front top-left -> mirrors to left arm (39, 52)
+            setRGB(40, 20, armOuterColor) // right arm outer top-left -> mirrors to left arm (43, 52)
+        }
+        assertEquals("default", CompanionSkinCodec.detectModelFromPng(legacy64))
+
+        val norm64Bytes = CompanionSkinCodec.normalizeLegacySkinPng(legacy64)
+        val norm64 = ImageIO.read(norm64Bytes.inputStream())
+        assertEquals(64, norm64.width)
+        assertEquals(64, norm64.height)
+        assertEquals(legColor, norm64.getRGB(4, 20))
+        assertEquals(legColor, norm64.getRGB(23, 52))
+        assertEquals(armFrontColor, norm64.getRGB(39, 52))
+        assertEquals(armOuterColor, norm64.getRGB(43, 52))
+        assertEquals(0, norm64.getRGB(0, 32))
+
+        val legacy128 = encodePng(128, 64) {
+            setRGB(8, 40, legColor) // scaled 2x: right leg (8..15, 40..63) -> mirrors to (47, 104)
+        }
+        assertEquals("default", CompanionSkinCodec.detectModelFromPng(legacy128))
+        val norm128 = ImageIO.read(CompanionSkinCodec.normalizeLegacySkinPng(legacy128).inputStream())
+        assertEquals(128, norm128.width)
+        assertEquals(128, norm128.height)
+        assertEquals(legColor, norm128.getRGB(47, 104))
+    }
 }

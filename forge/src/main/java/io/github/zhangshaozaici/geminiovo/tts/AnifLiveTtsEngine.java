@@ -37,6 +37,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -127,6 +130,11 @@ public final class AnifLiveTtsEngine {
 
     private final Object lifecycleLock = new Object();
     private final Object queueLock = new Object();
+    private final ExecutorService lifecycleExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "GeminiOVO-TTS-Lifecycle");
+        t.setDaemon(true);
+        return t;
+    });
     private final Deque<SpeakRequest> queue = new ArrayDeque<>();
     private final AtomicLong sessionGen = new AtomicLong(0);
     private final AtomicLong cancelGen = new AtomicLong(0);
@@ -141,6 +149,8 @@ public final class AnifLiveTtsEngine {
     private volatile boolean voiceReady = false;
     private volatile String lastError = "";
     @Nullable private Process managedProcess = null;
+    @Nullable private Future<?> activeStartupFuture = null;
+    @Nullable private Future<?> pendingStopFuture = null;
     @Nullable private Thread workerThread = null;
 
     public AnifLiveTtsEngine(
@@ -232,21 +242,25 @@ public final class AnifLiveTtsEngine {
     private void startSessionWithConfig(TtsConfig cfg) {
         long myGen;
         CountDownLatch latch = new CountDownLatch(1);
+        Future<?> prevStartup;
         synchronized (lifecycleLock) {
             if (startupLatch != null) {
                 startupLatch.countDown();
             }
+            prevStartup = activeStartupFuture;
             myGen = sessionGen.incrementAndGet();
             sessionActive = true;
             starting = true;
             startupLatch = latch;
+            activeStartupFuture = lifecycleExecutor.submit(() -> runStartup(myGen, cfg, latch));
         }
-        Thread t = new Thread(() -> runStartup(myGen, cfg, latch), "GeminiOVO-TTS-Start");
-        t.setDaemon(true);
-        t.start();
+        if (prevStartup != null) {
+            prevStartup.cancel(true);
+        }
     }
 
     private void runStartup(long myGen, TtsConfig cfg, CountDownLatch latch) {
+        Thread.interrupted();
         try {
             if (!isCurrentSession(myGen)) {
                 return;
@@ -255,16 +269,17 @@ public final class AnifLiveTtsEngine {
                 if (!isCurrentSession(myGen)) {
                     return;
                 }
+                if (cfg.autoPrepareReferences() && !cfg.voiceProfile().isBlank()) {
+                    ensureVoicePrepared(cfg.voiceProfile(), null, false);
+                }
                 synchronized (lifecycleLock) {
                     if (!isCurrentSession(myGen)) {
+                        voiceReady = false;
                         return;
                     }
                     serviceHealthy = true;
                     managedByMod = false;
                     lastError = "";
-                }
-                if (cfg.autoPrepareReferences() && !cfg.voiceProfile().isBlank()) {
-                    ensureVoicePrepared(cfg.voiceProfile(), null, false);
                 }
                 return;
             }
@@ -355,17 +370,22 @@ public final class AnifLiveTtsEngine {
                     if (!isCurrentSession(myGen)) {
                         return;
                     }
-                    serviceHealthy = true;
-                    lastError = "";
                     if (cfg.autoPrepareReferences() && !cfg.voiceProfile().isBlank()) {
                         ensureVoicePrepared(cfg.voiceProfile(), null, false);
+                    }
+                    synchronized (lifecycleLock) {
+                        if (!isCurrentSession(myGen)) {
+                            voiceReady = false;
+                            return;
+                        }
+                        serviceHealthy = true;
+                        lastError = "";
                     }
                     return;
                 }
                 try {
                     Thread.sleep(1000L);
                 } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
                     return;
                 }
             }
@@ -386,6 +406,7 @@ public final class AnifLiveTtsEngine {
                     if (startupLatch == latch) {
                         startupLatch = null;
                     }
+                    activeStartupFuture = null;
                 }
             }
             latch.countDown();
@@ -511,39 +532,124 @@ public final class AnifLiveTtsEngine {
     }
 
     public void stopSession() {
-        sessionGen.incrementAndGet();
-        sessionActive = false;
+        Future<?> stopFut = stopSessionAsync();
+        if (stopFut != null && isShutdownHookThread()) {
+            awaitStopFuture(stopFut, 15_000L);
+        }
+    }
 
+    public void stopSessionBlocking(long timeoutMs) {
+        Future<?> stopFut = stopSessionAsync();
+        if (stopFut != null) {
+            awaitStopFuture(stopFut, Math.max(100L, timeoutMs));
+        }
+    }
+
+    @Nullable
+    private Future<?> stopSessionAsync() {
         boolean sendRemoteCancel;
         Process proc;
         boolean wasManaged;
         CountDownLatch latch;
+        Future<?> prevStartup;
+        Future<?> stopFut;
         synchronized (lifecycleLock) {
+            sessionGen.incrementAndGet();
+            sessionActive = false;
             proc = managedProcess;
             wasManaged = managedByMod;
             sendRemoteCancel = !wasManaged && serviceHealthy;
             latch = startupLatch;
             startupLatch = null;
+            prevStartup = activeStartupFuture;
+            activeStartupFuture = null;
             starting = false;
             managedProcess = null;
             managedByMod = false;
             serviceHealthy = false;
             voiceReady = false;
+            if (wasManaged && proc != null) {
+                final Process toTerminate = proc;
+                stopFut = lifecycleExecutor.submit(() -> {
+                    Thread.interrupted();
+                    terminateManagedProcess(toTerminate);
+                });
+                pendingStopFuture = stopFut;
+            } else {
+                stopFut = pendingStopFuture;
+            }
+        }
+        if (prevStartup != null) {
+            prevStartup.cancel(true);
         }
         if (latch != null) {
             latch.countDown();
         }
 
         cancelSpeakingInternal(sendRemoteCancel);
-
-        if (wasManaged && proc != null) {
-            terminateManagedProcess(proc);
-        }
+        return stopFut;
     }
 
     public void restartManagedServer() {
-        stopSession();
-        startSession();
+        if (!sessionActive) {
+            return;
+        }
+        TtsConfig cfg = refreshConfig();
+        boolean sendRemoteCancel;
+        CountDownLatch oldLatch;
+        Future<?> prevStartup;
+        synchronized (lifecycleLock) {
+            if (!sessionActive) {
+                return;
+            }
+            Process proc = managedProcess;
+            boolean wasManaged = managedByMod;
+            sendRemoteCancel = !wasManaged && serviceHealthy;
+            oldLatch = startupLatch;
+            startupLatch = null;
+            prevStartup = activeStartupFuture;
+            activeStartupFuture = null;
+            starting = false;
+            managedProcess = null;
+            managedByMod = false;
+            serviceHealthy = false;
+            voiceReady = false;
+            long myGen = sessionGen.incrementAndGet();
+            if (wasManaged && proc != null) {
+                final Process toTerminate = proc;
+                pendingStopFuture = lifecycleExecutor.submit(() -> {
+                    Thread.interrupted();
+                    terminateManagedProcess(toTerminate);
+                });
+            }
+            if (cfg.enabled()) {
+                CountDownLatch newLatch = new CountDownLatch(1);
+                starting = true;
+                startupLatch = newLatch;
+                activeStartupFuture = lifecycleExecutor.submit(() -> runStartup(myGen, cfg, newLatch));
+            }
+        }
+        if (prevStartup != null) {
+            prevStartup.cancel(true);
+        }
+        if (oldLatch != null) {
+            oldLatch.countDown();
+        }
+        cancelSpeakingInternal(sendRemoteCancel);
+    }
+
+    private static boolean isShutdownHookThread() {
+        String name = Thread.currentThread().getName();
+        return name != null && name.contains("Shutdown");
+    }
+
+    private static void awaitStopFuture(Future<?> future, long timeoutMs) {
+        try {
+            future.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception ignored) {
+        }
     }
 
     public void enqueueSpeak(String text, @Nullable String emotion, @Nullable Double intensity) {
@@ -650,9 +756,11 @@ public final class AnifLiveTtsEngine {
         if (!cfg.enabled() || isCancelled(req.cancelGen)) {
             return;
         }
+        boolean waitedForStartup = false;
         if (!serviceHealthy) {
             CountDownLatch latch = this.startupLatch;
             if (starting && latch != null && !isCancelled(req.cancelGen)) {
+                waitedForStartup = true;
                 long waitMs = Math.min(cfg.startupTimeoutSec() * 1000L, 60_000L);
                 long deadline = System.currentTimeMillis() + waitMs;
                 while (starting && !serviceHealthy && !isCancelled(req.cancelGen) && this.config.enabled()) {
@@ -680,6 +788,16 @@ public final class AnifLiveTtsEngine {
                 }
                 serviceHealthy = true;
                 lastError = "";
+            }
+        }
+        if (waitedForStartup) {
+            synchronized (queueLock) {
+                if (!queue.isEmpty()) {
+                    while (queue.size() > 1) {
+                        queue.pollFirst();
+                    }
+                    return;
+                }
             }
         }
 

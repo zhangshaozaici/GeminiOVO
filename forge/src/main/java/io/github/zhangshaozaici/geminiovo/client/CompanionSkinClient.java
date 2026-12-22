@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Client-side skin applier that registers dynamic companion textures and patches PlayerInfo.
@@ -34,6 +35,8 @@ public final class CompanionSkinClient {
     @Nullable
     private static final Field SKIN_MODEL_FIELD = findField("f_105303_", "skinModel");
 
+    private static final AtomicLong SESSION_GEN = new AtomicLong(0L);
+
     @Nullable
     private static UUID targetUuid;
     private static String targetModel = "slim";
@@ -41,6 +44,10 @@ public final class CompanionSkinClient {
     @Nullable
     private static ResourceLocation activeDynamicLocation;
     private static int currentRevision;
+    private static boolean hasAppliedSync = false;
+    @Nullable
+    private static byte[] appliedPngDigest = null;
+    private static int dynamicTextureSeq = 0;
     @Nullable
     private static PlayerInfo lastPatchedInfo;
     private static int lastPatchedRevision = -1;
@@ -49,12 +56,25 @@ public final class CompanionSkinClient {
 
     public static void applySync(UUID companionUuid, String skinModel, int revision, byte[] pngBytes) {
         String resolvedModel = resolveModel(skinModel);
+        long capturedGen = SESSION_GEN.get();
+        byte[] incomingDigest = CompanionSkinCodec.sha256(pngBytes);
         Minecraft mc = Minecraft.getInstance();
         mc.execute(() -> {
+            if (capturedGen != SESSION_GEN.get()) {
+                return;
+            }
+            if (CompanionSkinCodec.isSameSyncState(
+                hasAppliedSync, targetUuid, targetModel, currentRevision, appliedPngDigest,
+                companionUuid, resolvedModel, revision, incomingDigest
+            )) {
+                tryPatchPlayerInfo();
+                return;
+            }
             ResourceLocation nextLocation = DEFAULT_SKIN_LOCATION;
             if (pngBytes != null && pngBytes.length > 0) {
                 try {
-                    NativeImage image = NativeImage.read(new ByteArrayInputStream(pngBytes));
+                    byte[] normalizedBytes = CompanionSkinCodec.normalizeLegacySkinPng(pngBytes);
+                    NativeImage image = NativeImage.read(new ByteArrayInputStream(normalizedBytes));
                     DynamicTexture texture;
                     try {
                         texture = new DynamicTexture(image);
@@ -63,7 +83,7 @@ public final class CompanionSkinClient {
                         throw e;
                     }
                     ResourceLocation dynamicLoc =
-                        new ResourceLocation(GeminiOVO.MOD_ID, "dynamic/companion_skin_" + revision);
+                        new ResourceLocation(GeminiOVO.MOD_ID, "dynamic/companion_skin_" + (++dynamicTextureSeq));
                     releaseActiveDynamicTexture(mc);
                     mc.getTextureManager().register(dynamicLoc, texture);
                     activeDynamicLocation = dynamicLoc;
@@ -79,6 +99,8 @@ public final class CompanionSkinClient {
             targetModel = resolvedModel;
             targetLocation = nextLocation;
             currentRevision = revision;
+            appliedPngDigest = incomingDigest;
+            hasAppliedSync = true;
             lastPatchedInfo = null;
             lastPatchedRevision = -1;
             tryPatchPlayerInfo();
@@ -90,6 +112,7 @@ public final class CompanionSkinClient {
     }
 
     public static void clearSession() {
+        SESSION_GEN.incrementAndGet();
         Minecraft mc = Minecraft.getInstance();
         mc.execute(() -> {
             releaseActiveDynamicTexture(mc);
@@ -97,6 +120,8 @@ public final class CompanionSkinClient {
             targetModel = "slim";
             targetLocation = DEFAULT_SKIN_LOCATION;
             currentRevision = 0;
+            hasAppliedSync = false;
+            appliedPngDigest = null;
             lastPatchedInfo = null;
             lastPatchedRevision = -1;
         });

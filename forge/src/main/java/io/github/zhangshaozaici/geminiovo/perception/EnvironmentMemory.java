@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Dimension- and owner-scoped observed environment clue store.
@@ -78,10 +79,15 @@ public final class EnvironmentMemory {
     private final AccessPolicy accessPolicy;
     private final Map<MemoryKey, MemoryEntry> entries = new LinkedHashMap<>();
     private final Map<MemoryKey, Set<BlockPosDto>> knownClusters = new LinkedHashMap<>();
+    private final AtomicLong revision = new AtomicLong(1L);
 
     public EnvironmentMemory(AccessPolicy accessPolicy) {
         this.accessPolicy = Objects.requireNonNull(accessPolicy, "accessPolicy");
         this.accessPolicy.addChangeListener(() -> purgeProtected(this.accessPolicy));
+    }
+
+    public long revision() {
+        return revision.get();
     }
 
     public boolean recordObservedContainer(
@@ -147,6 +153,7 @@ public final class EnvironmentMemory {
             }
             entries.put(key, entry);
             knownClusters.put(key, Set.copyOf(cluster));
+            revision.incrementAndGet();
         }
         return true;
     }
@@ -168,6 +175,9 @@ public final class EnvironmentMemory {
                     knownClusters.remove(key);
                     removed++;
                 }
+            }
+            if (removed > 0) {
+                revision.incrementAndGet();
             }
         }
         return removed;
@@ -213,6 +223,9 @@ public final class EnvironmentMemory {
                     knownClusters.remove(key);
                     removed++;
                 }
+            }
+            if (removed > 0) {
+                revision.incrementAndGet();
             }
         }
         return removed;
@@ -272,6 +285,7 @@ public final class EnvironmentMemory {
     public synchronized void clearAll() {
         entries.clear();
         knownClusters.clear();
+        revision.incrementAndGet();
     }
 
     public synchronized int size() {
@@ -324,6 +338,7 @@ public final class EnvironmentMemory {
                     knownClusters.put(key, Set.of(key.pos()));
                 }
             }
+            revision.incrementAndGet();
         }
         purgeProtected(accessPolicy);
     }

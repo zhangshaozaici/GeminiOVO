@@ -85,6 +85,28 @@ public final class MenuSession {
                 && candidateViewId != null
                 && selfViewId.equals(candidateViewId.trim());
         }
+
+        public boolean sameMenuWindow(@Nullable Snapshot other) {
+            if (other == null) return false;
+            if (this.kind != other.kind || this.kind == Kind.TRANSITIONAL_UNKNOWN) return false;
+            if (!Objects.equals(this.connectionSessionId, other.connectionSessionId)
+                || !Objects.equals(this.companionUuid, other.companionUuid)) {
+                return false;
+            }
+            if (this.containerId != other.containerId) return false;
+            if (this.menuIdentityHash != 0 && other.menuIdentityHash != 0
+                && this.menuIdentityHash != other.menuIdentityHash) {
+                return false;
+            }
+            if (this.openCloseSeq != other.openCloseSeq) return false;
+            if (this.kind == Kind.EXTERNAL_CONTAINER) {
+                return this.menuGeneration > 0L
+                    && this.menuGeneration == other.menuGeneration
+                    && Objects.equals(this.openPos, other.openPos)
+                    && Objects.equals(this.dimensionId, other.dimensionId);
+            }
+            return true;
+        }
     }
 
     private String lastConnectionSessionId = "";
@@ -112,7 +134,7 @@ public final class MenuSession {
         long openMenuGen,
         @Nullable PacketEvidenceBus evidenceBus
     ) {
-        String connSession = "";
+        String connSession = evidenceBus == null ? "" : evidenceBus.getConnectionSessionId();
         String compUuid = (companion != null && companion.getUUID() != null)
             ? companion.getUUID().toString()
             : "";
@@ -420,6 +442,7 @@ public final class MenuSession {
     }
 
     private void clearExternalTracking() {
+        lastContainerId = -1;
         lastOpenPos = null;
         lastDimensionId = null;
         lastCluster = List.of();

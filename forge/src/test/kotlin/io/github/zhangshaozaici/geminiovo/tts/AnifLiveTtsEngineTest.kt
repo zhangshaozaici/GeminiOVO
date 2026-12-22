@@ -520,4 +520,182 @@ class AnifLiveTtsEngineTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `cold start wait supersedes stale queued lines and plays only latest`(@TempDir tempDir: Path) {
+        val healthEntered = CountDownLatch(1)
+        val releaseHealth = CountDownLatch(1)
+        val spokenTexts = CopyOnWriteArrayList<String>()
+        val pcmBytes = byteArrayOf(3, 0, 4, 0)
+        val server = startServer { s ->
+            s.createContext("/health") { ex ->
+                healthEntered.countDown()
+                releaseHealth.await(3, TimeUnit.SECONDS)
+                writeJson(ex, 200, """{"ready":true}""")
+            }
+            s.createContext("/v1/audio/speech") { ex ->
+                val reqJson = JsonParser.parseString(ex.requestBody.readAllBytes().toString(StandardCharsets.UTF_8)).asJsonObject
+                spokenTexts.add(reqJson.get("text").asString)
+                ex.responseHeaders.add("X-TTS-Sample-Rate", "32000")
+                ex.responseHeaders.add("X-TTS-Channels", "1")
+                ex.sendResponseHeaders(200, pcmBytes.size.toLong())
+                ex.responseBody.use { it.write(pcmBytes) }
+            }
+        }
+        try {
+            val home = HomePaths(tempDir)
+            writeConfig(home, TtsConfig(true, false, "", baseUrl(server), "my-model", "v1", "auto", true, 1.0f, 10, false))
+            val sink = FakeAudioSink()
+            val engine = AnifLiveTtsEngine(home, DoubleSupplier { 1.0 }, sink)
+            engine.startSession()
+            assertTrue(healthEntered.await(5, TimeUnit.SECONDS))
+            engine.enqueueSpeak("stale-1", null, null)
+            Thread.sleep(100L)
+            engine.enqueueSpeak("stale-2", null, null)
+            engine.enqueueSpeak("latest-3", null, null)
+            releaseHealth.countDown()
+            assertTrue(sink.latch.await(5, TimeUnit.SECONDS))
+            Thread.sleep(150L)
+            assertEquals(listOf("latest-3"), spokenTexts)
+            assertEquals(1, sink.pcmCalls.size)
+            engine.stopSession()
+        } finally {
+            releaseHealth.countDown()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `stopSession offloads slow process termination and serializes subsequent startSession`(@TempDir tempDir: Path) {
+        val terminateStarted = CountDownLatch(1)
+        val allowExit = CountDownLatch(1)
+        val healthRequested = CountDownLatch(1)
+        val terminatedBeforeHealth = AtomicBoolean(false)
+        val server = startServer { s ->
+            s.createContext("/health") { ex ->
+                terminatedBeforeHealth.set(allowExit.count == 0L)
+                healthRequested.countDown()
+                writeJson(ex, 200, """{"ready":true}""")
+            }
+        }
+        try {
+            val home = HomePaths(tempDir)
+            writeConfig(home, TtsConfig(true, false, "", baseUrl(server), "my-model", "v1", "auto", true, 1.0f, 10, false))
+            val engine = AnifLiveTtsEngine(home, DoubleSupplier { 1.0 }, FakeAudioSink())
+            val alive = AtomicBoolean(true)
+            val fakeProc = object : Process() {
+                override fun getOutputStream() = java.io.OutputStream.nullOutputStream()
+                override fun getInputStream() = java.io.InputStream.nullInputStream()
+                override fun getErrorStream() = java.io.InputStream.nullInputStream()
+                override fun waitFor(): Int {
+                    allowExit.await(5, TimeUnit.SECONDS)
+                    return 0
+                }
+                override fun waitFor(timeout: Long, unit: TimeUnit): Boolean {
+                    terminateStarted.countDown()
+                    val done = allowExit.await(timeout, unit)
+                    if (done) alive.set(false)
+                    return done
+                }
+                override fun exitValue(): Int = 0
+                override fun isAlive(): Boolean = alive.get()
+                override fun destroy() {
+                    terminateStarted.countDown()
+                }
+            }
+            AnifLiveTtsEngine::class.java.getDeclaredField("managedProcess").apply {
+                isAccessible = true
+                set(engine, fakeProc)
+            }
+            AnifLiveTtsEngine::class.java.getDeclaredField("managedByMod").apply {
+                isAccessible = true
+                setBoolean(engine, true)
+            }
+
+            val startNs = System.nanoTime()
+            engine.stopSession()
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            assertTrue(elapsedMs < 400L, "stopSession blocked caller thread for ${elapsedMs}ms")
+            assertTrue(terminateStarted.await(3, TimeUnit.SECONDS))
+
+            // Queuing startSession immediately must wait until termination completes before probing /health
+            engine.startSession()
+            assertFalse(healthRequested.await(150, TimeUnit.MILLISECONDS))
+            allowExit.countDown()
+            assertTrue(healthRequested.await(3, TimeUnit.SECONDS))
+            assertTrue(terminatedBeforeHealth.get())
+            engine.stopSession()
+        } finally {
+            allowExit.countDown()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `restartManagedServer is ignored when session inactive and startup waits for reference prepare before healthy`(@TempDir tempDir: Path) {
+        val healthCalls = AtomicInteger(0)
+        val prepareEntered = CountDownLatch(1)
+        val releasePrepare = CountDownLatch(1)
+        val speechSawPrepared = AtomicBoolean(false)
+        val prepareDone = AtomicBoolean(false)
+        val pcmBytes = byteArrayOf(1, 0, 2, 0)
+        val server = startServer { s ->
+            s.createContext("/health") { ex ->
+                healthCalls.incrementAndGet()
+                writeJson(ex, 200, """{"ready":true}""")
+            }
+            s.createContext("/v1/voices/v1") { ex ->
+                prepareEntered.countDown()
+                releasePrepare.await(3, TimeUnit.SECONDS)
+                writeJson(ex, 200, """{"default_reference_id":"ref-default"}""")
+            }
+            s.createContext("/v1/voices/v1/references") { ex ->
+                prepareDone.set(true)
+                writeJson(ex, 200, """{"data":[{"id":"ref-default","prepare_state":"ready","transcript":"hi"}]}""")
+            }
+            s.createContext("/v1/audio/speech") { ex ->
+                ex.requestBody.readAllBytes()
+                speechSawPrepared.set(prepareDone.get())
+                ex.responseHeaders.add("X-TTS-Sample-Rate", "32000")
+                ex.responseHeaders.add("X-TTS-Channels", "1")
+                ex.sendResponseHeaders(200, pcmBytes.size.toLong())
+                ex.responseBody.use { it.write(pcmBytes) }
+            }
+        }
+        try {
+            val home = HomePaths(tempDir)
+            writeConfig(home, TtsConfig(true, false, "", baseUrl(server), "my-model", "v1", "auto", true, 1.0f, 10, true))
+            val sink = FakeAudioSink()
+            val engine = AnifLiveTtsEngine(home, DoubleSupplier { 1.0 }, sink)
+
+            // Before startSession, restartManagedServer must not start a session
+            engine.restartManagedServer()
+            Thread.sleep(150L)
+            assertEquals(0, healthCalls.get())
+            assertFalse(engine.status().serviceHealthy())
+
+            // Start session -> serviceHealthy must stay false until ensureVoicePrepared completes
+            engine.startSession()
+            assertTrue(prepareEntered.await(3, TimeUnit.SECONDS))
+            assertFalse(engine.status().serviceHealthy())
+            engine.enqueueSpeak("after prepare", null, null)
+            Thread.sleep(150L)
+            assertFalse(prepareDone.get())
+            releasePrepare.countDown()
+            assertTrue(sink.latch.await(5, TimeUnit.SECONDS))
+            assertTrue(speechSawPrepared.get(), "Speech fired before autoPrepareReferences completed")
+            assertTrue(engine.status().serviceHealthy())
+
+            // Stop session -> restartManagedServer must remain a no-op once logged out
+            engine.stopSession()
+            val callsAfterStop = healthCalls.get()
+            engine.restartManagedServer()
+            Thread.sleep(150L)
+            assertEquals(callsAfterStop, healthCalls.get())
+            assertFalse(engine.status().serviceHealthy())
+        } finally {
+            releasePrepare.countDown()
+            server.stop(0)
+        }
+    }
 }

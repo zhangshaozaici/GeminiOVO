@@ -201,11 +201,40 @@ public final class HarvestLoopPlanner {
         @Nullable String requestedItemId,
         boolean requiresCorrectTool
     ) {
+        return selectBestTool(candidates, requestedItemId, requiresCorrectTool, null);
+    }
+
+    public static ToolChoice selectBestTool(
+        @Nullable List<ToolCandidate> candidates,
+        @Nullable String requestedItemId,
+        boolean requiresCorrectTool,
+        @Nullable String explicitMainHandItemId
+    ) {
         if (candidates == null || candidates.isEmpty()) {
             return new ToolChoice(ToolAction.NONE, null, "no_candidates");
         }
         boolean hasRequest = requestedItemId != null && !requestedItemId.isBlank();
         String requested = hasRequest ? requestedItemId.trim() : null;
+        boolean hasExplicit = !hasRequest && explicitMainHandItemId != null && !explicitMainHandItemId.isBlank();
+        String explicit = hasExplicit ? explicitMainHandItemId.trim() : null;
+
+        if (hasExplicit) {
+            for (ToolCandidate candidate : candidates) {
+                if (candidate == null || candidate.slotKind() != SlotKind.MAIN_HAND) {
+                    continue;
+                }
+                if (!explicit.equals(candidate.itemId())) {
+                    continue;
+                }
+                if (!candidate.usable() || candidate.reservedByOtherJob()) {
+                    break;
+                }
+                if (!requiresCorrectTool || candidate.canCorrectlyHarvest()) {
+                    return new ToolChoice(ToolAction.KEEP_MAIN_HAND, candidate, "explicit_tool_preserved");
+                }
+                return new ToolChoice(ToolAction.NONE, null, "explicit_tool_cannot_harvest");
+            }
+        }
 
         List<ToolCandidate> eligible = new ArrayList<>();
         boolean matchedRequested = false;
@@ -437,6 +466,7 @@ public final class HarvestLoopPlanner {
         private final List<ScannedTarget> frozenTargets;
         private final Map<BlockPosDto, TargetState> targetStates = new LinkedHashMap<>();
         private final Map<BlockPosDto, Integer> relocateCounts = new HashMap<>();
+        private final Map<BlockPosDto, String> failureReasons = new LinkedHashMap<>();
         private final Map<String, BlockPosDto> opToTarget = new HashMap<>();
         private final Map<BlockPosDto, String> activeOpByTarget = new HashMap<>();
         private final Set<String> occupiedOpIds = new HashSet<>();
@@ -445,6 +475,7 @@ public final class HarvestLoopPlanner {
         private int collected;
         private int replanted;
         private int consecutiveNoProgress;
+        private int passNoProgressRounds;
         private boolean stopped;
         @Nullable
         private String stopReason;
@@ -603,6 +634,26 @@ public final class HarvestLoopPlanner {
             return relocateCounts.getOrDefault(pos, 0);
         }
 
+        public Map<BlockPosDto, String> failureReasons() {
+            return Map.copyOf(failureReasons);
+        }
+
+        @Nullable
+        public ScannedTarget peekNextPendingTarget(@Nullable BlockPosDto excludePos) {
+            if (stopped) {
+                return null;
+            }
+            for (ScannedTarget target : frozenTargets) {
+                if (excludePos != null && excludePos.equals(target.pos())) {
+                    continue;
+                }
+                if (targetStates.get(target.pos()) == TargetState.PENDING) {
+                    return target;
+                }
+            }
+            return null;
+        }
+
         public int effectiveWriteCap(int remainingBreakBudget) {
             if (stopped || remainingBreakBudget <= 0) {
                 return 0;
@@ -664,7 +715,10 @@ public final class HarvestLoopPlanner {
             int count = relocateCounts.getOrDefault(targetPos, 0);
             if (count >= MAX_RELOCATES_PER_TARGET) {
                 targetStates.put(targetPos, TargetState.FAILED);
-                recordNoProgressInternal(STOP_MAX_RELOCATES);
+                failureReasons.putIfAbsent(targetPos, STOP_MAX_RELOCATES);
+                if (countState(TargetState.PENDING) == 0 && countState(TargetState.IN_FLIGHT) == 0) {
+                    markStopped(STOP_MAX_RELOCATES);
+                }
                 return false;
             }
             relocateCounts.put(targetPos, count + 1);
@@ -672,9 +726,41 @@ public final class HarvestLoopPlanner {
         }
 
         public void recordRelocationFailure(BlockPosDto targetPos) {
-            if (recordRelocationAttempt(targetPos)) {
-                recordNoProgressInternal(STOP_MAX_NO_PROGRESS);
+            recordRelocationFailure(targetPos, null);
+        }
+
+        public void recordRelocationFailure(BlockPosDto targetPos, @Nullable String reason) {
+            Objects.requireNonNull(targetPos, "targetPos");
+            TargetState current = requireKnownTarget(targetPos);
+            if (stopped || current != TargetState.PENDING) {
+                return;
             }
+            recordFailureReason(targetPos, reason);
+            int next = relocateCounts.getOrDefault(targetPos, 0) + 1;
+            relocateCounts.put(targetPos, next);
+            if (next >= MAX_RELOCATES_PER_TARGET) {
+                targetStates.put(targetPos, TargetState.FAILED);
+                if (countState(TargetState.PENDING) == 0 && countState(TargetState.IN_FLIGHT) == 0) {
+                    markStopped(STOP_MAX_RELOCATES);
+                }
+            }
+        }
+
+        public boolean recordCompletedPassNoProgress() {
+            if (stopped) {
+                return false;
+            }
+            if (countState(TargetState.PENDING) == 0 && countState(TargetState.IN_FLIGHT) == 0) {
+                markStopped(STOP_MAX_NO_PROGRESS);
+                return true;
+            }
+            passNoProgressRounds++;
+            consecutiveNoProgress = Math.max(consecutiveNoProgress, passNoProgressRounds);
+            if (passNoProgressRounds >= MAX_CONSECUTIVE_NO_PROGRESS) {
+                markStopped(STOP_MAX_NO_PROGRESS);
+                return true;
+            }
+            return false;
         }
 
         public boolean beginBreakAttempt(BlockPosDto targetPos, String opId, int remainingBreakBudget) {
@@ -731,13 +817,20 @@ public final class HarvestLoopPlanner {
         }
 
         public boolean recordTargetFailed(BlockPosDto targetPos) {
+            return recordTargetFailed(targetPos, null);
+        }
+
+        public boolean recordTargetFailed(BlockPosDto targetPos, @Nullable String reason) {
             Objects.requireNonNull(targetPos, "targetPos");
             TargetState current = requireKnownTarget(targetPos);
             if (stopped || current != TargetState.PENDING) {
                 return false;
             }
+            recordFailureReason(targetPos, reason);
             targetStates.put(targetPos, TargetState.FAILED);
-            recordNoProgressInternal(STOP_MAX_NO_PROGRESS);
+            if (countState(TargetState.PENDING) == 0 && countState(TargetState.IN_FLIGHT) == 0) {
+                markStopped(STOP_MAX_NO_PROGRESS);
+            }
             return true;
         }
 
@@ -761,6 +854,7 @@ public final class HarvestLoopPlanner {
             }
             targetStates.put(targetPos, TargetState.CONFIRMED);
             consecutiveNoProgress = 0;
+            passNoProgressRounds = 0;
             return true;
         }
 
@@ -872,6 +966,12 @@ public final class HarvestLoopPlanner {
                 throw new IllegalArgumentException("Position is not in frozen target set: " + pos.key());
             }
             return state;
+        }
+
+        private void recordFailureReason(BlockPosDto targetPos, @Nullable String reason) {
+            if (reason != null && !reason.isBlank()) {
+                failureReasons.put(targetPos, reason.trim());
+            }
         }
 
         private void recordNoProgressInternal(String reasonIfExhausted) {

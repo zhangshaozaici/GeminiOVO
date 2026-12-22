@@ -5,6 +5,8 @@ import io.github.zhangshaozaici.geminiovo.action.ActionRegistry;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
+import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting;
+import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.DecisionTraceView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
@@ -28,12 +30,13 @@ import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.inventory.AbstractFurnaceMenu;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.ItemStack;
 
 import javax.annotation.Nullable;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -93,6 +96,7 @@ public final class ActionControl {
         @Nullable public String queuedReason = null;
         public List<String> blockingOps = List.of();
         @Nullable public String nextAction = null;
+        @Nullable public HarvestLoopPlanner.HarvestSummary lastHarvestSummary = null;
 
         public QueueStatusSummary queueStatusSummary() {
             if (queuedReason == null && blockingOps.isEmpty() && nextAction == null) {
@@ -199,9 +203,11 @@ public final class ActionControl {
         JobReceiptView receipt,
         DecisionTraceView decisionTrace,
         TaskMetricsView metrics,
+        int completedSteps, int totalSteps, int deliveryTarget,
         @Nullable String queuedReason,
         List<String> blockingOps,
-        @Nullable String nextAction
+        @Nullable String nextAction,
+        @Nullable HarvestLoopPlanner.HarvestSummary harvestSummary
     ) {
         public JobQuerySnapshot(
             String jobId,
@@ -214,13 +220,37 @@ public final class ActionControl {
             JobReceiptView receipt,
             DecisionTraceView decisionTrace,
             TaskMetricsView metrics,
-            @Nullable QueueStatusSummary queueStatus
+            int completedSteps, int totalSteps, int deliveryTarget,
+            @Nullable String queuedReason,
+            List<String> blockingOps,
+            @Nullable String nextAction
         ) {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null
+            );
+        }
+
+        public JobQuerySnapshot(
+            String jobId,
+            String requestId,
+            String worldId,
+            int planRev,
+            JobStatus status,
+            @Nullable PauseReason pauseReason,
+            String detail,
+            JobReceiptView receipt,
+            DecisionTraceView decisionTrace,
+            TaskMetricsView metrics,
+            int completedSteps, int totalSteps, int deliveryTarget,
+            @Nullable QueueStatusSummary queueStatus
+        ) {
+            this(
+                jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics, completedSteps, totalSteps, deliveryTarget,
                 queueStatus == null ? null : queueStatus.queuedReason(),
                 queueStatus == null ? List.of() : queueStatus.blockingOps(),
-                queueStatus == null ? null : queueStatus.nextAction()
+                queueStatus == null ? null : queueStatus.nextAction(),
+                null
             );
         }
     }
@@ -230,8 +260,23 @@ public final class ActionControl {
             Map<String, Integer> counts,
             Map<String, Set<String>> tags,
             int timesChanged,
-            long fingerprint
-        ) {}
+            long fingerprint,
+            Map<String, Integer> mainCounts,
+            Map<String, Integer> offhandCounts,
+            int freeMainSlots,
+            Map<String, Integer> partialStackSpaceByPlainItem,
+            boolean anyTaggedStack,
+            long tick
+        ) {
+            public CachedSnapshot(
+                Map<String, Integer> counts,
+                Map<String, Set<String>> tags,
+                int timesChanged,
+                long fingerprint
+            ) {
+                this(counts, tags, timesChanged, fingerprint, counts, Map.of(), 36, Map.of(), false, -1L);
+            }
+        }
 
         @Nullable private UUID companionUuid = null;
         @Nullable private CachedSnapshot cached = null;
@@ -242,8 +287,12 @@ public final class ActionControl {
         }
 
         public CachedSnapshot getOrBuild(@Nullable CompanionPlayer companion) {
+            return getOrBuild(companion, -1L);
+        }
+
+        public CachedSnapshot getOrBuild(@Nullable CompanionPlayer companion, long currentTick) {
             if (companion == null) {
-                return new CachedSnapshot(Map.of(), Map.of(), -1, 0L);
+                return new CachedSnapshot(Map.of(), Map.of(), -1, 0L, Map.of(), Map.of(), 36, Map.of(), false, currentTick);
             }
             UUID uuid = companion.getUUID();
             var inv = companion.getInventory();
@@ -256,10 +305,44 @@ public final class ActionControl {
                 return cached;
             }
             Map<String, Integer> counts = new HashMap<>();
+            Map<String, Integer> mainCounts = new HashMap<>();
+            Map<String, Integer> offhandCounts = new HashMap<>();
             Map<String, Set<String>> tags = new HashMap<>();
-            scanStacks(inv.items, counts, tags);
-            scanStacks(inv.offhand, counts, tags);
-            cached = new CachedSnapshot(Map.copyOf(counts), Map.copyOf(tags), timesChanged, fp);
+            Map<String, Integer> partialSpace = new HashMap<>();
+            boolean anyTagged = false;
+            int freeMainSlots = 0;
+            List<ItemStack> main = inv.items;
+            for (int i = 0; i < main.size(); i++) {
+                ItemStack st = main.get(i);
+                if (st == null || st.isEmpty()) {
+                    if (i < 36) freeMainSlots++;
+                    continue;
+                }
+                String itemId = PacketEvidenceBus.itemIdOf(st);
+                int cnt = st.getCount();
+                counts.merge(itemId, cnt, Integer::sum);
+                mainCounts.merge(itemId, cnt, Integer::sum);
+                boolean tagged = st.hasTag();
+                if (tagged) anyTagged = true;
+                if (i < 36 && !tagged && st.getDamageValue() == 0 && cnt < st.getMaxStackSize()) {
+                    partialSpace.merge(itemId, st.getMaxStackSize() - cnt, Integer::sum);
+                }
+                recordTags(st, itemId, tags);
+            }
+            for (ItemStack st : inv.offhand) {
+                if (st == null || st.isEmpty()) continue;
+                String itemId = PacketEvidenceBus.itemIdOf(st);
+                int cnt = st.getCount();
+                counts.merge(itemId, cnt, Integer::sum);
+                offhandCounts.merge(itemId, cnt, Integer::sum);
+                if (st.hasTag()) anyTagged = true;
+                recordTags(st, itemId, tags);
+            }
+            cached = new CachedSnapshot(
+                Map.copyOf(counts), Map.copyOf(tags), timesChanged, fp,
+                Map.copyOf(mainCounts), Map.copyOf(offhandCounts), freeMainSlots,
+                Map.copyOf(partialSpace), anyTagged, currentTick
+            );
             companionUuid = uuid;
             return cached;
         }
@@ -277,20 +360,15 @@ public final class ActionControl {
             h = 31L * h + System.identityHashCode(st.getItem());
             h = 31L * h + st.getCount();
             h = 31L * h + st.getDamageValue();
-            h = 31L * h + (st.hasTag() ? 1 : 0);
+            h = 31L * h + (st.hasTag() ? Objects.hashCode(st.getTag()) : 0);
             return h;
         }
 
-        private static void scanStacks(List<ItemStack> stacks, Map<String, Integer> counts, Map<String, Set<String>> tags) {
-            for (ItemStack st : stacks) {
-                if (st == null || st.isEmpty()) continue;
-                String itemId = PacketEvidenceBus.itemIdOf(st);
-                counts.merge(itemId, st.getCount(), Integer::sum);
-                if (!tags.containsKey(itemId)) {
-                    Set<String> t = new HashSet<>();
-                    st.getTags().forEach(tk -> t.add(tk.location().toString()));
-                    tags.put(itemId, Set.copyOf(t));
-                }
+        private static void recordTags(ItemStack st, String itemId, Map<String, Set<String>> tags) {
+            if (!tags.containsKey(itemId)) {
+                Set<String> t = new HashSet<>();
+                st.getTags().forEach(tk -> t.add(tk.location().toString()));
+                tags.put(itemId, Set.copyOf(t));
             }
         }
     }
@@ -308,6 +386,7 @@ public final class ActionControl {
     private final Map<String, JobEntry> jobsById = new LinkedHashMap<>();
     private final Map<String, JobEntry> jobsByRequestId = new LinkedHashMap<>();
     private final ConcurrentHashMap<String, JobQuerySnapshot> publishedJobSnapshots = new ConcurrentHashMap<>();
+    private final Map<String, Integer> pendingByJob = new LinkedHashMap<>();
     private final ConcurrentHashMap<String, String> publishedJobIdByRequestId = new ConcurrentHashMap<>();
     private volatile @Nullable String publishedActiveJobId = null;
     private final Deque<String> queuedJobIds = new ArrayDeque<>();
@@ -321,6 +400,10 @@ public final class ActionControl {
     @Nullable private Map<String, Integer> lastObservedInventoryCounts = null;
     private long lastObservedFurnaceMenuGen = -1L;
     private String lastObservedFurnaceState = "";
+    @Nullable private CraftingAndSmelting.SmeltingLayout lastWakeSmeltLayout = null;
+    @Nullable private AbstractContainerMenu lastWakeSmeltMenu = null;
+    private int lastWakeSmeltContainerId = -1;
+    private int lastWakeSmeltSlotCount = -1;
     @Nullable private String activeJobId = null;
     private boolean stopped = false;
     private long stopGeneration = 0L;
@@ -357,7 +440,33 @@ public final class ActionControl {
         this.executor = executor;
         this.eventPublisher = eventPublisher;
         this.dedupIndex = new RequestDedupIndex(maxDedupEntries);
+        this.journal.setDeliveryListener(this::onDeliveryChanged);
         this.executor.setBudgetSupplier(this::remainingBreakBudgetForActive, this::remainingPlaceBudgetForActive);
+    }
+
+    private void onDeliveryChanged(String jobId) {
+        boolean durable;
+        synchronized (this) {
+            JobEntry entry = jobsById.get(jobId);
+            if (entry == null) return;
+            publishJobSnapshot(entry);
+            durable = stoppedTodoJobIds.contains(jobId) || pendingByJob.containsKey(jobId) || entry.state.getStatus().isSettled();
+            JobQuerySnapshot snap = publishedJobSnapshots.get(jobId);
+            var receipt = snap.receipt();
+            int delivered = receipt.deliveredCount();
+            int target = snap.deliveryTarget();
+            int pending = receipt.pendingUnknownCount();
+            Map<String, Object> fields = new LinkedHashMap<>();
+            fields.put("job_id", jobId);
+            fields.put("delivered_count", delivered);
+            fields.put("pending_unknown_count", pending);
+            fields.put("target", target);
+            fields.put("received", delivered);
+            fields.put("remaining", Math.max(0, target - delivered));
+            fields.put("pending", pending);
+            eventPublisher.publish("delivery_updated", fields);
+        }
+        if (durable) notifyStateChanged();
     }
 
     private synchronized int remainingBreakBudgetForActive() {
@@ -415,12 +524,21 @@ public final class ActionControl {
             entry.state.getStatus(),
             entry.state.getPauseReason(),
             entry.state.getDetail(),
-            journal.buildJobReceipt(entry.jobId),
+            entry.state.taskReceipt(journal.buildJobReceipt(entry.jobId)),
             entry.state.toDecisionTrace(),
             metrics,
-            entry.queueStatusSummary()
+            entry.state.getCompletedSteps(), entry.state.getSteps().size(), entry.state.getDeliveryTarget(),
+            entry.queueStatusSummary().queuedReason(),
+            entry.queueStatusSummary().blockingOps(),
+            entry.queueStatusSummary().nextAction(),
+            entry.lastHarvestSummary
         );
         publishedJobSnapshots.put(entry.jobId, snap);
+        if (snap.receipt().pendingUnknownCount() > 0) {
+            pendingByJob.put(entry.jobId, snap.receipt().pendingUnknownCount());
+        } else {
+            pendingByJob.remove(entry.jobId);
+        }
         if (entry.requestId != null && !entry.requestId.isBlank()) {
             publishedJobIdByRequestId.put(entry.requestId, entry.jobId);
         }
@@ -463,13 +581,45 @@ public final class ActionControl {
         return isActiveStepType("attack_entity");
     }
 
+    public synchronized boolean isActiveJobClearAllowed() {
+        PlanStepDto step = activeStepOrNull();
+        return step != null && Boolean.TRUE.equals(step.allowClear());
+    }
+
+    public synchronized int getActiveJobRemainingBreakBudget() {
+        return remainingBreakBudgetForActive();
+    }
+
+    public synchronized Map<String, Integer> getInventoryCounts(@Nullable CompanionPlayer companion) {
+        return inventorySnapshotCache.getOrBuild(companion).counts();
+    }
+
     private boolean isActiveStepType(String type) {
-        if (activeJobId == null) return false;
+        PlanStepDto step = activeStepOrNull();
+        return step != null && type.equals(step.type());
+    }
+
+    @Nullable
+    private PlanStepDto activeStepOrNull() {
+        if (activeJobId == null) return null;
         JobEntry entry = jobsById.get(activeJobId);
-        if (entry == null || entry.state.getStatus().isSettled()) return false;
+        if (entry == null || entry.state.getStatus().isSettled()) return null;
+        int idx = entry.state.getStepIndex();
+        var steps = entry.state.getSteps();
+        return (idx >= 0 && idx < steps.size()) ? steps.get(idx) : null;
+    }
+
+    private static boolean isEntryStepType(JobEntry entry, String type) {
         int idx = entry.state.getStepIndex();
         var steps = entry.state.getSteps();
         return idx >= 0 && idx < steps.size() && type.equals(steps.get(idx).type());
+    }
+
+    private void captureHarvestSummaryIfActive(JobEntry entry) {
+        HarvestLoopPlanner.HarvestSummary hs = executor.getLastHarvestSummary();
+        if (hs != null && isEntryStepType(entry, "harvest_blocks")) {
+            entry.lastHarvestSummary = hs;
+        }
     }
 
     public synchronized List<String> listQueuedJobIds() { return List.copyOf(queuedJobIds); }
@@ -490,6 +640,7 @@ public final class ActionControl {
             this.preemptedJobIds.clear();
             this.stoppedTodoJobIds.clear();
             this.persistedTodosByJobId.clear();
+            this.pendingByJob.clear();
             this.lastExecStatus = StepExecutionStatus.IDLE;
             this.lastExecDetail = "";
             this.lastExecOpId = null;
@@ -499,6 +650,7 @@ public final class ActionControl {
                     if (!persistedTodosByJobId.containsKey(todo.jobId())) {
                         stoppedTodoJobIds.add(todo.jobId());
                         persistedTodosByJobId.put(todo.jobId(), todo);
+                        if (todo.pendingUnknownCount() > 0) pendingByJob.put(todo.jobId(), todo.pendingUnknownCount());
                     }
                 }
             }
@@ -508,9 +660,19 @@ public final class ActionControl {
         }
     }
 
+    public synchronized List<Map<String, Object>> pendingDeliverySummaries() {
+        if (pendingByJob.isEmpty()) return List.of();
+        var pending = new ArrayList<Map<String, Object>>();
+        pendingByJob.forEach((id, count) -> pending.add(Map.of("job_id", id, "pending_count", count)));
+        return List.copyOf(pending);
+    }
+
     public synchronized List<CompanionStore.StoppedTodoRecord> exportStoppedTodos() {
         List<CompanionStore.StoppedTodoRecord> out = new ArrayList<>();
-        for (String id : stoppedTodoJobIds) {
+        // Pending deliveries survive a world interruption without reviving a runnable plan.
+        Set<String> durable = new java.util.LinkedHashSet<>(stoppedTodoJobIds);
+        durable.addAll(pendingByJob.keySet());
+        for (String id : durable) {
             JobEntry entry = jobsById.get(id);
             if (entry != null) {
                 JobReceiptView receipt = journal.buildJobReceipt(entry.jobId);
@@ -524,8 +686,8 @@ public final class ActionControl {
                     receipt.putCount(),
                     receipt.droppedCount(),
                     receipt.deliveredCount(),
-                    0,
-                    receipt.deficitCount(),
+                    receipt.pendingUnknownCount(),
+                    entry.state.deliveryGapOr(receipt),
                     entry.stoppedAtTick >= 0L ? entry.stoppedAtTick : lastStopTick
                 ));
             } else {
@@ -578,13 +740,14 @@ public final class ActionControl {
             preemptedJobIds.clear();
             stoppedTodoJobIds.clear();
             persistedTodosByJobId.clear();
+            pendingByJob.clear();
             pendingWakeEventTags.clear();
             inventorySnapshotCache.clear();
             lastObservedInventoryCounts = null;
-            lastObservedFurnaceMenuGen = -1L;
-            lastObservedFurnaceState = "";
+            clearWakeSmeltCache();
             for (JobEntry j : jobsById.values()) {
                 clearJobVolatileState(j);
+                j.lastHarvestSummary = null;
             }
             lastExecStatus = StepExecutionStatus.IDLE;
             lastExecDetail = "";
@@ -631,7 +794,8 @@ public final class ActionControl {
             if (steps == null) {
                 return new SubmitOutcome(false, "INVALID_PARAMS", "Plan must contain at least one step", null, requestId, false, 0, null);
             }
-            String validationErr = PlanEngine.validateSteps(steps);
+            List<PlanStepDto> canonicalSteps = canonicalizeSteps(steps, 0);
+            String validationErr = PlanEngine.validateSteps(canonicalSteps);
             if (validationErr != null) {
                 return new SubmitOutcome(false, "INVALID_PARAMS", validationErr, null, requestId, false, 0, null);
             }
@@ -645,12 +809,12 @@ public final class ActionControl {
 
             String effectiveGoal = goal == null ? "" : goal;
             PlanBudgetDto effectiveBudget = budget == null ? PlanBudgetDto.defaults() : budget;
-            String budgetErr = validateCompositeBudget(steps, effectiveBudget);
+            String budgetErr = validateCompositeBudget(canonicalSteps, effectiveBudget);
             if (budgetErr != null) {
                 return new SubmitOutcome(false, "INVALID_PARAMS", budgetErr, null, requestId, false, 0, null);
             }
             String payloadHash = RequestDedupIndex.computePayloadSignature(
-                worldId, normPriority, effectiveGoal, effectiveBudget, steps
+                worldId, normPriority, effectiveGoal, effectiveBudget, canonicalSteps
             );
 
             RequestDedupIndex.LookupResult dup = dedupIndex.lookup(requestId, payloadHash);
@@ -677,7 +841,7 @@ public final class ActionControl {
             }
             if (!companionPresent) {
                 return new SubmitOutcome(false, "WORLD_NOT_READY",
-                    "Companion has not joined this world yet",
+                    "Companion must be present and alive",
                     null, requestId, false, 0, null);
             }
             if (!dedupIndex.canAcceptNew(requestId)) {
@@ -687,7 +851,7 @@ public final class ActionControl {
             }
 
             String jobId = "job-" + sessionToken + "-" + jobSeq.getAndIncrement();
-            PlanState initial = PlanState.createInitial(jobId, requestId, worldId, effectiveGoal, effectiveBudget, steps);
+            PlanState initial = PlanState.createInitial(jobId, requestId, worldId, effectiveGoal, effectiveBudget, canonicalSteps);
             JobEntry entry = new JobEntry(jobId, requestId, payloadHash, System.currentTimeMillis(), initial, this.stopGeneration);
             jobsById.put(jobId, entry);
             jobsByRequestId.put(requestId, entry);
@@ -743,9 +907,41 @@ public final class ActionControl {
         lastExecStatus = StepExecutionStatus.IDLE;
         lastExecDetail = "";
         lastExecOpId = null;
+        executor.invalidatePreparedLookahead();
         if (clearCompanion != null) {
             executor.clearStep(clearCompanion);
         }
+    }
+
+    private static List<PlanStepDto> canonicalizeSteps(List<PlanStepDto> steps, int depth) {
+        if (steps.isEmpty() || depth > ActionRegistry.MAX_NESTING_DEPTH + 1) {
+            return steps;
+        }
+        List<PlanStepDto> out = new ArrayList<>(steps.size());
+        for (PlanStepDto s : steps) {
+            if (s == null) {
+                out.add(null);
+                continue;
+            }
+            PlanStepDto c = ActionRegistry.canonicalizeDefaults(s);
+            if ("branch".equals(c.type()) || "loop".equals(c.type())) {
+                c = new PlanStepDto(
+                    c.id(), c.type(), c.targetPos(), c.range(), c.sprint(), c.direction(), c.itemId(), c.count(),
+                    c.allowPartial(), c.maxWaitTicks(), c.ticks(), c.text(), c.replyTo(), c.condition(),
+                    canonicalizeSteps(c.thenSteps(), depth + 1),
+                    canonicalizeSteps(c.elseSteps(), depth + 1),
+                    canonicalizeSteps(c.bodySteps(), depth + 1),
+                    c.maxIterations(), c.rawExtras(), c.slotIndex(), c.button(), c.clickType(), c.expectedMenuGen(),
+                    c.face(), c.hotbarSlot(), c.hand(), c.itemTag(), c.shortagePolicy(), c.sourceRestricted(),
+                    c.confirmAmbiguous(), c.dimensionId(), c.recipeId(), c.fuelItemId(), c.entityUuid(), c.entityType(),
+                    c.useTicks(), c.wakeOn(), c.fromStepRef(), c.allowClear(), c.menuOrigin(), c.selfViewId(),
+                    c.radius(), c.blockIds(), c.order(), c.maxBlocks(), c.autoApproach(), c.autoEquip(),
+                    c.skipIfAir(), c.onFail(), c.allowPlace()
+                );
+            }
+            out.add(c);
+        }
+        return Collections.unmodifiableList(out);
     }
 
     @Nullable
@@ -807,17 +1003,18 @@ public final class ActionControl {
                 return new ModifyOutcome(false, "INVALID_PARAMS", "Plan must contain at least one step",
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
             }
-            String validationErr = PlanEngine.validateSteps(tailSteps);
+            List<PlanStepDto> canonicalTail = canonicalizeSteps(tailSteps, 0);
+            String validationErr = PlanEngine.validateSteps(canonicalTail);
             if (validationErr != null) {
                 return new ModifyOutcome(false, "INVALID_PARAMS", validationErr,
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
             }
-            String budgetErr = validateCompositeBudget(tailSteps, entry.state.getBudget());
+            String budgetErr = validateCompositeBudget(canonicalTail, entry.state.getBudget());
             if (budgetErr != null) {
                 return new ModifyOutcome(false, "INVALID_PARAMS", budgetErr,
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
             }
-            PlanModifyResult res = PlanEngine.modifyTail(entry.state, expectedRev, tailSteps);
+            PlanModifyResult res = PlanEngine.modifyTail(entry.state, expectedRev, canonicalTail);
             if (!res.getOk()) {
                 String msg = "REV_CONFLICT".equals(res.getErrorCode()) ? "Plan revision conflict" : "Cannot modify plan";
                 return new ModifyOutcome(false, res.getErrorCode(), msg, jobId,
@@ -825,6 +1022,7 @@ public final class ActionControl {
             }
             entry.state = stripNonInternalStepOutputs(res.getState());
             entry.confirmedStepOutputs.clear();
+            executor.invalidatePreparedLookahead();
             syncDedup(entry);
             return new ModifyOutcome(true, null, "modified", jobId,
                 entry.state.getPlanRev(), res.getPreservedCompletedSteps());
@@ -1069,6 +1267,7 @@ public final class ActionControl {
         if (activeJobId != null) protectedIds.add(activeJobId);
         protectedIds.addAll(queuedJobIds);
         protectedIds.addAll(preemptedJobIds);
+        protectedIds.addAll(pendingByJob.keySet());
 
         int evictableCount = 0;
         for (JobEntry entry : jobsById.values()) {
@@ -1085,6 +1284,7 @@ public final class ActionControl {
             it.remove();
             jobsByRequestId.remove(entry.requestId, entry);
             publishedJobSnapshots.remove(entry.jobId);
+            journal.clearForJob(entry.jobId);
             if (entry.requestId != null) publishedJobIdByRequestId.remove(entry.requestId, entry.jobId);
             stoppedTodoJobIds.remove(entry.jobId);
             persistedTodosByJobId.remove(entry.jobId);
@@ -1117,6 +1317,7 @@ public final class ActionControl {
             if (!stopped && companion != null && companion.isAlive() && executor.hasActiveStep()) {
                 ActionExecutor.TickOutcome out = executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
                 entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
+                captureHarvestSummaryIfActive(entry);
                 lastExecStatus = out.status();
                 lastExecDetail = out.detail();
                 lastExecOpId = out.opId();
@@ -1142,7 +1343,7 @@ public final class ActionControl {
                     || curState.getStepIndex() >= curState.getSteps().size()
                     || isContainerAccessAllowedForStep(curState.getSteps().get(curState.getStepIndex()), level);
 
-                InventorySnapshotCache.CachedSnapshot invSnap = inventorySnapshotCache.getOrBuild(companion);
+                InventorySnapshotCache.CachedSnapshot invSnap = inventorySnapshotCache.getOrBuild(companion, currentTick);
                 Map<String, Integer> immutableInv = invSnap.counts();
                 Set<String> eventTags = collectWakeEventTags(companion, immutableInv);
 
@@ -1151,9 +1352,9 @@ public final class ActionControl {
                 boolean inHazard = companion != null && (companion.isInLava() || companion.isOnFire());
                 float compHealth = companion != null ? companion.getHealth() : 20f;
                 int compFood = companion != null ? companion.getFoodData().getFoodLevel() : 20;
-                int freeSlots = countFreeInventorySlots(companion);
+                int freeSlots = invSnap.freeMainSlots();
                 float mainHandDur = computeMainHandDurabilityRatio(companion);
-                JobReceiptView latestReceipt = journal.buildJobReceipt(entry.jobId);
+                JobReceiptView latestReceipt = curState.taskReceipt(journal.buildJobReceipt(entry.jobId));
 
                 PlanTickInput input = new PlanTickInput(
                     worldId,
@@ -1211,9 +1412,10 @@ public final class ActionControl {
                         } else {
                             nonBlockingStepsIssued++;
                         }
-                        executor.startStep(entry.jobId, nextStep, currentTick);
+                        executor.startStep(entry.jobId, entry.state.getPlanRev(), nextStep, level, companion, currentTick);
                         ActionExecutor.TickOutcome firstTick = executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
                         entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
+                        captureHarvestSummaryIfActive(entry);
                         lastExecStatus = firstTick.status();
                         lastExecDetail = firstTick.detail();
                         lastExecOpId = firstTick.opId();
@@ -1229,6 +1431,17 @@ public final class ActionControl {
                 } else if (decision instanceof PlanDecision.WaitTick wt) {
                     if ("wait_started".equals(wt.getReason()) && companion != null) {
                         companion.releaseAutonomousMovement();
+                    }
+                    if ("step_in_progress".equals(wt.getReason()) && companion != null && !stopped && entry.state.getStepStarted()) {
+                        int lookaheadIndex = entry.state.getStepIndex() + 1;
+                        List<PlanStepDto> curSteps = entry.state.getSteps();
+                        if (lookaheadIndex >= 0 && lookaheadIndex < curSteps.size()) {
+                            executor.prepareNextStepLookahead(
+                                level, companion, entry.jobId, entry.state.getPlanRev(), curSteps.get(lookaheadIndex)
+                            );
+                        } else {
+                            executor.invalidatePreparedLookahead();
+                        }
                     }
                     if (PlanEngine.isChainableWait(wt) && !stopped && !writeIssuedThisTick && nonBlockingStepsIssued < maxNonBlockingSteps) {
                         continue;
@@ -1262,8 +1475,8 @@ public final class ActionControl {
                     ev.put("detail", entry.state.getDetail());
                     ev.put("resumable", false);
                     ev.put("terminal", settledStatus.isTerminal());
-                    eventPublisher.publish(eventType, ev);
                     publishJobSnapshot(entry);
+                    eventPublisher.publish(eventType, ev);
 
                     if (!stopped && !(decision instanceof PlanDecision.Stop) && !(decision instanceof PlanDecision.Invalidate)) {
                         promoteNextEligibleJob();
@@ -1294,22 +1507,61 @@ public final class ActionControl {
         }
         lastObservedInventoryCounts = currentInv;
 
-        if (companion != null && companion.containerMenu instanceof AbstractFurnaceMenu fm) {
+        if (companion != null && companion.containerMenu != null && companion.containerMenu != companion.inventoryMenu) {
+            AbstractContainerMenu menu = companion.containerMenu;
             long gen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
-            String state = fm.isLit() + ":" + fm.getBurnProgress() + ":" + (fm.slots.size() > 2 ? fm.getSlot(2).getItem().getCount() : 0);
-            if (gen == lastObservedFurnaceMenuGen && !state.equals(lastObservedFurnaceState)) {
-                tags.add("menu_data_changed");
+            int slotCount = menu.slots.size();
+            boolean sameMenu = menu == lastWakeSmeltMenu
+                && menu.containerId == lastWakeSmeltContainerId
+                && gen == lastObservedFurnaceMenuGen;
+            CraftingAndSmelting.SmeltingLayout layout;
+            if (lastWakeSmeltLayout != null
+                && sameMenu
+                && slotCount == lastWakeSmeltSlotCount
+                && CraftingAndSmelting.isSmeltingLayoutStable(menu, companion, lastWakeSmeltLayout)) {
+                layout = lastWakeSmeltLayout;
+            } else {
+                layout = CraftingAndSmelting.findSmeltingLayout(menu, companion, null);
+                lastWakeSmeltLayout = layout;
+                lastWakeSmeltMenu = menu;
+                lastWakeSmeltContainerId = menu.containerId;
+                lastWakeSmeltSlotCount = slotCount;
+                if (!sameMenu) {
+                    lastObservedFurnaceState = "";
+                }
             }
-            lastObservedFurnaceMenuGen = gen;
-            lastObservedFurnaceState = state;
-            if (fm.slots.size() > 2 && !fm.getSlot(2).getItem().isEmpty()) {
-                tags.add("furnace_output_ready");
+            CraftingAndSmelting.FurnaceStatusSnapshot snap = layout != null
+                ? CraftingAndSmelting.inspectFurnace(companion, layout)
+                : null;
+            if (snap != null) {
+                String state = snap.progressKnown()
+                    ? (snap.isLit() + ":" + snap.cookProgress() + ":" + snap.resultCount() + ":" + snap.resultItemId())
+                    : (snap.inputCount() + ":" + snap.inputItemId() + ":" + snap.fuelCount() + ":" + snap.resultCount() + ":" + snap.resultItemId());
+                if (sameMenu && !state.equals(lastObservedFurnaceState)) {
+                    tags.add("menu_data_changed");
+                }
+                lastObservedFurnaceMenuGen = gen;
+                lastObservedFurnaceState = state;
+                if (snap.resultCount() > 0) {
+                    tags.add("furnace_output_ready");
+                }
+            } else {
+                lastObservedFurnaceMenuGen = gen;
+                lastObservedFurnaceState = "";
             }
         } else {
-            lastObservedFurnaceMenuGen = -1L;
-            lastObservedFurnaceState = "";
+            clearWakeSmeltCache();
         }
         return Set.copyOf(tags);
+    }
+
+    private void clearWakeSmeltCache() {
+        lastWakeSmeltLayout = null;
+        lastWakeSmeltMenu = null;
+        lastWakeSmeltContainerId = -1;
+        lastWakeSmeltSlotCount = -1;
+        lastObservedFurnaceMenuGen = -1L;
+        lastObservedFurnaceState = "";
     }
 
     private void clearJobVolatileState(JobEntry entry) {
@@ -1479,34 +1731,8 @@ public final class ActionControl {
                 : (activeJobId != null ? jobsById.get(activeJobId) : null));
         if (entry == null) return null;
         entry.mcpRoundtrips++;
-        long durationMs = (entry.settledAtMs > 0 ? entry.settledAtMs : System.currentTimeMillis()) - entry.submittedAtMs;
-        TaskMetricsView metrics = new TaskMetricsView(
-            entry.modelWakeups, entry.mcpRoundtrips, Math.max(0L, durationMs), "unmeasured", "unmeasured"
-        );
-        return new JobQuerySnapshot(
-            entry.jobId,
-            entry.requestId,
-            entry.state.getWorldId(),
-            entry.state.getPlanRev(),
-            entry.state.getStatus(),
-            entry.state.getPauseReason(),
-            entry.state.getDetail(),
-            journal.buildJobReceipt(entry.jobId),
-            entry.state.toDecisionTrace(),
-            metrics,
-            entry.queueStatusSummary()
-        );
-    }
-
-    private static int countFreeInventorySlots(@Nullable CompanionPlayer companion) {
-        if (companion == null || companion.getInventory() == null) return 36;
-        int free = 0;
-        var items = companion.getInventory().items;
-        for (int i = 0; i < Math.min(36, items.size()); i++) {
-            ItemStack st = items.get(i);
-            if (st == null || st.isEmpty()) free++;
-        }
-        return free;
+        publishJobSnapshot(entry);
+        return publishedJobSnapshots.get(entry.jobId);
     }
 
     private static float computeMainHandDurabilityRatio(@Nullable CompanionPlayer companion) {

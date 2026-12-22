@@ -6,6 +6,8 @@ import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ItemView;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import net.minecraft.core.BlockPos;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
@@ -116,6 +118,7 @@ public final class CompanionLifecycle {
     public JoinResult join(@Nullable ServerPlayer boundOwner) {
         // Idempotent repeat join: never duplicate inventory, never teleport!
         if (activePlayer != null && !activePlayer.isRemoved()) {
+            if (!activePlayer.isAlive()) return joinedAfterDeath();
             return new JoinResult(
                 activePlayer.getUUID(),
                 activePlayer.getGameProfile().getName(),
@@ -141,13 +144,20 @@ public final class CompanionLifecycle {
         CompoundTag savedTag = server.getPlayerList().load(player);
         boolean spawnedFresh = (savedTag == null && !store.isCompanionEverSpawned());
 
+        ServerLevel initialLevel = spawnedFresh && boundOwner != null ? boundOwner.serverLevel() : overworld;
+        BlockPos firstSpawn = null;
         if (savedTag == null) {
-            BlockPos spawnPos = findSafeSpawnNear(overworld, boundOwner != null ? boundOwner.blockPosition() : overworld.getSharedSpawnPos());
-            player.moveTo(spawnPos.getX() + 0.5, spawnPos.getY(), spawnPos.getZ() + 0.5, 0.0F, 0.0F);
+            if (!spawnedFresh) {
+                conn.closeEmbedded();
+                throw new IllegalStateException("Companion playerdata is missing. Restore the save before joining.");
+            }
+            firstSpawn = findSafeSpawnNear(initialLevel, boundOwner == null
+                ? initialLevel.getSharedSpawnPos() : boundOwner.blockPosition());
+            if (firstSpawn == null) {
+                conn.closeEmbedded();
+                throw new IllegalStateException("No safe loaded first spawn near the owner");
+            }
         }
-
-        player.setGameMode(GameType.SURVIVAL);
-        player.setHealth(player.getHealth() <= 0 ? player.getMaxHealth() : player.getHealth());
 
         // Register in PlayerList and ServerLevel cleanly using real Minecraft player lifecycle
         server.getPlayerList().placeNewPlayer(conn, player);
@@ -156,18 +166,19 @@ public final class CompanionLifecycle {
         player.setGameMode(GameType.SURVIVAL);
         clearSpawnInvulnerability(player);
 
-        // If fresh spawn, place safely beside owner (placeNewPlayer may put fresh player at world spawn)
-        if (spawnedFresh && boundOwner != null) {
-            BlockPos safe = findSafeSpawnNear(overworld, boundOwner.blockPosition());
-            player.teleportTo(overworld, safe.getX() + 0.5, safe.getY(), safe.getZ() + 0.5, 0.0F, 0.0F);
+        this.activePlayer = player;
+        this.activeConnection = conn;
+        this.holdingChunkTickets = true;
+        // PlayerList can restore Health and Pos again during login. Only a dead player uses respawn.
+        if (!player.isAlive()) return joinedAfterDeath();
+        if (firstSpawn != null) {
+            player.teleportTo(initialLevel, firstSpawn.getX() + 0.5, firstSpawn.getY(), firstSpawn.getZ() + 0.5, 0, 0);
+            player.serverLevel().getChunkSource().move(player);
         }
 
         store.markCompanionSpawned();
         store.setCompanionWasPresentOnShutdown(true);
 
-        this.activePlayer = player;
-        this.activeConnection = conn;
-        this.holdingChunkTickets = true;
         applySkinLayersAndSync(player);
 
         return new JoinResult(
@@ -210,7 +221,16 @@ public final class CompanionLifecycle {
         return new LeaveResult(store.getCompanionUuid(), true, true, true);
     }
 
-    public CompanionPlayer respawn(@Nullable ServerPlayer boundOwner) {
+    private JoinResult joinedAfterDeath() {
+        CompanionPlayer player = respawn();
+        store.markCompanionSpawned();
+        store.setCompanionWasPresentOnShutdown(true);
+        return new JoinResult(player.getUUID(), player.getGameProfile().getName(), false, false,
+            BlockPosDto.from(player.blockPosition()), snapshotInventory(player));
+    }
+
+    private CompanionPlayer respawn() {
+        if (server.isHardcore()) throw new IllegalStateException("Hardcore world does not permit respawn");
         UUID uuid = store.getCompanionUuid();
         String name = store.getCompanionName();
         ServerLevel overworld = server.overworld();
@@ -240,29 +260,21 @@ public final class CompanionLifecycle {
                     }
                 }
             }
-            activePlayer.clearMovementIntent();
-            activePlayer.closeContainer();
-            server.getPlayerList().remove(activePlayer);
-            if (activeConnection != null) {
-                activeConnection.closeEmbedded();
-            }
-            activePlayer = null;
-            activeConnection = null;
         }
-
         if (respawnPos == null) {
             respawnLevel = overworld;
-            respawnPos = findSafeSpawnNear(overworld, boundOwner != null ? boundOwner.blockPosition() : overworld.getSharedSpawnPos());
+            respawnPos = findSafeSpawnNear(overworld, overworld.getSharedSpawnPos());
         }
-
-        resetEvidenceSession();
+        if (respawnPos == null) {
+            throw new IllegalStateException("No safe loaded respawn at bed, anchor or world spawn");
+        }
+        // Keep the dead instance intact until a valid destination is known.
+        leave(false);
         GameProfile profile = new GameProfile(uuid, name);
         CompanionConnection conn = new CompanionConnection();
         CompanionPlayer fresh = new CompanionPlayer(server, respawnLevel, profile, hooks);
         fresh.connection = new CompanionPacketListener(server, conn, fresh);
 
-        fresh.setHealth(fresh.getMaxHealth());
-        fresh.getFoodData().setFoodLevel(20);
         fresh.moveTo(respawnPos.getX() + 0.5, respawnPos.getY(), respawnPos.getZ() + 0.5, savedRespawnAngle, 0.0F);
         if (savedRespawnAnchor != null && savedRespawnDim != null && respawnLevel.dimension().equals(savedRespawnDim)) {
             fresh.setRespawnPosition(savedRespawnDim, savedRespawnAnchor, savedRespawnAngle, savedRespawnForced, false);
@@ -272,8 +284,17 @@ public final class CompanionLifecycle {
         fresh.connection = new CompanionPacketListener(server, conn, fresh);
         fresh.setGameMode(GameType.SURVIVAL);
         fresh.setHealth(fresh.getMaxHealth());
+        fresh.deathTime = 0;
+        fresh.hurtTime = 0;
+        fresh.fallDistance = 0;
+        fresh.clearFire();
+        fresh.setAirSupply(fresh.getMaxAirSupply());
+        fresh.setDeltaMovement(Vec3.ZERO);
+        fresh.getFoodData().setFoodLevel(20);
+        fresh.getFoodData().setSaturation(5.0F);
         clearSpawnInvulnerability(fresh);
         fresh.teleportTo(respawnLevel, respawnPos.getX() + 0.5, respawnPos.getY(), respawnPos.getZ() + 0.5, savedRespawnAngle, 0.0F);
+        fresh.serverLevel().getChunkSource().move(fresh);
 
         this.activePlayer = fresh;
         this.activeConnection = conn;
@@ -343,6 +364,7 @@ public final class CompanionLifecycle {
         }
     }
 
+    @Nullable
     private static BlockPos findSafeSpawnNear(ServerLevel level, BlockPos anchor) {
         int[][] offsets = {
             {1, 0}, {-1, 0}, {0, 1}, {0, -1},
@@ -361,15 +383,20 @@ public final class CompanionLifecycle {
                 return cand.below();
             }
         }
-        return anchor;
+        return isStandable(level, anchor) ? anchor : null;
     }
 
     private static boolean isStandable(Level level, BlockPos feet) {
-        if (!level.hasChunkAt(feet)) return false;
+        if (!level.hasChunkAt(feet) || !level.getWorldBorder().isWithinBounds(feet)
+            || level.isOutsideBuildHeight(feet.above()) || level.isOutsideBuildHeight(feet.below())) return false;
         BlockState below = level.getBlockState(feet.below());
         BlockState at = level.getBlockState(feet);
         BlockState above = level.getBlockState(feet.above());
-        return !below.getCollisionShape(level, feet.below()).isEmpty()
+        if (below.is(Blocks.MAGMA_BLOCK) || below.is(Blocks.CACTUS) || below.is(Blocks.CAMPFIRE)
+            || below.is(Blocks.SOUL_CAMPFIRE) || below.is(Blocks.POWDER_SNOW)
+            || at.is(BlockTags.FIRE) || above.is(BlockTags.FIRE)
+            || !at.getFluidState().isEmpty() || !above.getFluidState().isEmpty()) return false;
+        return below.isFaceSturdy(level, feet.below(), net.minecraft.core.Direction.UP)
             && at.getCollisionShape(level, feet).isEmpty()
             && above.getCollisionShape(level, feet.above()).isEmpty();
     }

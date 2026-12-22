@@ -13,10 +13,14 @@
 
 GeminiOVO 是面向 **Minecraft Java 1.20.1（Forge 47.4.10）** 的进程内生存伙伴模组。伙伴以持久化 `ServerPlayer` 形态留在存档中，由内置 Kotlin `PlanEngine` 执行有界多步计划，并通过本机回环 Streamable HTTP MCP 接口（默认 `http://127.0.0.1:38472/mcp`）接入支持 MCP 的 AI 客户端。
 
+[通用交互架构](<docs/00. 顶层：伙伴通用交互.md>) · [按需获取与增量处理](<docs/16. 感知：按需获取与增量处理.md>)
+
 ## 环境与构建
 
+Forge 构建与检查使用 JDK 17。离线检查不能证明实际游戏中的动作和动画表现。
+
 - **环境**：JDK 17（Windows 非 ASCII 路径下请将 `JAVA_HOME` 指向 JDK 17）、Minecraft Java 1.20.1、Forge 47.4.10。
-- **Node.js（可选）**：仅在使用 `plugin/forge-mcp-bridge.mjs` 将 stdio MCP 客户端桥接到 Forge HTTP 端点时需要（无第三方依赖，使用原生 `fetch`）。
+- **Node.js（可选）**：玩家仅在使用 `plugin/forge-mcp-bridge.mjs` 将 stdio MCP 客户端桥接到 Forge HTTP 端点时需要（无第三方依赖，使用原生 `fetch`）。
 
 ```powershell
 cd forge
@@ -32,6 +36,8 @@ $env:JAVA_HOME = "C:\path\to\jdk-17"
 
 - **支持 Streamable HTTP 的客户端**：在游戏内执行 `/geminiovo pair` 复制一键链接或 `mcpServers` JSON 配置。
 - **仅支持 stdio MCP 的客户端**：使用 [`plugin/mcp_config.json`](plugin/mcp_config.json) 和零依赖桥接脚本 [`plugin/forge-mcp-bridge.mjs`](plugin/forge-mcp-bridge.mjs) 转发至 `http://127.0.0.1:38472/mcp`。
+
+已挂载工具时直接调用 `companion_join`。直连客户端初始化后保留并回传 `MCP-Session-Id`。首个普通写请求取得写权。重开存档仍保持停止锁，只有绑定主人在游戏里明确解除后才能重新安排任务。
 
 ## 常用游戏内命令
 
@@ -63,7 +69,7 @@ $env:JAVA_HOME = "C:\path\to\jdk-17"
 .\gradlew.bat --no-daemon reviewGate check
 ```
 
-更多研发约定与边界说明见 [AGENTS.md](AGENTS.md)、[docs/design-boundaries.md](docs/design-boundaries.md) 与 [docs/README.md](docs/README.md)。
+研发约定见 [AGENTS.md](AGENTS.md)，具体职责见[交互架构](<docs/10. 架构：全局交互汇总与导读.md>)。
 
 ## 许可
 

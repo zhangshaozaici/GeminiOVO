@@ -188,8 +188,28 @@ public final class CraftingAndSmelting {
         String fuelItemId,
         int resultCount,
         String resultItemId,
-        boolean isLit
-    ) {}
+        boolean isLit,
+        boolean progressKnown
+    ) {
+        public FurnaceStatusSnapshot(
+            int litTime,
+            int cookProgress,
+            int cookTotalTime,
+            int inputCount,
+            String inputItemId,
+            int fuelCount,
+            String fuelItemId,
+            int resultCount,
+            String resultItemId,
+            boolean isLit
+        ) {
+            this(
+                litTime, cookProgress, cookTotalTime,
+                inputCount, inputItemId, fuelCount, fuelItemId,
+                resultCount, resultItemId, isLit, true
+            );
+        }
+    }
 
     private CraftingAndSmelting() {}
 
@@ -411,7 +431,8 @@ public final class CraftingAndSmelting {
         boolean anySlotChanged,
         boolean carriedChanged
     ) {
-        return (anySlotChanged || carriedChanged) ? ResultStatus.ISSUED : fallbackStatus;
+        // Moving ingredients or returning the cursor is not evidence of a crafted output.
+        return fallbackStatus;
     }
 
     public static Map<String, Integer> countInventoryByItem(CompanionPlayer companion) {
@@ -487,9 +508,12 @@ public final class CraftingAndSmelting {
             );
         }
         if (!lookup.ingredientsAvailable()) {
+            String detail = lookup.missingIngredients().isEmpty()
+                ? "Ingredient assignment search budget exhausted for " + lookup.recipeId()
+                : "Missing ingredients for " + lookup.recipeId() + ": " + formatMissing(lookup.missingIngredients());
             return new CraftPrepareResult(
                 ResultStatus.INSUFFICIENT_STOCK,
-                "Missing ingredients for " + lookup.recipeId() + ": " + formatMissing(lookup.missingIngredients()),
+                detail,
                 lookup, null, lookup.nearbyWorkstationPos(), false, -1, 0, 0L, null
             );
         }
@@ -616,7 +640,7 @@ public final class CraftingAndSmelting {
             );
         }
         companion.containerMenu.broadcastChanges();
-        MenuTransfers.MenuSnapshot before = MenuTransfers.captureAllMenuSlotCounts(companion);
+        MenuTransfers.MenuSnapshot before = MenuTransfers.captureAllMenuSlotCounts(companion, currentMenuGen);
         return new CraftPrepareResult(
             ResultStatus.ISSUED, "", lookup, recipe, wsPos, false,
             before.containerId(), before.containerSlotCount(), currentMenuGen, before
@@ -654,10 +678,10 @@ public final class CraftingAndSmelting {
         CraftingLayout layout = (!prepared.usesInventory2x2() && menu == companion.inventoryMenu)
             ? null
             : findCraftingLayout(menu, companion);
-        if (layout == null) {
+        if (layout == null || !before.matchesLiveMenu(menu, prepared.menuGeneration())) {
             return new CraftStepResult(
                 failDelta(prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
-                    prepared.menuGeneration(), "Crafting menu closed or layout unavailable before clicking"),
+                    prepared.menuGeneration(), "Crafting menu closed, replaced, or layout unavailable before clicking"),
                 null
             );
         }
@@ -673,31 +697,42 @@ public final class CraftingAndSmelting {
         }
 
         if (!clearSlotsToInventory(menu, companion, layout.gridSlots(), canContinue)) {
-            menu.broadcastChanges();
-            MenuTransfers.MenuSnapshot afterClearFail = MenuTransfers.captureAllMenuSlotCounts(companion);
-            Map<Integer, PacketEvidenceBus.SlotItemSnapshot> changedClearFail = before.diffSlotsAgainst(afterClearFail);
-            boolean carriedClearFail = before.carriedDiffersFrom(afterClearFail);
-            ResultStatus status = classifyPostClickResult(ResultStatus.FAILED, !changedClearFail.isEmpty(), carriedClearFail);
+            boolean sameWindow = before.matchesLiveMenu(menu, prepared.menuGeneration());
+            if (sameWindow) {
+                menu.broadcastChanges();
+            }
+            MenuTransfers.MenuSnapshot afterClearFail = MenuTransfers.captureAllMenuSlotCounts(
+                companion, sameWindow ? prepared.menuGeneration() : -1L
+            );
+            MenuTransfers.ClickDiff clearDiff = MenuTransfers.diffClick(before, afterClearFail, false);
+            ResultStatus status = clearDiff.menuReplaced()
+                ? ResultStatus.FAILED
+                : classifyPostClickResult(ResultStatus.FAILED, !clearDiff.changedSlots().isEmpty(), clearDiff.carriedChanged());
             return new CraftStepResult(new MenuDeltaExecutionResult(
-                status, "Crafting grid is occupied and cannot be cleared to inventory",
+                status,
+                clearDiff.menuReplaced() ? "Crafting menu closed or replaced while clearing grid" : "Crafting grid is occupied and cannot be cleared to inventory",
                 prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
                 prepared.menuGeneration(), before, afterClearFail,
-                changedClearFail, carriedClearFail, lookup.outputItemId(), lookup.outputCount()
+                clearDiff.changedSlots(), clearDiff.carriedChanged(), lookup.outputItemId(), lookup.outputCount()
             ), null);
         }
 
         List<GridPlacement> placements = buildGridPlacements(recipe, layout.gridSlots(), layout.gridWidth(), layout.gridHeight());
         if (placements == null) {
-            menu.broadcastChanges();
-            MenuTransfers.MenuSnapshot afterFitFail = MenuTransfers.captureAllMenuSlotCounts(companion);
-            Map<Integer, PacketEvidenceBus.SlotItemSnapshot> changedFitFail = before.diffSlotsAgainst(afterFitFail);
-            boolean carriedFitFail = before.carriedDiffersFrom(afterFitFail);
-            ResultStatus status = classifyPostClickResult(ResultStatus.FAILED, !changedFitFail.isEmpty(), carriedFitFail);
+            boolean sameWindow = before.matchesLiveMenu(menu, prepared.menuGeneration());
+            if (sameWindow) {
+                menu.broadcastChanges();
+            }
+            MenuTransfers.MenuSnapshot afterFitFail = MenuTransfers.captureAllMenuSlotCounts(
+                companion, sameWindow ? prepared.menuGeneration() : -1L
+            );
+            MenuTransfers.ClickDiff fitDiff = MenuTransfers.diffClick(before, afterFitFail, false);
+            ResultStatus status = classifyPostClickResult(ResultStatus.FAILED, !fitDiff.changedSlots().isEmpty(), fitDiff.carriedChanged());
             return new CraftStepResult(new MenuDeltaExecutionResult(
                 status, "Recipe ingredients do not fit in " + layout.gridWidth() + "x" + layout.gridHeight() + " grid",
                 prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
                 prepared.menuGeneration(), before, afterFitFail,
-                changedFitFail, carriedFitFail, lookup.outputItemId(), lookup.outputCount()
+                fitDiff.changedSlots(), fitDiff.carriedChanged(), lookup.outputItemId(), lookup.outputCount()
             ), null);
         }
 
@@ -734,24 +769,28 @@ public final class CraftingAndSmelting {
         }
         AbstractContainerMenu menu = prepared.usesInventory2x2() ? companion.inventoryMenu : companion.containerMenu;
         if ((prepared.usesInventory2x2() && menu != companion.inventoryMenu)
-            || (!prepared.usesInventory2x2() && (menu == companion.inventoryMenu || findCraftingLayout(menu, companion) == null))) {
+            || (!prepared.usesInventory2x2() && (menu == companion.inventoryMenu || findCraftingLayout(menu, companion) == null))
+            || !before.matchesLiveMenu(menu, prepared.menuGeneration())) {
             return new CraftStepResult(
                 failDelta(prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
-                    prepared.menuGeneration(), "Crafting menu closed while awaiting result slot"),
+                    prepared.menuGeneration(), "Crafting menu closed or replaced while awaiting result slot"),
                 null
             );
         }
         BooleanSupplier canContinue = craftCanContinue(level, companion, accessPolicy, prepared, menu, isStoppedSupplier);
         if (!canContinue.getAsBoolean()) {
-            clearSlotsToInventory(menu, companion, pending.gridSlots(), () -> companion.containerMenu == menu);
-            returnCarriedToInventory(menu, companion);
-            menu.broadcastChanges();
-            MenuTransfers.MenuSnapshot afterAbort = MenuTransfers.captureAllMenuSlotCounts(companion);
+            // Do NOT issue cleanup clicks after stop, menu change, or revocation; leave real menu & cursor intact.
+            boolean sameWindow = before.matchesLiveMenu(menu, prepared.menuGeneration());
+            MenuTransfers.MenuSnapshot afterAbort = MenuTransfers.captureAllMenuSlotCounts(
+                companion, sameWindow ? prepared.menuGeneration() : -1L
+            );
+            MenuTransfers.ClickDiff abortDiff = MenuTransfers.diffClick(before, afterAbort, false);
             return new CraftStepResult(new MenuDeltaExecutionResult(
-                ResultStatus.ABORTED, "Craft revoked while awaiting result slot",
+                ResultStatus.ABORTED,
+                abortDiff.menuReplaced() ? "Crafting menu replaced while awaiting result slot" : "Craft revoked while awaiting result slot",
                 prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
                 prepared.menuGeneration(), before, afterAbort,
-                before.diffSlotsAgainst(afterAbort), before.carriedDiffersFrom(afterAbort),
+                abortDiff.changedSlots(), abortDiff.carriedChanged(),
                 lookup.outputItemId(), lookup.outputCount()
             ), null);
         }
@@ -764,24 +803,39 @@ public final class CraftingAndSmelting {
                     pending.batchesCrafted(), pending.batchesRemaining(),
                     pending.pollsRemaining() - 1, pending.remainingBudget()
                 );
-                MenuTransfers.MenuSnapshot cur = MenuTransfers.captureAllMenuSlotCounts(companion);
+                MenuTransfers.MenuSnapshot cur = MenuTransfers.captureAllMenuSlotCounts(companion, prepared.menuGeneration());
+                MenuTransfers.ClickDiff waitDiff = MenuTransfers.waitingDelayedDiff(
+                    before, cur, "Awaiting deferred crafting result slot (" + (pending.pollsRemaining() - 1) + " poll(s) left)"
+                );
+                if (waitDiff.menuReplaced()) {
+                    return new CraftStepResult(failDelta(
+                        prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
+                        prepared.menuGeneration(), "Crafting menu replaced while awaiting result slot"
+                    ), null);
+                }
                 return new CraftStepResult(new MenuDeltaExecutionResult(
                     ResultStatus.PENDING_RESULT,
-                    "Awaiting deferred crafting result slot (" + (pending.pollsRemaining() - 1) + " poll(s) left)",
+                    waitDiff.detail(),
                     prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
-                    prepared.menuGeneration(), before, cur, Map.of(), false,
+                    prepared.menuGeneration(), before, cur, waitDiff.changedSlots(), waitDiff.carriedChanged(),
                     lookup.outputItemId(), lookup.outputCount()
                 ), next);
             }
             clearSlotsToInventory(menu, companion, pending.gridSlots(), canContinue);
-            returnCarriedToInventory(menu, companion);
-            menu.broadcastChanges();
+            returnCarriedToInventory(menu, companion, canContinue);
+            if (before.matchesLiveMenu(menu, prepared.menuGeneration())) {
+                menu.broadcastChanges();
+            }
             return finishCraftDelta(level, companion, prepared, before, pending.batchesCrafted(),
-                "Could not assemble recipe in crafting grid after waiting for result slot");
+                "Could not assemble recipe in crafting grid after waiting for result slot", !canContinue.getAsBoolean());
         }
 
-        menu.clicked(pending.resultSlot(), 0, ClickType.QUICK_MOVE, companion);
+        boolean gained = takeCraftResult(menu, companion, pending.resultSlot(), lookup.outputItemId(), canContinue);
         clearSlotsToInventory(menu, companion, pending.gridSlots(), canContinue);
+        if (!gained) {
+            return finishCraftDelta(level, companion, prepared, before, pending.batchesCrafted(),
+                "Result click did not add expected output to inventory", !canContinue.getAsBoolean());
+        }
         int crafted = pending.batchesCrafted() + 1;
         int remaining = Math.max(0, pending.batchesRemaining() - 1);
         if (remaining > 0 && canContinue.getAsBoolean()) {
@@ -796,9 +850,11 @@ public final class CraftingAndSmelting {
                 );
             }
         }
-        returnCarriedToInventory(menu, companion);
-        menu.broadcastChanges();
-        return finishCraftDelta(level, companion, prepared, before, crafted, null);
+        returnCarriedToInventory(menu, companion, canContinue);
+        if (before.matchesLiveMenu(menu, prepared.menuGeneration())) {
+            menu.broadcastChanges();
+        }
+        return finishCraftDelta(level, companion, prepared, before, crafted, null, !canContinue.getAsBoolean());
     }
 
     private static BooleanSupplier craftCanContinue(
@@ -813,6 +869,7 @@ public final class CraftingAndSmelting {
             && companion.isAlive()
             && !companion.isRemoved()
             && companion.containerMenu == menu
+            && menu.containerId == prepared.menuContainerId()
             && (prepared.workstationPos() == null
                 || accessPolicy.checkContainerAccess(level, prepared.workstationPos()) == AccessPolicy.ContainerAccess.ALLOWED);
     }
@@ -836,57 +893,149 @@ public final class CraftingAndSmelting {
         RecipeLookup.LookupResult lookup = prepared.lookup();
         int batchesCrafted = alreadyCrafted;
         int remaining = batchesRemaining;
+        boolean aborted = false;
         while (remaining > 0) {
             if (!canContinue.getAsBoolean()) {
+                aborted = true;
+                break;
+            }
+            List<Integer> playerSlotIndices = new ArrayList<>();
+            List<ItemStack> playerSlotStacks = new ArrayList<>();
+            List<Ingredient> neededIngredients = new ArrayList<>(placements.size());
+            for (int i = 0; i < menu.slots.size(); i++) {
+                Slot slot = menu.slots.get(i);
+                if (!MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
+                ItemStack st = slot.getItem();
+                if (!st.isEmpty() && slot.mayPickup(companion)) {
+                    playerSlotIndices.add(i);
+                    playerSlotStacks.add(st);
+                }
+            }
+            for (GridPlacement gp : placements) {
+                neededIngredients.add(gp.ingredient());
+            }
+            RecipeLookup.AssignmentResult plan = RecipeLookup.planBatchSlotAssignments(
+                neededIngredients, playerSlotStacks, remainingBudget
+            );
+            if (plan.status() != RecipeLookup.AssignmentStatus.SATISFIED) {
                 break;
             }
             boolean placedAll = true;
-            for (GridPlacement gp : placements) {
+            for (int pIdx = 0; pIdx < placements.size(); pIdx++) {
+                GridPlacement gp = placements.get(pIdx);
                 if (!canContinue.getAsBoolean()) {
+                    aborted = true;
                     placedAll = false;
                     break;
                 }
-                int srcSlot = findMatchingPlayerSlot(menu, companion, gp.ingredient(), remainingBudget);
+                int srcSlot = -1;
+                int candIdx = pIdx < plan.assignedCandidates().length ? plan.assignedCandidates()[pIdx] : -1;
+                int plannedSlot = (candIdx >= 0 && candIdx < playerSlotIndices.size()) ? playerSlotIndices.get(candIdx) : -1;
+                if (plannedSlot >= 0 && plannedSlot < menu.slots.size()) {
+                    Slot slot = menu.slots.get(plannedSlot);
+                    ItemStack st = slot.getItem();
+                    if (MenuTransfers.isPlayerInventorySlot(slot, companion)
+                        && !st.isEmpty() && slot.mayPickup(companion) && gp.ingredient().test(st)
+                        && (remainingBudget == null || remainingBudget.getOrDefault(PacketEvidenceBus.itemIdOf(st), 0) > 0)) {
+                        srcSlot = plannedSlot;
+                    }
+                }
+                if (srcSlot < 0) {
+                    srcSlot = findMatchingPlayerSlot(menu, companion, gp.ingredient(), remainingBudget);
+                }
                 if (srcSlot < 0) {
                     placedAll = false;
                     break;
                 }
                 String pickedId = PacketEvidenceBus.itemIdOf(menu.slots.get(srcSlot).getItem());
                 if (!moveOneItemViaClicks(menu, companion, srcSlot, gp.gridSlot(), canContinue)) {
+                    if (!canContinue.getAsBoolean()) {
+                        aborted = true;
+                    }
                     placedAll = false;
                     break;
                 }
                 decrementBudget(remainingBudget, pickedId);
             }
             if (!placedAll) {
-                clearSlotsToInventory(menu, companion, gridSlots, canContinue);
+                if (!aborted && canContinue.getAsBoolean()) {
+                    clearSlotsToInventory(menu, companion, gridSlots, canContinue);
+                }
+                break;
+            }
+            if (!canContinue.getAsBoolean()) {
+                aborted = true;
                 break;
             }
             ItemStack preview = menu.slots.get(resultSlot).getItem();
             if (preview.isEmpty()) {
-                returnCarriedToInventory(menu, companion);
-                menu.broadcastChanges();
+                returnCarriedToInventory(menu, companion, canContinue);
+                if (before.matchesLiveMenu(menu, prepared.menuGeneration())) {
+                    menu.broadcastChanges();
+                }
                 PendingCraftState pending = new PendingCraftState(
                     prepared, gridSlots, gridWidth, gridHeight, resultSlot,
                     batchesCrafted, remaining, 3, remainingBudget
                 );
-                MenuTransfers.MenuSnapshot cur = MenuTransfers.captureAllMenuSlotCounts(companion);
+                MenuTransfers.MenuSnapshot cur = MenuTransfers.captureAllMenuSlotCounts(companion, prepared.menuGeneration());
+                MenuTransfers.ClickDiff waitDiff = MenuTransfers.waitingDelayedDiff(
+                    before, cur, "Awaiting deferred crafting result slot for " + lookup.recipeId()
+                );
+                if (waitDiff.menuReplaced()) {
+                    return new CraftStepResult(failDelta(
+                        prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
+                        prepared.menuGeneration(), "Crafting menu closed or replaced before result slot populated"
+                    ), null);
+                }
                 return new CraftStepResult(new MenuDeltaExecutionResult(
                     ResultStatus.PENDING_RESULT,
-                    "Awaiting deferred crafting result slot for " + lookup.recipeId(),
+                    waitDiff.detail(),
                     prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
-                    prepared.menuGeneration(), before, cur, Map.of(), false,
+                    prepared.menuGeneration(), before, cur, waitDiff.changedSlots(), waitDiff.carriedChanged(),
                     lookup.outputItemId(), lookup.outputCount()
                 ), pending);
             }
-            menu.clicked(resultSlot, 0, ClickType.QUICK_MOVE, companion);
+            boolean gained = takeCraftResult(menu, companion, resultSlot, lookup.outputItemId(), canContinue);
+            if (!canContinue.getAsBoolean()) {
+                aborted = true;
+                if (gained) {
+                    batchesCrafted++;
+                }
+                break;
+            }
             clearSlotsToInventory(menu, companion, gridSlots, canContinue);
+            if (!gained) break;
             batchesCrafted++;
             remaining--;
         }
-        returnCarriedToInventory(menu, companion);
-        menu.broadcastChanges();
-        return finishCraftDelta(level, companion, prepared, before, batchesCrafted, null);
+        if (!aborted && canContinue.getAsBoolean()) {
+            returnCarriedToInventory(menu, companion, canContinue);
+        }
+        if (before.matchesLiveMenu(menu, prepared.menuGeneration())) {
+            menu.broadcastChanges();
+        }
+        return finishCraftDelta(level, companion, prepared, before, batchesCrafted, null, aborted);
+    }
+
+    private static boolean takeCraftResult(AbstractContainerMenu menu, CompanionPlayer companion,
+        int resultSlot, String expectedId, BooleanSupplier canContinue) {
+        if (!canContinue.getAsBoolean() || companion.containerMenu != menu) return false;
+        ItemStack result = menu.slots.get(resultSlot).getItem().copy();
+        if (result.isEmpty() || !expectedId.equals(PacketEvidenceBus.itemIdOf(result))) return false;
+        int before = countMatchingStack(companion, result);
+        menu.clicked(resultSlot, 0, ClickType.QUICK_MOVE, companion);
+        if (companion.containerMenu == menu) {
+            menu.broadcastChanges();
+        }
+        return countMatchingStack(companion, result) - before >= result.getCount();
+    }
+
+    private static int countMatchingStack(CompanionPlayer companion, ItemStack sample) {
+        int count = 0;
+        for (var stack : companion.getInventory().items) {
+            if (ItemStack.isSameItemSameTags(stack, sample)) count += stack.getCount();
+        }
+        return count;
     }
 
     private static CraftStepResult finishCraftDelta(
@@ -895,28 +1044,52 @@ public final class CraftingAndSmelting {
         CraftPrepareResult prepared,
         MenuTransfers.MenuSnapshot before,
         int batchesCrafted,
-        @Nullable String zeroBatchReason
+        @Nullable String zeroBatchReason,
+        boolean aborted
     ) {
         RecipeLookup.LookupResult lookup = prepared.lookup();
         Recipe<?> recipe = prepared.recipe();
-        MenuTransfers.MenuSnapshot after = MenuTransfers.captureAllMenuSlotCounts(companion);
-        Map<Integer, PacketEvidenceBus.SlotItemSnapshot> changed = before.diffSlotsAgainst(after);
-        boolean carriedChanged = before.carriedDiffersFrom(after);
-        if (changed.isEmpty() && !carriedChanged) {
+        AbstractContainerMenu liveMenu = prepared.usesInventory2x2() ? companion.inventoryMenu : companion.containerMenu;
+        boolean sameWindow = before.matchesLiveMenu(liveMenu, prepared.menuGeneration());
+        MenuTransfers.MenuSnapshot after = MenuTransfers.captureAllMenuSlotCounts(
+            companion, sameWindow ? prepared.menuGeneration() : -1L
+        );
+        MenuTransfers.ClickDiff diff = MenuTransfers.diffClick(before, after, false);
+        if (diff.menuReplaced()) {
+            return new CraftStepResult(new MenuDeltaExecutionResult(
+                ResultStatus.FAILED,
+                "Crafting menu closed or replaced during craft",
+                prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
+                prepared.menuGeneration(), before, after, Map.of(), false,
+                lookup.outputItemId(), 0
+            ), null);
+        }
+        Map<Integer, PacketEvidenceBus.SlotItemSnapshot> changed = diff.changedSlots();
+        boolean carriedChanged = diff.carriedChanged();
+        if (aborted) {
+            return new CraftStepResult(new MenuDeltaExecutionResult(
+                ResultStatus.ABORTED,
+                "Craft aborted mid-operation (batches=" + batchesCrafted + ")",
+                prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
+                prepared.menuGeneration(), before, after, changed, carriedChanged,
+                lookup.outputItemId(), 0
+            ), null);
+        }
+        if (batchesCrafted == 0 || (changed.isEmpty() && !carriedChanged)) {
             return new CraftStepResult(new MenuDeltaExecutionResult(
                 batchesCrafted == 0 ? ResultStatus.INSUFFICIENT_STOCK : ResultStatus.NO_OP,
                 batchesCrafted == 0
                     ? (zeroBatchReason != null ? zeroBatchReason : "Could not assemble recipe in crafting grid")
                     : "Craft changed no slots",
                 prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
-                prepared.menuGeneration(), before, after, Map.of(), false,
-                lookup.outputItemId(), lookup.outputCount()
+                prepared.menuGeneration(), before, after, changed, carriedChanged,
+                lookup.outputItemId(), 0
             ), null);
         }
         int perBatch = Math.max(1, recipe.getResultItem(level.registryAccess()).getCount());
         return new CraftStepResult(new MenuDeltaExecutionResult(
-            ResultStatus.ISSUED,
-            "Issued craft clicks for " + batchesCrafted + " batch(es) of " + lookup.recipeId(),
+            batchesCrafted >= Math.max(1, lookup.batches()) ? ResultStatus.ISSUED : ResultStatus.INSUFFICIENT_STOCK,
+            "Confirmed output for " + batchesCrafted + " batch(es) of " + lookup.recipeId(),
             prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
             prepared.menuGeneration(), before, after, changed, carriedChanged,
             lookup.outputItemId(), Math.max(1, batchesCrafted * perBatch)
@@ -1063,7 +1236,7 @@ public final class CraftingAndSmelting {
             );
         }
         companion.containerMenu.broadcastChanges();
-        MenuTransfers.MenuSnapshot before = MenuTransfers.captureAllMenuSlotCounts(companion);
+        MenuTransfers.MenuSnapshot before = MenuTransfers.captureAllMenuSlotCounts(companion, currentMenuGen);
         return new CraftPrepareResult(
             ResultStatus.ISSUED, "", lookup, recipe, wsPos, false,
             before.containerId(), before.containerSlotCount(), currentMenuGen, before
@@ -1107,11 +1280,12 @@ public final class CraftingAndSmelting {
             && companion.isAlive()
             && !companion.isRemoved()
             && companion.containerMenu == furnaceMenu
+            && furnaceMenu.containerId == prepared.menuContainerId()
             && (prepared.workstationPos() == null
                 || accessPolicy.checkContainerAccess(level, prepared.workstationPos()) == AccessPolicy.ContainerAccess.ALLOWED);
-        if (!canContinue.getAsBoolean()) {
+        if (!canContinue.getAsBoolean() || !before.matchesLiveMenu(furnaceMenu, prepared.menuGeneration())) {
             return new MenuDeltaExecutionResult(
-                ResultStatus.ABORTED, "smelt_load revoked before click",
+                ResultStatus.ABORTED, "smelt_load revoked or furnace menu replaced before click",
                 prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
                 prepared.menuGeneration(), before, before, Map.of(), false,
                 lookup.outputItemId(), requestedCount
@@ -1148,19 +1322,39 @@ public final class CraftingAndSmelting {
             }
         }
 
+        if (!canContinue.getAsBoolean()) {
+            boolean sameWindow = before.matchesLiveMenu(companion.containerMenu, prepared.menuGeneration());
+            MenuTransfers.MenuSnapshot afterAbort = MenuTransfers.captureAllMenuSlotCounts(
+                companion, sameWindow ? prepared.menuGeneration() : -1L
+            );
+            MenuTransfers.ClickDiff abortDiff = MenuTransfers.diffClick(before, afterAbort, false);
+            return new MenuDeltaExecutionResult(
+                abortDiff.menuReplaced() ? ResultStatus.FAILED : ResultStatus.ABORTED,
+                abortDiff.menuReplaced() ? "Furnace menu closed or replaced during smelt_load" : "smelt_load aborted mid-operation",
+                prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
+                prepared.menuGeneration(), before, afterAbort,
+                abortDiff.changedSlots(), abortDiff.carriedChanged(), lookup.outputItemId(), requestedCount
+            );
+        }
+
         ItemStack afterInput = furnaceMenu.slots.get(layout.inputSlot()).getItem();
         if (afterInput.isEmpty() || !inputIng.test(afterInput)) {
-            returnCarriedToInventory(furnaceMenu, companion);
-            furnaceMenu.broadcastChanges();
-            MenuTransfers.MenuSnapshot afterNoInput = MenuTransfers.captureAllMenuSlotCounts(companion);
-            Map<Integer, PacketEvidenceBus.SlotItemSnapshot> diffNoInput = before.diffSlotsAgainst(afterNoInput);
-            boolean carriedNoInput = before.carriedDiffersFrom(afterNoInput);
+            returnCarriedToInventory(furnaceMenu, companion, canContinue);
+            if (before.matchesLiveMenu(companion.containerMenu, prepared.menuGeneration())) {
+                furnaceMenu.broadcastChanges();
+            }
+            MenuTransfers.MenuSnapshot afterNoInput = MenuTransfers.captureAllMenuSlotCounts(
+                companion, before.matchesLiveMenu(companion.containerMenu, prepared.menuGeneration()) ? prepared.menuGeneration() : -1L
+            );
+            MenuTransfers.ClickDiff diffNoInput = MenuTransfers.diffClick(before, afterNoInput, false);
             return new MenuDeltaExecutionResult(
-                classifyPostClickResult(ResultStatus.INSUFFICIENT_STOCK, !diffNoInput.isEmpty(), carriedNoInput),
-                "Missing smelt input ingredient for " + lookup.recipeId(),
+                diffNoInput.menuReplaced()
+                    ? ResultStatus.FAILED
+                    : classifyPostClickResult(ResultStatus.INSUFFICIENT_STOCK, !diffNoInput.changedSlots().isEmpty(), diffNoInput.carriedChanged()),
+                diffNoInput.menuReplaced() ? "Furnace menu closed or replaced during smelt_load" : "Missing smelt input ingredient for " + lookup.recipeId(),
                 prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
                 prepared.menuGeneration(), before, afterNoInput,
-                diffNoInput, carriedNoInput, lookup.outputItemId(), requestedCount
+                diffNoInput.changedSlots(), diffNoInput.carriedChanged(), lookup.outputItemId(), requestedCount
             );
         }
 
@@ -1171,16 +1365,22 @@ public final class CraftingAndSmelting {
             if (existingFuel.isEmpty() && !isLit) {
                 int fuelSrc = findFuelPlayerSlot(furnaceMenu, companion, recipe.getType(), fuelItemId, inputSlotToLoad, remainingBudget);
                 if (fuelSrc < 0) {
-                    returnCarriedToInventory(furnaceMenu, companion);
-                    furnaceMenu.broadcastChanges();
-                    MenuTransfers.MenuSnapshot afterNoFuel = MenuTransfers.captureAllMenuSlotCounts(companion);
-                    Map<Integer, PacketEvidenceBus.SlotItemSnapshot> diffNoFuel = before.diffSlotsAgainst(afterNoFuel);
+                    returnCarriedToInventory(furnaceMenu, companion, canContinue);
+                    if (before.matchesLiveMenu(companion.containerMenu, prepared.menuGeneration())) {
+                        furnaceMenu.broadcastChanges();
+                    }
+                    MenuTransfers.MenuSnapshot afterNoFuel = MenuTransfers.captureAllMenuSlotCounts(
+                        companion, before.matchesLiveMenu(companion.containerMenu, prepared.menuGeneration()) ? prepared.menuGeneration() : -1L
+                    );
+                    MenuTransfers.ClickDiff diffNoFuel = MenuTransfers.diffClick(before, afterNoFuel, false);
                     return new MenuDeltaExecutionResult(
-                        diffNoFuel.isEmpty() ? ResultStatus.INSUFFICIENT_STOCK : ResultStatus.ISSUED,
-                        "No valid fuel available for " + lookup.recipeId(),
+                        diffNoFuel.menuReplaced()
+                            ? ResultStatus.FAILED
+                            : (diffNoFuel.changedSlots().isEmpty() ? ResultStatus.INSUFFICIENT_STOCK : ResultStatus.ISSUED),
+                        diffNoFuel.menuReplaced() ? "Furnace menu closed or replaced during smelt_load" : "No valid fuel available for " + lookup.recipeId(),
                         prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
-                        prepared.menuGeneration(), before, afterNoFuel, diffNoFuel,
-                        before.carriedDiffersFrom(afterNoFuel), lookup.outputItemId(), requestedCount
+                        prepared.menuGeneration(), before, afterNoFuel, diffNoFuel.changedSlots(),
+                        diffNoFuel.carriedChanged(), lookup.outputItemId(), requestedCount
                     );
                 }
                 ItemStack chosenStack = furnaceMenu.slots.get(fuelSrc).getItem();
@@ -1200,13 +1400,36 @@ public final class CraftingAndSmelting {
             }
         }
 
-        returnCarriedToInventory(furnaceMenu, companion);
-        furnaceMenu.broadcastChanges();
+        boolean aborted = !canContinue.getAsBoolean();
+        if (!aborted) {
+            returnCarriedToInventory(furnaceMenu, companion, canContinue);
+        }
+        boolean sameWindow = before.matchesLiveMenu(companion.containerMenu, prepared.menuGeneration());
+        if (sameWindow) {
+            furnaceMenu.broadcastChanges();
+        }
 
-        MenuTransfers.MenuSnapshot after = MenuTransfers.captureAllMenuSlotCounts(companion);
-        Map<Integer, PacketEvidenceBus.SlotItemSnapshot> changed = before.diffSlotsAgainst(after);
-        boolean carriedChanged = before.carriedDiffersFrom(after);
-        if (changed.isEmpty() && !carriedChanged) {
+        MenuTransfers.MenuSnapshot after = MenuTransfers.captureAllMenuSlotCounts(
+            companion, sameWindow ? prepared.menuGeneration() : -1L
+        );
+        MenuTransfers.ClickDiff diff = MenuTransfers.diffClick(before, after, false);
+        if (diff.menuReplaced()) {
+            return new MenuDeltaExecutionResult(
+                ResultStatus.FAILED, "Furnace menu closed or replaced during smelt_load",
+                prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
+                prepared.menuGeneration(), before, after, Map.of(), false,
+                lookup.outputItemId(), requestedCount
+            );
+        }
+        if (aborted) {
+            return new MenuDeltaExecutionResult(
+                ResultStatus.ABORTED, "smelt_load aborted mid-operation",
+                prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
+                prepared.menuGeneration(), before, after, diff.changedSlots(), diff.carriedChanged(),
+                lookup.outputItemId(), requestedCount
+            );
+        }
+        if (!diff.hasAnyMutation()) {
             return new MenuDeltaExecutionResult(
                 ResultStatus.NO_OP, "Furnace already loaded",
                 prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
@@ -1217,7 +1440,7 @@ public final class CraftingAndSmelting {
         return new MenuDeltaExecutionResult(
             ResultStatus.ISSUED, "Loaded furnace for " + lookup.recipeId(),
             prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
-            prepared.menuGeneration(), before, after, changed, carriedChanged,
+            prepared.menuGeneration(), before, after, diff.changedSlots(), diff.carriedChanged(),
             lookup.outputItemId(), requestedCount
         );
     }
@@ -1267,7 +1490,7 @@ public final class CraftingAndSmelting {
                 currentMenuGen, null, null, Map.of(), false, "minecraft:air", 0
             );
         }
-        MenuTransfers.MenuSnapshot before = MenuTransfers.captureAllMenuSlotCounts(companion);
+        MenuTransfers.MenuSnapshot before = MenuTransfers.captureAllMenuSlotCounts(companion, currentMenuGen);
         ItemStack resultStack = furnaceMenu.slots.get(layout.outputSlot()).getItem();
         if (resultStack.isEmpty()) {
             return new MenuDeltaExecutionResult(
@@ -1302,10 +1525,12 @@ public final class CraftingAndSmelting {
                 currentMenuGen, before, before, Map.of(), false, outId, 0
             );
         }
+        int initialContainerId = furnaceMenu.containerId;
         BooleanSupplier canContinue = () -> (isStoppedSupplier == null || !isStoppedSupplier.getAsBoolean())
             && companion.isAlive()
             && !companion.isRemoved()
             && companion.containerMenu == furnaceMenu
+            && furnaceMenu.containerId == initialContainerId
             && (furnacePos == null || accessPolicy.checkContainerAccess(level, furnacePos) == AccessPolicy.ContainerAccess.ALLOWED);
         MenuTransfers.ClickExecutionResult clickRes = MenuTransfers.executeGuardedWorkstationClick(
             companion, layout.outputSlot(), 0, ClickType.QUICK_MOVE,
@@ -1316,23 +1541,41 @@ public final class CraftingAndSmelting {
                 furnacePos != null && accessPolicy.checkContainerAccess(level, furnacePos) != AccessPolicy.ContainerAccess.ALLOWED
                     ? ResultStatus.PROTECTION_DENIED : ResultStatus.ABORTED,
                 clickRes.detail(), furnacePos, before.containerId(), before.containerSlotCount(),
-                currentMenuGen, before, before, Map.of(), false, outId, outCount
+                currentMenuGen, before, before, Map.of(), false, outId, 0
             );
         }
-        MenuTransfers.MenuSnapshot after = MenuTransfers.captureAllMenuSlotCounts(companion);
-        Map<Integer, PacketEvidenceBus.SlotItemSnapshot> changed = before.diffSlotsAgainst(after);
-        boolean carriedChanged = before.carriedDiffersFrom(after);
-        if (changed.isEmpty() && !carriedChanged) {
+        boolean sameWindow = !clickRes.menuReplaced() && before.matchesLiveMenu(companion.containerMenu, currentMenuGen);
+        MenuTransfers.MenuSnapshot after = MenuTransfers.captureAllMenuSlotCounts(
+            companion, sameWindow ? currentMenuGen : -1L
+        );
+        MenuTransfers.ClickDiff transferDiff = MenuTransfers.diffTransfer(before, after, false, outId);
+        if (transferDiff.menuReplaced()) {
+            return new MenuDeltaExecutionResult(
+                ResultStatus.FAILED, "Furnace menu closed or replaced during smelt_collect",
+                furnacePos, before.containerId(), before.containerSlotCount(),
+                currentMenuGen, before, after, Map.of(), false, outId, 0
+            );
+        }
+        if (transferDiff.netMoved() <= 0) {
+            if (transferDiff.hasAnyMutation()) {
+                return new MenuDeltaExecutionResult(
+                    ResultStatus.FAILED,
+                    "Furnace output collect mutated slots/cursor without net inventory gain (" + transferDiff.detail() + ")",
+                    furnacePos, before.containerId(), before.containerSlotCount(),
+                    currentMenuGen, before, after, transferDiff.changedSlots(), transferDiff.carriedChanged(), outId, 0
+                );
+            }
             return new MenuDeltaExecutionResult(
                 ResultStatus.NO_OP, "Furnace output collect caused no slot change",
                 furnacePos, before.containerId(), before.containerSlotCount(),
-                currentMenuGen, before, after, Map.of(), false, outId, outCount
+                currentMenuGen, before, after, Map.of(), false, outId, 0
             );
         }
+        int collectedCount = Math.min(Math.max(0, maxCollectCount), transferDiff.netMoved());
         return new MenuDeltaExecutionResult(
-            ResultStatus.ISSUED, "Collected furnace output " + outId + "x" + outCount,
+            ResultStatus.ISSUED, "Collected furnace output " + outId + "x" + collectedCount,
             furnacePos, before.containerId(), before.containerSlotCount(),
-            currentMenuGen, before, after, changed, carriedChanged, outId, outCount
+            currentMenuGen, before, after, transferDiff.changedSlots(), transferDiff.carriedChanged(), outId, collectedCount
         );
     }
 
@@ -1342,17 +1585,35 @@ public final class CraftingAndSmelting {
         @Nullable PacketEvidenceBus evidenceBus,
         long menuGeneration
     ) {
-        AbstractContainerMenu menu = companion.containerMenu;
+        AbstractContainerMenu menu = companion != null ? companion.containerMenu : null;
         SmeltingLayout layout = (menu != null && menu != companion.inventoryMenu)
             ? findSmeltingLayout(menu, companion, null)
             : null;
-        if (layout == null) {
+        return inspectFurnace(companion, layout);
+    }
+
+    @Nullable
+    public static FurnaceStatusSnapshot inspectFurnace(
+        CompanionPlayer companion,
+        @Nullable SmeltingLayout layout
+    ) {
+        if (companion == null || layout == null) {
+            return null;
+        }
+        AbstractContainerMenu menu = companion.containerMenu;
+        if (menu == null || menu == companion.inventoryMenu) {
+            return null;
+        }
+        int size = menu.slots.size();
+        if (layout.inputSlot() < 0 || layout.inputSlot() >= size
+            || layout.outputSlot() < 0 || layout.outputSlot() >= size
+            || layout.fuelSlot() < -1 || layout.fuelSlot() >= size) {
             return null;
         }
         boolean isVanilla = menu instanceof AbstractFurnaceMenu;
         int litTime = isVanilla ? (((AbstractFurnaceMenu) menu).isLit() ? 1 : 0) : 0;
-        int cookProgress = isVanilla ? ((AbstractFurnaceMenu) menu).getBurnProgress() : 0;
-        int cookTotal = isVanilla ? 24 : 200;
+        int cookProgress = isVanilla ? ((AbstractFurnaceMenu) menu).getBurnProgress() : -1;
+        int cookTotal = isVanilla ? 24 : -1;
         ItemStack in = menu.slots.get(layout.inputSlot()).getItem();
         ItemStack fuel = layout.fuelSlot() >= 0 ? menu.slots.get(layout.fuelSlot()).getItem() : ItemStack.EMPTY;
         ItemStack res = menu.slots.get(layout.outputSlot()).getItem();
@@ -1361,8 +1622,48 @@ public final class CraftingAndSmelting {
             in.isEmpty() ? 0 : in.getCount(), PacketEvidenceBus.itemIdOf(in),
             fuel.isEmpty() ? 0 : fuel.getCount(), PacketEvidenceBus.itemIdOf(fuel),
             res.isEmpty() ? 0 : res.getCount(), PacketEvidenceBus.itemIdOf(res),
-            litTime > 0
+            litTime > 0,
+            isVanilla
         );
+    }
+
+    public static boolean isSmeltingLayoutStable(
+        @Nullable AbstractContainerMenu menu,
+        @Nullable CompanionPlayer companion,
+        @Nullable SmeltingLayout layout
+    ) {
+        if (menu == null || layout == null || companion == null || menu == companion.inventoryMenu) {
+            return false;
+        }
+        int size = menu.slots.size();
+        if (menu instanceof AbstractFurnaceMenu) {
+            return layout.inputSlot() == AbstractFurnaceMenu.INGREDIENT_SLOT
+                && layout.fuelSlot() == AbstractFurnaceMenu.FUEL_SLOT
+                && layout.outputSlot() == AbstractFurnaceMenu.RESULT_SLOT
+                && layout.inputSlot() >= 0 && layout.inputSlot() < size
+                && layout.fuelSlot() >= 0 && layout.fuelSlot() < size
+                && layout.outputSlot() >= 0 && layout.outputSlot() < size;
+        }
+        if (layout.inputSlot() < 0 || layout.inputSlot() >= size
+            || layout.outputSlot() < 0 || layout.outputSlot() >= size
+            || layout.fuelSlot() < -1 || layout.fuelSlot() >= size) {
+            return false;
+        }
+        if (layout.inputSlot() == layout.outputSlot()
+            || (layout.fuelSlot() >= 0 && (layout.fuelSlot() == layout.inputSlot() || layout.fuelSlot() == layout.outputSlot()))) {
+            return false;
+        }
+        Slot inSlot = menu.slots.get(layout.inputSlot());
+        Slot outSlot = menu.slots.get(layout.outputSlot());
+        if (MenuTransfers.isPlayerInventorySlot(inSlot, companion)
+            || MenuTransfers.isPlayerInventorySlot(outSlot, companion)) {
+            return false;
+        }
+        if (layout.fuelSlot() >= 0 && MenuTransfers.isPlayerInventorySlot(menu.slots.get(layout.fuelSlot()), companion)) {
+            return false;
+        }
+        ItemStack nonFuelProbe = new ItemStack(Items.IRON_ORE);
+        return outSlot.mayPickup(companion) && !outSlot.mayPlace(nonFuelProbe);
     }
 
     private static RecipeLookup.LookupResult lookupSmeltRecipe(
@@ -1552,13 +1853,15 @@ public final class CraftingAndSmelting {
         int dstSlot,
         BooleanSupplier canContinue
     ) {
-        if (!canContinue.getAsBoolean()) return false;
+        if (!canContinue.getAsBoolean() || companion.containerMenu != menu) return false;
         ItemStack srcStack = menu.slots.get(srcSlot).getItem();
         if (srcStack.isEmpty() || !menu.slots.get(dstSlot).mayPlace(srcStack)) return false;
         menu.clicked(srcSlot, 0, ClickType.PICKUP, companion);
+        if (!canContinue.getAsBoolean() || companion.containerMenu != menu) return false;
         if (menu.getCarried().isEmpty()) return false;
         int carriedBefore = menu.getCarried().getCount();
         menu.clicked(dstSlot, 1, ClickType.PICKUP, companion);
+        if (!canContinue.getAsBoolean() || companion.containerMenu != menu) return false;
         int carriedAfter = menu.getCarried().isEmpty() ? 0 : menu.getCarried().getCount();
         if (!menu.getCarried().isEmpty()) {
             // Return remaining stack back to source slot first, then any eligible player slot.
@@ -1568,7 +1871,7 @@ public final class CraftingAndSmelting {
             if (orig.mayPlace(carried) && (origStack.isEmpty() || ItemStack.isSameItemSameTags(origStack, carried))) {
                 menu.clicked(srcSlot, 0, ClickType.PICKUP, companion);
             }
-            returnCarriedToInventory(menu, companion);
+            returnCarriedToInventory(menu, companion, canContinue);
         }
         return carriedAfter < carriedBefore;
     }
@@ -1582,10 +1885,11 @@ public final class CraftingAndSmelting {
         for (int idx : slotIndices) {
             if (idx < 0 || idx >= menu.slots.size()) continue;
             if (menu.slots.get(idx).getItem().isEmpty()) continue;
-            if (!canContinue.getAsBoolean()) return false;
+            if (!canContinue.getAsBoolean() || companion.containerMenu != menu) return false;
             menu.clicked(idx, 0, ClickType.QUICK_MOVE, companion);
+            if (!canContinue.getAsBoolean() || companion.containerMenu != menu) return false;
             if (!menu.slots.get(idx).getItem().isEmpty()) {
-                returnCarriedToInventory(menu, companion);
+                returnCarriedToInventory(menu, companion, canContinue);
                 return false;
             }
         }
@@ -1594,9 +1898,11 @@ public final class CraftingAndSmelting {
 
     private static void returnCarriedToInventory(
         AbstractContainerMenu menu,
-        CompanionPlayer companion
+        CompanionPlayer companion,
+        BooleanSupplier canContinue
     ) {
         for (int attempt = 0; attempt < 36 && !menu.getCarried().isEmpty(); attempt++) {
+            if (!canContinue.getAsBoolean() || companion.containerMenu != menu) break;
             ItemStack carried = menu.getCarried();
             int target = -1;
             for (int i = 0; i < menu.slots.size(); i++) {
@@ -1623,6 +1929,7 @@ public final class CraftingAndSmelting {
             if (target < 0) break;
             int before = carried.getCount();
             menu.clicked(target, 0, ClickType.PICKUP, companion);
+            if (companion.containerMenu != menu) break;
             int after = menu.getCarried().isEmpty() ? 0 : menu.getCarried().getCount();
             if (after >= before) break;
         }

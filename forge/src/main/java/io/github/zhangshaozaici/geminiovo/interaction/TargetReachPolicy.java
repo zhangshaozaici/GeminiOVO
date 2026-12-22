@@ -5,15 +5,28 @@ import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.util.Mth;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.BoatItem;
+import net.minecraft.world.item.BottleItem;
+import net.minecraft.world.item.BucketItem;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.PlaceOnWaterBlockItem;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.Shapes;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import net.minecraftforge.common.ForgeMod;
+import net.minecraftforge.common.capabilities.ForgeCapabilities;
+import net.minecraftforge.fluids.capability.IFluidHandlerItem;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
@@ -51,6 +64,75 @@ public final class TargetReachPolicy {
         USE_BLOCK,
         PLACE,
         CONTAINER
+    }
+
+    public enum HeldFluidUseKind {
+        NONE,
+        EMPTY_FLUID_CONTAINER,
+        FILLED_FLUID_CONTAINER,
+        ANY_FLUID_SURFACE
+    }
+
+    /**
+     * Pure fluid-clip mode policy: never globally replaces Fluid.NONE.
+     * Selects SOURCE_ONLY / ANY only for USE_BLOCK when the held item natively targets fluids.
+     */
+    public static ClipContext.Fluid fluidModeFor(ActionKind kind, @Nullable HeldFluidUseKind heldFluidUse) {
+        if (kind != ActionKind.USE_BLOCK || heldFluidUse == null) {
+            return ClipContext.Fluid.NONE;
+        }
+        return switch (heldFluidUse) {
+            case EMPTY_FLUID_CONTAINER -> ClipContext.Fluid.SOURCE_ONLY;
+            case ANY_FLUID_SURFACE -> ClipContext.Fluid.ANY;
+            case NONE, FILLED_FLUID_CONTAINER -> ClipContext.Fluid.NONE;
+        };
+    }
+
+    public static HeldFluidUseKind classifyHeldFluidUse(@Nullable ItemStack held) {
+        if (held == null || held.isEmpty()) {
+            return HeldFluidUseKind.NONE;
+        }
+        Item item = held.getItem();
+        if (item instanceof BucketItem bucket) {
+            return bucket.getFluid() == Fluids.EMPTY
+                ? HeldFluidUseKind.EMPTY_FLUID_CONTAINER
+                : HeldFluidUseKind.FILLED_FLUID_CONTAINER;
+        }
+        if (item instanceof BottleItem || item instanceof PlaceOnWaterBlockItem) {
+            return HeldFluidUseKind.EMPTY_FLUID_CONTAINER;
+        }
+        if (item instanceof BoatItem) {
+            return HeldFluidUseKind.ANY_FLUID_SURFACE;
+        }
+        if (!(item instanceof BlockItem)) {
+            var opt = held.getCapability(ForgeCapabilities.FLUID_HANDLER_ITEM).resolve();
+            if (opt.isPresent()) {
+                IFluidHandlerItem handler = opt.get();
+                boolean hasFluid = false;
+                boolean hasSpace = false;
+                for (int t = 0; t < handler.getTanks(); t++) {
+                    var fs = handler.getFluidInTank(t);
+                    int cap = handler.getTankCapacity(t);
+                    if (!fs.isEmpty()) {
+                        hasFluid = true;
+                    }
+                    if (fs.getAmount() < cap) {
+                        hasSpace = true;
+                    }
+                }
+                if (!hasFluid && hasSpace) {
+                    return HeldFluidUseKind.EMPTY_FLUID_CONTAINER;
+                }
+                if (hasFluid) {
+                    return HeldFluidUseKind.FILLED_FLUID_CONTAINER;
+                }
+            }
+        }
+        return HeldFluidUseKind.NONE;
+    }
+
+    public static ClipContext.Fluid fluidModeForHeldItem(@Nullable ItemStack held, ActionKind kind) {
+        return fluidModeFor(kind, classifyHeldFluidUse(held));
     }
 
     public record HitCandidate(
@@ -292,7 +374,31 @@ public final class TargetReachPolicy {
         return resolveWithLimit(port, companion.getEyePosition(), kind, targetPos, supportPos, requestedFace, maxReach, activeBudget, supportFilter);
     }
 
+    public static HitCandidate resolveLiveWithPreferredFace(
+        ServerLevel level,
+        CompanionPlayer companion,
+        ActionKind kind,
+        BlockPosDto targetPos,
+        @Nullable BlockPosDto supportPos,
+        @Nullable Direction requestedFace,
+        @Nullable Direction preferredFace,
+        @Nullable Double maxReachOverride,
+        ClipContext.Fluid fluidMode,
+        @Nullable TickBudget budget,
+        @Nullable Predicate<BlockPosDto> supportFilter
+    ) {
+        if (requestedFace != null || preferredFace == null) {
+            return resolveLive(level, companion, kind, targetPos, supportPos, requestedFace, maxReachOverride, fluidMode, budget, supportFilter);
+        }
+        HitCandidate first = resolveLive(level, companion, kind, targetPos, supportPos, preferredFace, maxReachOverride, fluidMode, budget, supportFilter);
+        if (first.reachable() || "raycast_budget_exhausted".equals(first.failureReason())) {
+            return first;
+        }
+        return resolveLive(level, companion, kind, targetPos, supportPos, null, maxReachOverride, fluidMode, budget, supportFilter);
+    }
+
     public static RaycastPort livePort(ServerLevel level, CompanionPlayer companion, ClipContext.Fluid fluidMode) {
+        ClipContext.Fluid effectiveFluid = fluidMode != null ? fluidMode : ClipContext.Fluid.NONE;
         return new RaycastPort() {
             @Override
             public boolean isChunkLoaded(BlockPos pos) {
@@ -305,21 +411,131 @@ public final class TargetReachPolicy {
                     return List.of();
                 }
                 BlockState state = level.getBlockState(pos);
-                if (state.isAir()) {
+                VoxelShape blockShape = state.isAir() ? Shapes.empty() : state.getShape(level, pos);
+                if (effectiveFluid != ClipContext.Fluid.NONE) {
+                    FluidState fluidState = state.getFluidState();
+                    if (!fluidState.isEmpty() && effectiveFluid.canPick(fluidState)) {
+                        VoxelShape fluidShape = fluidState.getShape(level, pos);
+                        if (!fluidShape.isEmpty()) {
+                            VoxelShape combined = blockShape.isEmpty() ? fluidShape : Shapes.or(blockShape, fluidShape);
+                            return combined.toAabbs();
+                        }
+                    }
+                }
+                if (blockShape.isEmpty()) {
                     return List.of();
                 }
-                VoxelShape shape = state.getShape(level, pos);
-                if (shape.isEmpty()) {
-                    return List.of();
-                }
-                return shape.toAabbs();
+                return blockShape.toAabbs();
             }
 
             @Override
             public RayHit clipFirstHit(Vec3 from, Vec3 to) {
-                return TargetReachPolicy.clipFirstHit(level, companion, from, to, fluidMode);
+                return TargetReachPolicy.clipFirstHit(level, companion, from, to, effectiveFluid);
             }
         };
+    }
+
+    public static Vec3 lookDirection(float yawDeg, float pitchDeg) {
+        float pitchRad = pitchDeg * ((float) Math.PI / 180.0F);
+        float negYawRad = -yawDeg * ((float) Math.PI / 180.0F);
+        float cosYaw = Mth.cos(negYawRad);
+        float sinYaw = Mth.sin(negYawRad);
+        float cosPitch = Mth.cos(pitchRad);
+        float sinPitch = Mth.sin(pitchRad);
+        return new Vec3(sinYaw * cosPitch, -sinPitch, cosYaw * cosPitch);
+    }
+
+    public static RayHit clipLookRay(RaycastPort port, Vec3 eyePos, float yawDeg, float pitchDeg, double maxReach) {
+        Vec3 dir = lookDirection(yawDeg, pitchDeg);
+        Vec3 to = eyePos.add(dir.scale(Math.max(0.0, maxReach) + 0.05));
+        return port.clipFirstHit(eyePos, to);
+    }
+
+    /**
+     * Verifies whether the current eye ray along (yawDeg, pitchDeg) actually hits the required
+     * target block (or valid support face for PLACE) as its first hit within maxReach.
+     */
+    public static HitCandidate resolveLookHit(
+        RaycastPort port,
+        Vec3 eyePos,
+        float yawDeg,
+        float pitchDeg,
+        ActionKind kind,
+        BlockPosDto targetPos,
+        @Nullable BlockPosDto supportPos,
+        @Nullable Direction requestedFace,
+        double maxReach,
+        @Nullable Predicate<BlockPosDto> supportFilter
+    ) {
+        RayHit hit = clipLookRay(port, eyePos, yawDeg, pitchDeg, maxReach);
+        if (hit.kind() == RayHitKind.UNLOADED) {
+            return HitCandidate.unreachable(targetPos, supportPos, requestedFace,
+                kind == ActionKind.PLACE ? targetPos : null, "Ray crosses unloaded chunk");
+        }
+        if (hit.kind() != RayHitKind.BLOCK || hit.blockPos() == null || hit.face() == null || hit.hitVec() == null) {
+            return HitCandidate.unreachable(targetPos, supportPos, requestedFace,
+                kind == ActionKind.PLACE ? targetPos : null, "Crosshair not aimed at target");
+        }
+        if (eyePos.distanceTo(hit.hitVec()) > maxReach + EPS) {
+            return HitCandidate.unreachable(targetPos, supportPos, requestedFace,
+                kind == ActionKind.PLACE ? targetPos : null, "Crosshair hit out of reach");
+        }
+        BlockPos hitPos = hit.blockPos();
+        Direction hitFace = hit.face();
+        if (kind == ActionKind.PLACE) {
+            BlockPos expectedPlace = targetPos.toBlockPos();
+            if (!hitPos.relative(hitFace).equals(expectedPlace)) {
+                return HitCandidate.unreachable(targetPos, supportPos, requestedFace, targetPos,
+                    "Crosshair hit " + hitPos.toShortString() + ":" + hitFace.getName()
+                        + " does not place into " + targetPos.key());
+            }
+            if (requestedFace != null && hitFace != requestedFace) {
+                return HitCandidate.unreachable(targetPos, supportPos, requestedFace, targetPos,
+                    "Crosshair on face " + hitFace.getName() + " instead of " + requestedFace.getName());
+            }
+            if (supportPos != null && !supportPos.toBlockPos().equals(hitPos)) {
+                return HitCandidate.unreachable(targetPos, supportPos, requestedFace, targetPos,
+                    "Crosshair on support " + hitPos.toShortString() + " instead of " + supportPos.key());
+            }
+            BlockPosDto actualSupport = BlockPosDto.from(hitPos);
+            if (supportFilter != null && !supportFilter.test(actualSupport)) {
+                return HitCandidate.unreachable(targetPos, actualSupport, hitFace, targetPos,
+                    "Support block at " + actualSupport.key() + " denied");
+            }
+            return new HitCandidate(targetPos, actualSupport, hit.hitVec(), hitFace, targetPos, "", true);
+        }
+        if (!hitPos.equals(targetPos.toBlockPos())) {
+            return HitCandidate.unreachable(targetPos, null, requestedFace, null,
+                "Crosshair aimed at " + hitPos.toShortString() + " instead of " + targetPos.key());
+        }
+        if (requestedFace != null && hitFace != requestedFace) {
+            return HitCandidate.unreachable(targetPos, null, requestedFace, null,
+                "Crosshair on face " + hitFace.getName() + " instead of " + requestedFace.getName());
+        }
+        BlockPosDto resolvedPlacePos = (kind == ActionKind.USE_BLOCK)
+            ? BlockPosDto.from(hitPos.relative(hitFace))
+            : null;
+        return new HitCandidate(targetPos, null, hit.hitVec(), hitFace, resolvedPlacePos, "", true);
+    }
+
+    public static HitCandidate resolveLookHitLive(
+        ServerLevel level,
+        CompanionPlayer companion,
+        ActionKind kind,
+        BlockPosDto targetPos,
+        @Nullable BlockPosDto supportPos,
+        @Nullable Direction requestedFace,
+        @Nullable Double maxReachOverride,
+        ClipContext.Fluid fluidMode,
+        @Nullable Predicate<BlockPosDto> supportFilter
+    ) {
+        double maxReach = effectiveReach(kind, companion, maxReachOverride);
+        ClipContext.Fluid effectiveFluid = fluidMode != null ? fluidMode : ClipContext.Fluid.NONE;
+        RaycastPort port = livePort(level, companion, effectiveFluid);
+        return resolveLookHit(
+            port, companion.getEyePosition(), companion.getYRot(), companion.getXRot(),
+            kind, targetPos, supportPos, requestedFace, maxReach, supportFilter
+        );
     }
 
     public static RayHit clipFirstHit(
@@ -354,7 +570,19 @@ public final class TargetReachPolicy {
         BlockPos allowedHitA,
         @Nullable BlockPos allowedHitB
     ) {
-        RayHit hit = clipFirstHit(level, companion, companion.getEyePosition(), target, ClipContext.Fluid.NONE);
+        return checkLineOfSight(level, companion, target, allowedHitA, allowedHitB, ClipContext.Fluid.NONE);
+    }
+
+    @Nullable
+    public static String checkLineOfSight(
+        ServerLevel level,
+        CompanionPlayer companion,
+        Vec3 target,
+        BlockPos allowedHitA,
+        @Nullable BlockPos allowedHitB,
+        ClipContext.Fluid fluidMode
+    ) {
+        RayHit hit = clipFirstHit(level, companion, companion.getEyePosition(), target, fluidMode);
         if (hit.kind() == RayHitKind.UNLOADED) {
             return "Line of sight crosses unloaded chunk at " + hit.blockPos().toShortString();
         }
@@ -404,8 +632,9 @@ public final class TargetReachPolicy {
         }
 
         FailureTracker failures = new FailureTracker();
+        boolean allowInsideAnyFace = (requestedFace == null);
         for (Direction face : faces) {
-            HitCandidate hit = probeFace(port, eyePos, kind, targetPos, null, targetMcPos, localBoxes, face, maxReach, budget, failures);
+            HitCandidate hit = probeFace(port, eyePos, kind, targetPos, null, targetMcPos, localBoxes, face, maxReach, budget, failures, allowInsideAnyFace);
             if (hit != null) {
                 return hit;
             }
@@ -486,7 +715,8 @@ public final class TargetReachPolicy {
                 face,
                 maxReach,
                 budget,
-                failures
+                failures,
+                false
             );
             if (hit != null) {
                 return hit;
@@ -526,8 +756,18 @@ public final class TargetReachPolicy {
         Direction face,
         double maxReach,
         TickBudget budget,
-        FailureTracker failures
+        FailureTracker failures,
+        boolean allowInsideAnyFace
     ) {
+        boolean eyeInside = false;
+        if (allowInsideAnyFace && kind != ActionKind.PLACE) {
+            for (AABB box : localBoxes) {
+                if (box.move(hitBlockPos).contains(eyePos)) {
+                    eyeInside = true;
+                    break;
+                }
+            }
+        }
         List<ProbeSpec> probes = buildProbesForBoxes(eyePos, hitBlockPos, localBoxes, face);
         for (ProbeSpec probe : probes) {
             if (eyePos.distanceTo(probe.point()) > maxReach + EPS) {
@@ -555,7 +795,7 @@ public final class TargetReachPolicy {
                 failures.lastObstructor = actualPos;
                 continue;
             }
-            if (actualFace != face) {
+            if (actualFace == null || (actualFace != face && !eyeInside)) {
                 failures.sawWrongFace = true;
                 continue;
             }
@@ -769,14 +1009,18 @@ public final class TargetReachPolicy {
     }
 
     /**
-     * Exact slab ray-AABB intersection in block-local coordinates. Matches vanilla AABB.clip
-     * behavior by returning null when the ray origin lies strictly inside the box.
+     * Exact slab ray-AABB intersection in block-local coordinates. Matches vanilla VoxelShape.clip /
+     * AABB.clip behavior when the ray origin lies inside the box.
      */
     @Nullable
     public static RayHit clipLocalAabb(BlockPos blockPos, AABB localBox, Vec3 from, Vec3 to) {
         AABB box = localBox.move(blockPos);
         if (box.contains(from)) {
-            return null;
+            Vec3 d = to.subtract(from);
+            Direction face = d.lengthSqr() < 1e-12
+                ? Direction.UP
+                : Direction.getNearest(d.x, d.y, d.z).getOpposite();
+            return RayHit.block(blockPos, face, from);
         }
         double dx = to.x - from.x;
         double dy = to.y - from.y;

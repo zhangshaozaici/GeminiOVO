@@ -29,15 +29,6 @@ enum class StepExecutionStatus {
 }
 
 /**
- * Separated accounting of remaining items to collect versus items confirmed delivered to the owner.
- */
-data class DeliveryGap(
-    val stillNeededToCollect: Int,
-    val ownerConfirmedDelivered: Int,
-    val deliveryRemaining: Int
-)
-
-/**
  * Immutable cross-language snapshot supplied by Java to the Kotlin PlanEngine each tick.
  */
 data class PlanTickInput @JvmOverloads constructor(
@@ -156,8 +147,22 @@ data class PlanState @JvmOverloads constructor(
     val placeBudgetUsed: Int = 0,
     val stepOutputs: Map<String, Map<String, String>> = emptyMap(),
     val consecutiveNoProgressLoops: Int = 0,
-    val skippedSteps: Set<String> = emptySet()
+    val skippedSteps: Set<String> = emptySet(),
+    val deliveryTarget: Int = 0,
+    val deliveryRemaining: Int = 0
 ) {
+    /** Keep the original target at task scope. Individual operations retain their own deficits. */
+    fun taskReceipt(receipt: JobReceiptView): JobReceiptView {
+        val remaining = deliveryGapOr(receipt)
+        if (remaining == receipt.deficitCount()) return receipt
+        return JobReceiptView(receipt.effects(), receipt.evidenceSource(), receipt.takenCount(),
+            receipt.putCount(), receipt.droppedCount(), receipt.deliveredCount(),
+            receipt.pendingUnknownCount(), remaining, receipt.operations())
+    }
+
+    fun deliveryGapOr(receipt: JobReceiptView): Int =
+        if (deliveryTarget > 0) (deliveryTarget - receipt.deliveredCount()).coerceAtLeast(0) else receipt.deficitCount()
+
     fun toDecisionTrace(): DecisionTraceView =
         DecisionTraceView("kotlin", kotlinDecisionCount, lastRule, recentDecisions)
 

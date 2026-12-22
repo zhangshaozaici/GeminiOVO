@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.runtime;
 
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
+import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteractions;
 import io.github.zhangshaozaici.geminiovo.network.GeminiNetwork;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -10,8 +11,10 @@ import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.ServerChatEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.EntityLeaveLevelEvent;
+import net.minecraftforge.event.entity.living.LivingAttackEvent;
 import net.minecraftforge.event.entity.player.EntityItemPickupEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
+import net.minecraftforge.event.level.BlockEvent;
 import net.minecraftforge.event.server.ServerStartedEvent;
 import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -136,6 +139,37 @@ public final class GeminiOVO {
         if (runtime == null) return;
         if (!event.getLevel().isClientSide() && event.getEntity() instanceof ItemEntity itemEnt) {
             runtime.handleEntityRemoved(itemEnt);
+        }
+    }
+
+    @SubscribeEvent
+    public void onBlockBreak(BlockEvent.BreakEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime != null && !event.getLevel().isClientSide()) {
+            runtime.onExternalBlockMutated();
+        }
+    }
+
+    @SubscribeEvent
+    public void onBlockPlace(BlockEvent.EntityPlaceEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime != null && !event.getLevel().isClientSide()) {
+            runtime.onExternalBlockMutated();
+        }
+    }
+
+    @SubscribeEvent
+    public void onLivingAttack(LivingAttackEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime == null || event.getEntity().level().isClientSide()) {
+            return;
+        }
+        var source = event.getSource();
+        if (source != null
+            && source.getEntity() instanceof CompanionPlayer cp
+            && EntityAndSurvivalInteractions.shouldBlockCompanionDamage(
+                cp, event.getEntity(), runtime.getAccessPolicy(), runtime.findBoundOwner())) {
+            event.setCanceled(true);
         }
     }
 }

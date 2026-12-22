@@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.Vec3;
 
 import javax.annotation.Nullable;
@@ -273,22 +274,43 @@ public final class PathSearch {
         @Nullable List<BlockPosDto> bonusTargets,
         @Nullable BlockPosDto preferredStandPos,
         @Nullable TargetReachPolicy.TickBudget budget,
-        @Nullable Predicate<BlockPosDto> supportFilter
+        @Nullable Predicate<BlockPosDto> supportFilter,
+        @Nullable ClipContext.Fluid fluidMode
     ) {
+        public InteractionGoal(
+            TargetReachPolicy.ActionKind actionKind,
+            @Nullable Direction requestedFace,
+            @Nullable Double maxReachOverride,
+            boolean crouching,
+            boolean avoidEdgeDrop,
+            @Nullable List<BlockPosDto> bonusTargets,
+            @Nullable BlockPosDto preferredStandPos,
+            @Nullable TargetReachPolicy.TickBudget budget,
+            @Nullable Predicate<BlockPosDto> supportFilter
+        ) {
+            this(actionKind, requestedFace, maxReachOverride, crouching, avoidEdgeDrop,
+                bonusTargets, preferredStandPos, budget, supportFilter, ClipContext.Fluid.NONE);
+        }
+
         public static InteractionGoal forBreak(@Nullable Direction requestedFace) {
-            return new InteractionGoal(TargetReachPolicy.ActionKind.BREAK, requestedFace, null, false, false, null, null, null, null);
+            return new InteractionGoal(TargetReachPolicy.ActionKind.BREAK, requestedFace, null, false, false, null, null, null, null, ClipContext.Fluid.NONE);
         }
 
         public static InteractionGoal forUseBlock(@Nullable Direction requestedFace) {
-            return new InteractionGoal(TargetReachPolicy.ActionKind.USE_BLOCK, requestedFace, null, false, false, null, null, null, null);
+            return forUseBlock(requestedFace, ClipContext.Fluid.NONE);
+        }
+
+        public static InteractionGoal forUseBlock(@Nullable Direction requestedFace, @Nullable ClipContext.Fluid fluidMode) {
+            return new InteractionGoal(TargetReachPolicy.ActionKind.USE_BLOCK, requestedFace, null, false, false, null, null, null, null,
+                fluidMode != null ? fluidMode : ClipContext.Fluid.NONE);
         }
 
         public static InteractionGoal forContainer(@Nullable Direction requestedFace) {
-            return new InteractionGoal(TargetReachPolicy.ActionKind.CONTAINER, requestedFace, null, false, false, null, null, null, null);
+            return new InteractionGoal(TargetReachPolicy.ActionKind.CONTAINER, requestedFace, null, false, false, null, null, null, null, ClipContext.Fluid.NONE);
         }
 
         public static InteractionGoal forPlace(@Nullable Direction requestedFace) {
-            return new InteractionGoal(TargetReachPolicy.ActionKind.PLACE, requestedFace, null, false, false, null, null, null, null);
+            return new InteractionGoal(TargetReachPolicy.ActionKind.PLACE, requestedFace, null, false, false, null, null, null, null, ClipContext.Fluid.NONE);
         }
     }
 
@@ -479,7 +501,9 @@ public final class PathSearch {
         TargetReachPolicy.TickBudget budget = goal.budget() != null
             ? goal.budget()
             : TargetReachPolicy.TickBudget.defaultTick();
-        TargetReachPolicy.RaycastPort port = terrain.asRaycastPort();
+        TargetReachPolicy.RaycastPort port = terrain.asRaycastPort(
+            goal.fluidMode() != null ? goal.fluidMode() : ClipContext.Fluid.NONE
+        );
         Predicate<BlockPosDto> supportFilter = buildSupportFilter(terrain, goal);
 
         // Normalize start to nearest standable block vertically if slightly above/below surface
@@ -498,12 +522,17 @@ public final class PathSearch {
 
         // 1. Always evaluate current stand position first and reuse without moving if already reachable.
         String lastReachFailure = null;
-        if (isSafeInteractionStand(terrain, sx, sy, sz, goal.avoidEdgeDrop())) {
+        boolean startOverlapsPlace = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE
+            && standOverlapsPlaceTarget(sx, sy, sz, tx, ty, tz);
+        if (!startOverlapsPlace && isSafeInteractionStand(terrain, sx, sy, sz, goal.avoidEdgeDrop())) {
             Vec3 eye = new Vec3(sx + 0.5, terrain.standFootY(sx, sy, sz) + eyeHeight, sz + 0.5);
             double boxExpand = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE ? 1.0 : 0.0;
             if (minDistToTargetBox(eye, tx, ty, tz, boxExpand) <= effectiveReach + 0.05) {
                 if (!budget.tryConsumeCandidate()) {
                     return InteractionPathResult.blocked(0, "candidate_budget_exhausted");
+                }
+                if (budget.raycastsRemaining() <= 0) {
+                    return InteractionPathResult.blocked(0, "raycast_budget_exhausted");
                 }
                 TargetReachPolicy.HitCandidate currentHit = TargetReachPolicy.resolve(
                     port, eye, goal.actionKind(), target, null, goal.requestedFace(),
@@ -582,13 +611,21 @@ public final class PathSearch {
             int cy = BlockPos.getY(curKey);
             int cz = BlockPos.getZ(curKey);
 
-            if (isSafeInteractionStand(terrain, cx, cy, cz, goal.avoidEdgeDrop())
+            boolean overlapsPlace = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE
+                && standOverlapsPlaceTarget(cx, cy, cz, tx, ty, tz);
+            if (!overlapsPlace && isSafeInteractionStand(terrain, cx, cy, cz, goal.avoidEdgeDrop())
                 && !(cx == sx && cy == sy && cz == sz)) {
                 Vec3 eye = new Vec3(cx + 0.5, terrain.standFootY(cx, cy, cz) + eyeHeight, cz + 0.5);
                 if (minDistToTargetBox(eye, tx, ty, tz, boxExpand) <= effectiveReach + 0.05) {
                     if (!budget.tryConsumeCandidate()) {
                         if (bestNodeId == NO_PARENT) {
                             lastReachFailure = "candidate_budget_exhausted";
+                        }
+                        break;
+                    }
+                    if (budget.raycastsRemaining() <= 0) {
+                        if (bestNodeId == NO_PARENT) {
+                            lastReachFailure = "raycast_budget_exhausted";
                         }
                         break;
                     }
@@ -640,6 +677,10 @@ public final class PathSearch {
             ? lastReachFailure
             : "No safe reachable stand position for " + target.key() + " (expanded=" + expanded + ")";
         return InteractionPathResult.blocked(expanded, reason);
+    }
+
+    public static boolean standOverlapsPlaceTarget(int sx, int sy, int sz, int tx, int ty, int tz) {
+        return sx == tx && sz == tz && (sy == ty || sy + 1 == ty);
     }
 
     public static boolean isSafeInteractionStand(
@@ -793,7 +834,7 @@ public final class PathSearch {
             // 1b. Guarded vertical pillaring (PLACE_BLOCK directly below feet to ascend 1 block)
             if (allowPlace && !options.mounted() && curPlaces < maxPlaces
                 && curHasSupport
-                && curKind != TerrainSnapshot.CellKind.WATER
+                && !TerrainSnapshot.isWaterKind(curKind)
                 && curKind != TerrainSnapshot.CellKind.LADDER
                 && terrain.isReplaceableForPlace(cx, cy, cz)
                 && terrain.isPassableBody(cx, cy + 1, cz)
@@ -806,13 +847,13 @@ public final class PathSearch {
             }
 
             // 2. Water vertical swimming (up / down)
-            if (curKind == TerrainSnapshot.CellKind.WATER) {
-                if (terrain.get(cx, cy + 1, cz) == TerrainSnapshot.CellKind.WATER
+            if (TerrainSnapshot.isWaterKind(curKind)) {
+                if (TerrainSnapshot.isWaterKind(terrain.get(cx, cy + 1, cz))
                     && terrain.isPassableBody(cx, cy + 2, cz)) {
                     relax(curId, curG, curBreaks, curPlaces, cx, cy + 1, cz, COST_WATER_UP, WaypointAction.SWIM,
                         tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                 }
-                if (terrain.get(cx, cy - 1, cz) == TerrainSnapshot.CellKind.WATER) {
+                if (TerrainSnapshot.isWaterKind(terrain.get(cx, cy - 1, cz))) {
                     relax(curId, curG, curBreaks, curPlaces, cx, cy - 1, cz, COST_WATER_DOWN, WaypointAction.SWIM,
                         tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                 }
@@ -833,7 +874,7 @@ public final class PathSearch {
 
                 // 3b. Same-Y standable move (flat walk, slab/stair transition, water, ladder, open door)
                 if (terrain.isStandable(nx, cy, nz)) {
-                    if (destSame == TerrainSnapshot.CellKind.WATER) {
+                    if (TerrainSnapshot.isWaterKind(destSame)) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, COST_WATER, WaypointAction.SWIM,
                             tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     } else if (destSame == TerrainSnapshot.CellKind.LADDER) {
@@ -841,7 +882,7 @@ public final class PathSearch {
                             relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, COST_CLIMB_UP, WaypointAction.CLIMB,
                                 tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                         }
-                    } else if (curKind == TerrainSnapshot.CellKind.WATER) {
+                    } else if (TerrainSnapshot.isWaterKind(curKind)) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, COST_WATER_EXIT, WaypointAction.SWIM,
                             tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     } else if (destSame == TerrainSnapshot.CellKind.SLAB_BOTTOM
@@ -875,7 +916,7 @@ public final class PathSearch {
                             relax(curId, curG, curBreaks, curPlaces, nx, cy + 1, nz, COST_CLIMB_UP, WaypointAction.CLIMB,
                                 tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                         }
-                    } else if (curKind == TerrainSnapshot.CellKind.WATER) {
+                    } else if (TerrainSnapshot.isWaterKind(curKind)) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy + 1, nz, COST_WATER_EXIT_UP, WaypointAction.SWIM,
                             tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     } else if (dh <= 0.6001
@@ -907,7 +948,7 @@ public final class PathSearch {
                             double verticalDrop = curFootY - terrain.standFootY(nx, ny, nz);
                             WaypointAction act;
                             double cost;
-                            if (atLanding == TerrainSnapshot.CellKind.WATER) {
+                            if (TerrainSnapshot.isWaterKind(atLanding)) {
                                 act = WaypointAction.SWIM;
                                 cost = COST_WATER + drop * 0.25;
                             } else if (atLanding == TerrainSnapshot.CellKind.LADDER) {
@@ -931,9 +972,9 @@ public final class PathSearch {
                             break;
                         }
                     }
-                    // 3f. 1-block gap-jump over non-hazard pit/gap (e.g. 1-wide chasm)
-                    if (!options.mounted()
-                        && curKind != TerrainSnapshot.CellKind.WATER
+                    // Only jump a known shallow gap. Deep/unknown gaps require an authorized bridge.
+                    if (!options.mounted() && !terrain.isDeepVoidBelow(nx, cy, nz)
+                        && !TerrainSnapshot.isWaterKind(curKind)
                         && curKind != TerrainSnapshot.CellKind.LADDER
                         && terrain.isPassableBody(cx, cy + 2, cz)
                         && terrain.isPassableBody(nx, cy + 2, nz)
@@ -953,7 +994,7 @@ public final class PathSearch {
                     // 3g. Guarded PLACE_BLOCK bridging across gap / void / non-hazard water (multi-block chains bounded by placeBudget)
                     if (allowPlace && !options.mounted() && curPlaces < maxPlaces
                         && curHasSupport
-                        && curKind != TerrainSnapshot.CellKind.WATER
+                        && !TerrainSnapshot.isWaterKind(curKind)
                         && curKind != TerrainSnapshot.CellKind.LADDER
                         && terrain.get(nx, cy, nz) != TerrainSnapshot.CellKind.HAZARD
                         && terrain.get(nx, cy + 1, nz) != TerrainSnapshot.CellKind.HAZARD
@@ -1008,10 +1049,10 @@ public final class PathSearch {
                 if (terrain.isStandable(nx, cy, nz)
                     && terrain.isPassableColumn(cx + d[0], cy, cz)
                     && terrain.isPassableColumn(cx, cy, cz + d[1])) {
-                    if (dest == TerrainSnapshot.CellKind.WATER) {
+                    if (TerrainSnapshot.isWaterKind(dest)) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, COST_DIAG * COST_WATER, WaypointAction.SWIM,
                             tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
-                    } else if (curKind == TerrainSnapshot.CellKind.WATER) {
+                    } else if (TerrainSnapshot.isWaterKind(curKind)) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, COST_DIAG * COST_WATER_EXIT, WaypointAction.SWIM,
                             tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     } else if (dest == TerrainSnapshot.CellKind.SLAB_BOTTOM
@@ -1173,7 +1214,7 @@ public final class PathSearch {
 
     private static WaypointAction initialActionFor(TerrainSnapshot terrain, int x, int y, int z) {
         TerrainSnapshot.CellKind kind = terrain.get(x, y, z);
-        if (kind == TerrainSnapshot.CellKind.WATER) return WaypointAction.SWIM;
+        if (TerrainSnapshot.isWaterKind(kind)) return WaypointAction.SWIM;
         if (kind == TerrainSnapshot.CellKind.LADDER) return WaypointAction.CLIMB;
         return WaypointAction.WALK;
     }
@@ -1182,7 +1223,7 @@ public final class PathSearch {
         TerrainSnapshot.CellKind at = terrain.get(x, y, z);
         if (at == TerrainSnapshot.CellKind.HAZARD) return false;
         if (at == TerrainSnapshot.CellKind.PASSABLE && terrain.isDeepVoidBelow(x, y, z)) return false;
-        if (at == TerrainSnapshot.CellKind.WATER
+        if (TerrainSnapshot.isWaterKind(at)
             || at == TerrainSnapshot.CellKind.SLAB_BOTTOM
             || at == TerrainSnapshot.CellKind.STAIRS
             || at == TerrainSnapshot.CellKind.LADDER) {

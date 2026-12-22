@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class OperationJournal {
     public static final int MAX_RECENT_OPS = 256;
     private static final int MAX_TRACKED_DELIVERIES = 1024;
+    private static final JobReceiptView EMPTY_RECEIPT = JobReceiptView.empty();
 
     private static final class JobState {
         final Deque<OperationReceiptView> recentOps = new ArrayDeque<>();
@@ -32,10 +33,13 @@ public final class OperationJournal {
         int putCount = 0;
         int droppedCount = 0;
         int deliveredCount = 0;
+        int pendingDeliveries = 0;
         int deficitCount = 0;
         int breakBudgetUsed = 0;
         int placeBudgetUsed = 0;
         boolean hasConfirmedOp = false;
+        boolean hasUnknownOp = false;
+        @Nullable JobReceiptView cachedReceipt = null;
     }
 
     private static final class DeliveryRef {
@@ -67,6 +71,12 @@ public final class OperationJournal {
         }
     }
 
+    private volatile java.util.function.Consumer<String> deliveryChanged = jobId -> {};
+
+    public void setDeliveryListener(java.util.function.Consumer<String> listener) {
+        deliveryChanged = java.util.Objects.requireNonNull(listener);
+    }
+
     private final AtomicLong opSeq = new AtomicLong(0);
     private final Map<String, JobState> jobs = new HashMap<>();
     private final LinkedHashMap<UUID, DeliveryRef> deliveryByEntity = new LinkedHashMap<>() {
@@ -86,6 +96,11 @@ public final class OperationJournal {
         String detail,
         long tick
     ) {
+        return recordCompletedOp(jobId, stepId, kind, effects, requested, confirmed, detail, tick, "");
+    }
+
+    public synchronized String recordCompletedOp(String jobId, String stepId, String kind, EffectsState effects,
+        int requested, int confirmed, String detail, long tick, String itemId) {
         String opId = nextOpId();
         String effJobId = jobId == null ? "" : jobId;
         String effStepId = stepId == null ? "" : stepId;
@@ -124,7 +139,7 @@ public final class OperationJournal {
             opId,
             effStepId,
             normKind,
-            "",
+            itemId == null ? "" : itemId,
             safeReq,
             taken,
             put,
@@ -146,10 +161,14 @@ public final class OperationJournal {
         state.droppedCount += dropped;
         state.deliveredCount += delivered;
         state.deficitCount += deficit;
+        if (effState == EffectsState.UNKNOWN) {
+            state.hasUnknownOp = true;
+        }
         if (effState == EffectsState.CONFIRMED) {
             state.hasConfirmedOp = true;
         }
         appendRecent(state, view);
+        state.cachedReceipt = null;
         return opId;
     }
 
@@ -182,7 +201,7 @@ public final class OperationJournal {
             0,
             safeDropped,
             0,
-            0,
+            safeDropped,
             deficit,
             effects,
             source,
@@ -194,11 +213,13 @@ public final class OperationJournal {
 
         JobState state = stateFor(effJobId);
         state.droppedCount += safeDropped;
+        state.pendingDeliveries += safeDropped;
         state.deficitCount += deficit;
         if (effects == EffectsState.CONFIRMED) {
             state.hasConfirmedOp = true;
         }
         appendRecent(state, view);
+        state.cachedReceipt = null;
 
         if (itemEntityUuid != null && safeDropped > 0) {
             deliveryByEntity.put(itemEntityUuid, new DeliveryRef(
@@ -208,30 +229,37 @@ public final class OperationJournal {
         return opId;
     }
 
-    public synchronized void onOwnerPickedUpDelivery(
+    public void onOwnerPickedUpDelivery(@Nullable UUID itemEntityUuid, @Nullable String itemId, int count, long tick) {
+        String changedJob = applyPickup(itemEntityUuid, itemId, count, tick);
+        // Publish only after releasing the journal lock. Queries acquire control first, then journal.
+        if (changedJob != null) deliveryChanged.accept(changedJob);
+    }
+
+    @Nullable
+    private synchronized String applyPickup(
         @Nullable UUID itemEntityUuid,
         @Nullable String itemId,
         int count,
         long tick
     ) {
         if (itemEntityUuid == null || count <= 0) {
-            return;
+            return null;
         }
         DeliveryRef ref = deliveryByEntity.get(itemEntityUuid);
         if (ref == null) {
-            return;
+            return null;
         }
         if (itemId != null && !itemId.isBlank()) {
             String normItem = PacketEvidenceBus.normalizeItemId(itemId);
             if (!"minecraft:air".equals(normItem) && !normItem.equals(ref.itemId)) {
-                return;
+                return null;
             }
         }
         int remainingCap = Math.max(0, ref.droppedCap - ref.delivered);
         int delta = Math.min(count, remainingCap);
         if (delta <= 0) {
             deliveryByEntity.remove(itemEntityUuid);
-            return;
+            return null;
         }
 
         int prevDeficit = Math.max(0, ref.requestedCount - ref.delivered);
@@ -241,6 +269,7 @@ public final class OperationJournal {
         JobState state = jobs.get(ref.jobId);
         if (state != null) {
             state.deliveredCount += delta;
+            state.pendingDeliveries -= delta;
             state.deficitCount = Math.max(0, state.deficitCount - (prevDeficit - nextDeficit));
             state.deliveredByItem.merge(ref.itemId, delta, Integer::sum);
             state.hasConfirmedOp = true;
@@ -254,7 +283,7 @@ public final class OperationJournal {
                 0,
                 ref.droppedCap,
                 ref.delivered,
-                0,
+                ref.droppedCap - ref.delivered,
                 nextDeficit,
                 EffectsState.CONFIRMED,
                 EvidenceSource.SERVER_DIRECT,
@@ -264,11 +293,13 @@ public final class OperationJournal {
                 "owner_picked_up:" + ref.delivered + "/" + ref.requestedCount
             );
             replaceOrAppendRecent(state, updated);
+            state.cachedReceipt = null;
         }
 
         if (ref.delivered >= ref.droppedCap) {
             deliveryByEntity.remove(itemEntityUuid);
         }
+        return state == null ? null : ref.jobId;
     }
 
     public synchronized int getConfirmedDeliveredForJob(String jobId, @Nullable String itemId) {
@@ -317,25 +348,31 @@ public final class OperationJournal {
 
     public synchronized JobReceiptView buildJobReceipt(String jobId) {
         if (jobId == null || jobId.isBlank()) {
-            return JobReceiptView.empty();
+            return EMPTY_RECEIPT;
         }
         JobState state = jobs.get(jobId);
         if (state == null) {
-            return JobReceiptView.empty();
+            return EMPTY_RECEIPT;
         }
-        EffectsState overallEffects = state.hasConfirmedOp ? EffectsState.CONFIRMED : EffectsState.NONE;
+        if (state.cachedReceipt != null) {
+            return state.cachedReceipt;
+        }
+        EffectsState overallEffects = state.hasUnknownOp ? EffectsState.UNKNOWN
+            : state.hasConfirmedOp ? EffectsState.CONFIRMED : EffectsState.NONE;
         EvidenceSource overallSource = state.hasConfirmedOp ? EvidenceSource.SERVER_DIRECT : EvidenceSource.NONE;
-        return new JobReceiptView(
+        JobReceiptView built = new JobReceiptView(
             overallEffects,
             overallSource,
             state.takenCount,
             state.putCount,
             state.droppedCount,
             state.deliveredCount,
-            0,
+            state.pendingDeliveries,
             state.deficitCount,
             List.copyOf(state.recentOps)
         );
+        state.cachedReceipt = built;
+        return built;
     }
 
     public synchronized void clearForJob(String jobId) {

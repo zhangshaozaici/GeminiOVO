@@ -103,6 +103,7 @@ public final class GeminiCommands {
                         ctx.getSource().sendFailure(Component.literal("[GeminiOVO] " + res.message()));
                         return 0;
                     }
+                    rt.onCommandStateChanged(true);
                     ctx.getSource().sendSuccess(
                         () -> Component.literal("[GeminiOVO] Bound local owner: " + res.owner().ownerName()
                             + " | MCP: " + rt.getEndpointUrl()),
@@ -144,6 +145,7 @@ public final class GeminiCommands {
                         ctx.getSource().sendFailure(Component.literal("[GeminiOVO] Only the bound owner can stop the companion"));
                         return 0;
                     }
+                    rt.onCommandStateChanged(true);
                     GeminiNetwork.broadcastTtsControl(player.getServer(), "stop", null, null);
                     ctx.getSource().sendSuccess(() -> Component.literal("[GeminiOVO] Companion stopped and locked"), false);
                     return 1;
@@ -165,6 +167,7 @@ public final class GeminiCommands {
                         ctx.getSource().sendFailure(Component.literal("[GeminiOVO] " + resumeRes.message()));
                         return 0;
                     }
+                    rt.onCommandStateChanged(true);
                     ctx.getSource().sendSuccess(() -> Component.literal("[GeminiOVO] Stop lock cleared"), false);
                     return 1;
                 }))

@@ -1,12 +1,19 @@
 package io.github.zhangshaozaici.geminiovo.control
 
+import io.github.zhangshaozaici.geminiovo.action.ActionRegistry
+import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer
+import io.github.zhangshaozaici.geminiovo.control.SelfRescueController.DefensiveEatTickAction
 import io.github.zhangshaozaici.geminiovo.control.SelfRescueController.HazardSnapshot
 import io.github.zhangshaozaici.geminiovo.control.SelfRescueController.RescueKind
 import io.github.zhangshaozaici.geminiovo.control.SelfRescueController.RescuePolicy
 import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting
 import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting.FuelCandidate
 import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteractions
+import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteractions.AttackOutcomeKind
+import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteractions.EffectSnapshot
 import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteractions.FoodCandidate
+import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteractions.SustainedUseAction
+import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteractions.UseEndMode
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner.HarvestSession
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner.ScannedTarget
@@ -15,21 +22,28 @@ import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner.SlotKin
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner.ToolAction
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner.ToolCandidate
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy
 import io.github.zhangshaozaici.geminiovo.runtime.ServerRuntime
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore
 import net.minecraft.SharedConstants
+import net.minecraft.core.Direction
 import net.minecraft.nbt.CompoundTag
 import net.minecraft.nbt.ListTag
 import net.minecraft.nbt.NbtIo
+import net.minecraft.world.InteractionHand
+import net.minecraft.world.phys.AABB
+import net.minecraft.world.phys.Vec3
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.nio.file.Path
+import java.util.UUID
 
 class ProtectionAndSurvivalTest {
 
@@ -58,7 +72,7 @@ class ProtectionAndSurvivalTest {
     }
 
     @Test
-    fun `CompanionStore stays v5 ignores legacy keys refuses future schema and skips clean writes`(@TempDir dir: Path) {
+    fun `CompanionStore stays v5 refuses future schema and skips clean writes`(@TempDir dir: Path) {
         val legacyTag = CompoundTag().apply {
             putInt("schemaVersion", CompanionStore.CURRENT_SCHEMA_VERSION)
             putString("worldId", "world-v5")
@@ -73,10 +87,6 @@ class ProtectionAndSurvivalTest {
         assertEquals("world-v5", loaded.worldId)
         assertTrue(loaded.isStopped)
         assertFalse(loaded.isWriteBlockedByUnknownSchema)
-        val saved = loaded.save(CompoundTag())
-        assertFalse(saved.contains("unresolvedOps"))
-        assertFalse(saved.contains("sharedMemories"))
-        assertFalse(saved.contains("reusableSteps"))
 
         // Future schema v6 refuses dirtying and writing
         val v6 = CompanionStore.load(CompoundTag().apply { putInt("schemaVersion", 6) })
@@ -102,7 +112,7 @@ class ProtectionAndSurvivalTest {
     }
 
     @Test
-    fun `ServerRuntime stop phrase parsing ignores negations clears stale stop lock and gates sync flush`() {
+    fun `ServerRuntime stop phrase parsing ignores negations and gates sync flush`() {
         assertTrue(ServerRuntime.isOwnerStopPhrase("停下"))
         assertTrue(ServerRuntime.isOwnerStopPhrase("stop mining now"))
         assertTrue(ServerRuntime.isOwnerStopPhrase("halt"))
@@ -112,7 +122,6 @@ class ProtectionAndSurvivalTest {
         assertTrue(ServerRuntime.isOwnerResumePhrase("继续"))
         assertTrue(ServerRuntime.isOwnerResumePhrase("resume"))
 
-        assertFalse(ServerRuntime.shouldKeepStoppedOnStartup(true))
         assertFalse(ServerRuntime.shouldKeepStoppedOnStartup(false))
         assertFalse(ServerRuntime.shouldFlushSynchronously(false, 2L, false, 2L))
         assertTrue(ServerRuntime.shouldFlushSynchronously(false, 2L, true, 3L))
@@ -234,6 +243,373 @@ class ProtectionAndSurvivalTest {
         )
         assertEquals(safeFar.pos(), SelfRescueController.chooseBestRetreatCandidate(candidates))
         assertNull(SelfRescueController.chooseBestRetreatCandidate(candidates.take(3)))
+    }
+
+    @Test
+    fun `sustained item use separates natural complete release cancel hold and never turns cancel into release`() {
+        // End-mode parsing and ActionRegistry validation
+        assertEquals(UseEndMode.RELEASE, EntityAndSurvivalInteractions.parseUseEndMode(emptyMap()))
+        assertEquals(UseEndMode.CANCEL, EntityAndSurvivalInteractions.parseUseEndMode(mapOf("end_mode" to "cancel")))
+        assertEquals(UseEndMode.HOLD, EntityAndSurvivalInteractions.parseUseEndMode(mapOf("end_mode" to "hold")))
+        assertEquals(UseEndMode.CANCEL, EntityAndSurvivalInteractions.parseUseEndMode(mapOf("cancel_on_end" to true)))
+        assertEquals(UseEndMode.CANCEL, EntityAndSurvivalInteractions.parseUseEndMode(mapOf("release" to false)))
+        assertNull(EntityAndSurvivalInteractions.parseUseEndMode(mapOf("end_mode" to "invalid")))
+
+        fun useStep(extras: Map<String, Any>) = PlanStepDto(
+            "u1", "use_item", null, null, null, null, null, null,
+            null, null, null, null, null, null,
+            emptyList(), emptyList(), emptyList(), null, extras
+        )
+        assertNull(ActionRegistry.validate(useStep(mapOf("end_mode" to "cancel"))))
+        assertNull(ActionRegistry.validate(useStep(mapOf("end_mode" to "hold"))))
+        assertNotNull(ActionRegistry.validate(useStep(mapOf("end_mode" to "explode"))))
+
+        // Hold continues while ticks remain; natural completion overrides hand shrink; early stop is interrupted
+        assertEquals(
+            SustainedUseAction.CONTINUE,
+            EntityAndSurvivalInteractions.evaluateSustainedUseTick(
+                false, false, false, true, CompanionPlayer.ItemUseOutcome.IN_PROGRESS, 5L, 20, UseEndMode.RELEASE
+            ).action()
+        )
+        assertEquals(
+            SustainedUseAction.NATURAL_COMPLETE,
+            EntityAndSurvivalInteractions.evaluateSustainedUseTick(
+                false, true, false, false, CompanionPlayer.ItemUseOutcome.COMPLETED, 32L, 32, UseEndMode.RELEASE
+            ).action()
+        )
+        assertEquals(
+            SustainedUseAction.INTERRUPTED,
+            EntityAndSurvivalInteractions.evaluateSustainedUseTick(
+                false, false, false, false, CompanionPlayer.ItemUseOutcome.IN_PROGRESS, 12L, 32, UseEndMode.RELEASE
+            ).action()
+        )
+
+        // End of hold routes cleanly to RELEASE vs CANCEL vs HOLD
+        assertEquals(
+            SustainedUseAction.RELEASE,
+            EntityAndSurvivalInteractions.evaluateSustainedUseTick(
+                false, false, false, true, CompanionPlayer.ItemUseOutcome.IN_PROGRESS, 20L, 20, UseEndMode.RELEASE
+            ).action()
+        )
+        assertEquals(
+            SustainedUseAction.CANCEL,
+            EntityAndSurvivalInteractions.evaluateSustainedUseTick(
+                false, false, false, true, CompanionPlayer.ItemUseOutcome.IN_PROGRESS, 20L, 20, UseEndMode.CANCEL
+            ).action()
+        )
+        assertEquals(
+            SustainedUseAction.FINISH_HOLD,
+            EntityAndSurvivalInteractions.evaluateSustainedUseTick(
+                false, false, false, true, CompanionPlayer.ItemUseOutcome.IN_PROGRESS, 20L, 20, UseEndMode.HOLD
+            ).action()
+        )
+
+        // Stop, hand switch, and target invalidation MUST always CANCEL (never accidentally RELEASE)
+        assertEquals(
+            SustainedUseAction.CANCEL,
+            EntityAndSurvivalInteractions.evaluateSustainedUseTick(
+                true, false, false, true, CompanionPlayer.ItemUseOutcome.IN_PROGRESS, 20L, 20, UseEndMode.RELEASE
+            ).action()
+        )
+        assertEquals(
+            SustainedUseAction.CANCEL,
+            EntityAndSurvivalInteractions.evaluateSustainedUseTick(
+                false, true, false, true, CompanionPlayer.ItemUseOutcome.IN_PROGRESS, 20L, 20, UseEndMode.RELEASE
+            ).action()
+        )
+        assertEquals(
+            SustainedUseAction.CANCEL,
+            EntityAndSurvivalInteractions.evaluateSustainedUseTick(
+                false, false, true, true, CompanionPlayer.ItemUseOutcome.IN_PROGRESS, 20L, 20, UseEndMode.RELEASE
+            ).action()
+        )
+
+        // Outcome verification rejects unconfirmed early release/eat and distinguishes blocking posture from damage
+        val bowFired = EntityAndSurvivalInteractions.verifySustainedUseOutcome(
+            SustainedUseAction.RELEASE, false, false, false, false, false, true, false, false, 20L, 20, "release_on_end"
+        )
+        assertTrue(bowFired.stepSucceeded() && bowFired.effectConfirmed())
+
+        val underchargedRelease = EntityAndSurvivalInteractions.verifySustainedUseOutcome(
+            SustainedUseAction.RELEASE, false, false, false, false, false, false, false, false, 2L, 2, "release_on_end"
+        )
+        assertFalse(underchargedRelease.stepSucceeded() || underchargedRelease.effectConfirmed())
+
+        val shieldPostureOnly = EntityAndSurvivalInteractions.verifySustainedUseOutcome(
+            SustainedUseAction.RELEASE, false, false, false, false, false, false, true, false, 20L, 20, "release_on_end"
+        )
+        assertTrue(shieldPostureOnly.stepSucceeded())
+        assertFalse(shieldPostureOnly.effectConfirmed())
+
+        val explicitCancel = EntityAndSurvivalInteractions.verifySustainedUseOutcome(
+            SustainedUseAction.CANCEL, false, false, false, false, false, false, false, false, 20L, 20, "cancel_on_end"
+        )
+        assertTrue(explicitCancel.stepSucceeded())
+        assertFalse(explicitCancel.effectConfirmed())
+
+        assertFalse(
+            EntityAndSurvivalInteractions.verifyEatOutcome(
+                CompanionPlayer.ItemUseOutcome.IN_PROGRESS, false, false, false, false, false
+            ).stepSucceeded()
+        )
+        assertTrue(
+            EntityAndSurvivalInteractions.verifyEatOutcome(
+                CompanionPlayer.ItemUseOutcome.COMPLETED, false, true, true, false, false
+            ).effectConfirmed()
+        )
+        assertFalse(
+            EntityAndSurvivalInteractions.hasMeaningfulEffectChange(
+                mapOf("effect.minecraft.speed" to EffectSnapshot(0, 500)),
+                mapOf("effect.minecraft.speed" to EffectSnapshot(0, 480)),
+                20L
+            )
+        )
+        assertTrue(
+            EntityAndSurvivalInteractions.hasMeaningfulEffectChange(
+                mapOf("effect.minecraft.poison" to EffectSnapshot(0, 200)),
+                emptyMap(),
+                32L
+            )
+        )
+    }
+
+    @Test
+    fun `combat helpers enforce UUID target lock cooldown gating live probes footwork and hit vs shield vs miss`() {
+        val targetA = UUID.randomUUID()
+        val locked = EntityAndSurvivalInteractions.resolveTargetLock(targetA, null)
+        assertEquals(targetA, locked.lockedUuid())
+        assertFalse(locked.allowTypeFallback(), "Once locked to an entity UUID, must never fall back to entity_type")
+
+        val initialByType = EntityAndSurvivalInteractions.resolveTargetLock(null, null)
+        assertNull(initialByType.lockedUuid())
+        assertTrue(initialByType.allowTypeFallback())
+
+        val badUuid = EntityAndSurvivalInteractions.resolveTargetLock(null, "not-a-uuid")
+        assertTrue(badUuid.invalidRequestedUuid())
+        assertFalse(badUuid.allowTypeFallback())
+
+        assertFalse(EntityAndSurvivalInteractions.isAttackCooldownReady(0.89f, EntityAndSurvivalInteractions.DEFAULT_MIN_ATTACK_SCALE))
+        assertTrue(EntityAndSurvivalInteractions.isAttackCooldownReady(0.90f, EntityAndSurvivalInteractions.DEFAULT_MIN_ATTACK_SCALE))
+
+        // Live aim probes track live bounding box coordinates
+        val eye = Vec3(0.0, 65.62, 0.0)
+        val probes1 = EntityAndSurvivalInteractions.buildEntityAimProbes(eye, AABB(2.0, 64.0, 0.0, 2.6, 65.8, 0.6), 65.5)
+        val probes2 = EntityAndSurvivalInteractions.buildEntityAimProbes(eye, AABB(3.5, 64.0, 1.0, 4.1, 65.8, 1.6), 65.5)
+        assertTrue(probes1.isNotEmpty() && probes2.isNotEmpty())
+        assertTrue(probes1.all { it.x in 2.0..2.6 })
+        assertTrue(probes2.all { it.x in 3.5..4.1 })
+
+        // Cooldown footwork follows drifting targets, retreats when crowded, strafes in sweet spot, never sprints while using
+        val follow = EntityAndSurvivalInteractions.computeCombatFootwork(0.0, 0.0, 2.9, 0.0, 0.08, 0.0, 2.7, 3.0, false, 1)
+        assertEquals("follow", follow.mode())
+        assertTrue(follow.shouldMove() && follow.vx() > 0.0)
+
+        val followShielded = EntityAndSurvivalInteractions.computeCombatFootwork(0.0, 0.0, 2.9, 0.0, 0.08, 0.0, 2.8, 3.0, true, 1)
+        assertFalse(followShielded.sprint())
+
+        val retreat = EntityAndSurvivalInteractions.computeCombatFootwork(0.0, 0.0, 0.9, 0.0, 0.0, 0.0, 0.8, 3.0, false, 1)
+        assertEquals("retreat", retreat.mode())
+        assertTrue(retreat.vx() < 0.0)
+
+        val strafe = EntityAndSurvivalInteractions.computeCombatFootwork(0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.8, 3.0, false, 1)
+        assertEquals("strafe", strafe.mode())
+        assertTrue(strafe.vz() > 0.0)
+
+        // Attack outcome distinguishes confirmed health/absorption damage from shielded block and miss
+        val absorptionHit = EntityAndSurvivalInteractions.classifyAttackOutcome(
+            true, true, true, false,
+            20f, 20f, 4f, 1f, 0, 10,
+            false, false, false, true, false, true, "minecraft:zombie (id=1)"
+        )
+        assertTrue(absorptionHit.ok() && absorptionHit.damageConfirmed())
+        assertEquals(AttackOutcomeKind.DAMAGE_CONFIRMED, absorptionHit.kind())
+
+        val shieldedBlock = EntityAndSurvivalInteractions.classifyAttackOutcome(
+            true, true, true, false,
+            20f, 20f, 0f, 0f, 0, 0,
+            true, true, true, false, true, false, "minecraft:zombie (id=2)"
+        )
+        assertFalse(shieldedBlock.ok() || shieldedBlock.damageConfirmed())
+        assertEquals(AttackOutcomeKind.BLOCKED_BY_SHIELD, shieldedBlock.kind())
+
+        val missed = EntityAndSurvivalInteractions.classifyAttackOutcome(
+            true, true, true, false,
+            20f, 20f, 0f, 0f, 0, 0,
+            false, false, false, false, false, false, "minecraft:zombie (id=3)"
+        )
+        assertFalse(missed.ok() || missed.damageConfirmed())
+        assertEquals(AttackOutcomeKind.MISSED_OR_NO_EFFECT, missed.kind())
+
+        val killed = EntityAndSurvivalInteractions.classifyAttackOutcome(
+            true, true, false, true,
+            4f, 0f, 0f, 0f, 0, 10,
+            false, false, false, true, false, true, "minecraft:zombie (id=4)"
+        )
+        assertTrue(killed.ok() && killed.damageConfirmed())
+        assertEquals(AttackOutcomeKind.KILLED_OR_REMOVED, killed.kind())
+    }
+
+    @Test
+    fun `survival round 2 guards enforce i-frames explicit offhand eat boat water dismount damage block and eat watchdog`() {
+        // Target invulnerability frame gate (> 10 waits instead of wasting swing/cooldown)
+        assertTrue(EntityAndSurvivalInteractions.isTargetInvulnerableToMelee(20))
+        assertTrue(EntityAndSurvivalInteractions.isTargetInvulnerableToMelee(11))
+        assertFalse(EntityAndSurvivalInteractions.isTargetInvulnerableToMelee(10))
+        assertFalse(EntityAndSurvivalInteractions.isTargetInvulnerableToMelee(0))
+
+        // Explicit OFF_HAND eat prefers held offhand edible (slotPreference=0) over higher-nutrition hotbar food
+        val offhandVsHotbar = listOf(
+            FoodCandidate(-2, false, 4, 0.3f, 0),
+            FoodCandidate(1, false, 8, 0.8f, 1)
+        )
+        assertEquals(1, EntityAndSurvivalInteractions.selectBestFoodCandidateIndex(offhandVsHotbar))
+        assertEquals(0, EntityAndSurvivalInteractions.selectBestFoodCandidateIndex(offhandVsHotbar, true))
+
+        // Boat open-water dismount helper accepts safe water and rejects void/lava/blocked headroom
+        assertTrue(
+            EntityAndSurvivalInteractions.isSafeBoatWaterLanding(
+                false, true, true, true, false, true, false
+            )
+        )
+        assertTrue(
+            EntityAndSurvivalInteractions.isSafeBoatWaterLanding(
+                false, false, true, true, false, true, false
+            )
+        )
+        assertFalse(
+            EntityAndSurvivalInteractions.isSafeBoatWaterLanding(
+                false, false, false, true, false, true, false
+            )
+        )
+        assertFalse(
+            EntityAndSurvivalInteractions.isSafeBoatWaterLanding(
+                true, true, false, true, false, true, false
+            )
+        )
+        assertFalse(
+            EntityAndSurvivalInteractions.isSafeBoatWaterLanding(
+                false, true, true, true, false, false, false
+            )
+        )
+
+        // Friendly-fire and protected-zone sweep damage guard
+        assertTrue(EntityAndSurvivalInteractions.shouldBlockCompanionDamage(true, false, false, false))
+        assertTrue(EntityAndSurvivalInteractions.shouldBlockCompanionDamage(false, true, false, false))
+        assertTrue(EntityAndSurvivalInteractions.shouldBlockCompanionDamage(false, false, true, false))
+        assertTrue(EntityAndSurvivalInteractions.shouldBlockCompanionDamage(false, false, false, true))
+        assertFalse(EntityAndSurvivalInteractions.shouldBlockCompanionDamage(false, false, false, false))
+        assertFalse(EntityAndSurvivalInteractions.shouldBlockCompanionDamage(null, null, AccessPolicy(), null))
+
+        // Defensive-eat continuation guard catches offhand shield mismatch and timeout instead of soft-locking
+        assertEquals(
+            DefensiveEatTickAction.CONTINUE,
+            SelfRescueController.evaluateDefensiveEatTick(true, InteractionHand.MAIN_HAND, InteractionHand.MAIN_HAND, 10L, 72)
+        )
+        assertEquals(
+            DefensiveEatTickAction.FINISHED,
+            SelfRescueController.evaluateDefensiveEatTick(false, null, InteractionHand.MAIN_HAND, 32L, 72)
+        )
+        assertEquals(
+            DefensiveEatTickAction.ABORT_HAND_MISMATCH,
+            SelfRescueController.evaluateDefensiveEatTick(true, InteractionHand.OFF_HAND, InteractionHand.MAIN_HAND, 1L, 72)
+        )
+        assertEquals(
+            DefensiveEatTickAction.ABORT_TIMEOUT,
+            SelfRescueController.evaluateDefensiveEatTick(true, InteractionHand.MAIN_HAND, InteractionHand.MAIN_HAND, 73L, 72)
+        )
+    }
+
+    @Test
+    fun `explicit tool preservation respects hand choice and reports incapable harvest conflict`() {
+        val candidates = listOf(
+            ToolCandidate(SlotKind.MAIN_HAND, 36, 0, "minecraft:iron_pickaxe", 6.0, 200, 250, true, false, true),
+            ToolCandidate(SlotKind.HOTBAR, 37, 1, "minecraft:diamond_pickaxe", 8.0, 1500, 1561, true, false, true)
+        )
+        val keptNoReq = HarvestLoopPlanner.selectBestTool(candidates, null, false, "minecraft:iron_pickaxe")
+        assertEquals(ToolAction.KEEP_MAIN_HAND, keptNoReq.action())
+        assertEquals("explicit_tool_preserved", keptNoReq.reason())
+        assertEquals("minecraft:iron_pickaxe", keptNoReq.candidate()!!.itemId())
+
+        val keptCapable = HarvestLoopPlanner.selectBestTool(candidates, null, true, "minecraft:iron_pickaxe")
+        assertEquals(ToolAction.KEEP_MAIN_HAND, keptCapable.action())
+        assertEquals("explicit_tool_preserved", keptCapable.reason())
+        assertEquals("minecraft:iron_pickaxe", keptCapable.candidate()!!.itemId())
+
+        val incapableCandidates = listOf(
+            ToolCandidate(SlotKind.MAIN_HAND, 36, 0, "minecraft:wooden_shovel", 2.0, 50, 59, false, false, true),
+            ToolCandidate(SlotKind.HOTBAR, 37, 1, "minecraft:iron_pickaxe", 6.0, 200, 250, true, false, true)
+        )
+        val conflict = HarvestLoopPlanner.selectBestTool(incapableCandidates, null, true, "minecraft:wooden_shovel")
+        assertEquals(ToolAction.NONE, conflict.action())
+        assertNull(conflict.candidate())
+        assertEquals("explicit_tool_cannot_harvest", conflict.reason())
+    }
+
+    @Test
+    fun `HarvestSession isolates single-target relocation failures stops after two no-progress passes and peeks next`() {
+        val origin = BlockPosDto(0, 64, 0)
+        val a = BlockPosDto(1, 64, 0)
+        val b = BlockPosDto(2, 64, 0)
+        val c = BlockPosDto(3, 64, 0)
+        val session = HarvestSession.create(
+            origin,
+            6,
+            setOf("minecraft:oak_log"),
+            HarvestLoopPlanner.ORDER_NEAREST,
+            10,
+            listOf(
+                ScannedTarget(a, "minecraft:oak_log"),
+                ScannedTarget(b, "minecraft:oak_log"),
+                ScannedTarget(c, "minecraft:oak_log")
+            )
+        )
+
+        session.recordRelocationFailure(a, "path_blocked")
+        assertFalse(session.isStopped)
+        assertEquals(HarvestLoopPlanner.TargetState.PENDING, session.targetState(a))
+        assertEquals("path_blocked", session.failureReasons()[a])
+
+        session.recordRelocationFailure(a, "path_blocked_retry")
+        assertFalse(session.isStopped, "One unreachable target must not abort reachable peers")
+        assertEquals(HarvestLoopPlanner.TargetState.FAILED, session.targetState(a))
+        assertEquals("path_blocked_retry", session.failureReasons()[a])
+
+        val sel = session.selectNextTarget({ it == b || it == c }, origin)
+        assertEquals(SelectionKind.REACHABLE_HERE, sel.kind())
+        assertEquals(b, sel.target()!!.pos())
+        assertEquals(b, session.peekNextPendingTarget(a)!!.pos())
+        assertEquals(c, session.peekNextPendingTarget(b)!!.pos())
+
+        assertFalse(session.recordCompletedPassNoProgress())
+        assertFalse(session.isStopped)
+        assertTrue(session.recordCompletedPassNoProgress())
+        assertTrue(session.isStopped)
+        assertEquals(HarvestLoopPlanner.STOP_MAX_NO_PROGRESS, session.stopReason())
+        assertNull(session.peekNextPendingTarget(null))
+    }
+
+    @Test
+    fun `SelfRescueController DISALLOWED context never proposes clear and preserves RescueResult constructors`() {
+        val disallowed = SelfRescueController.RescueClearContext.DISALLOWED
+        assertFalse(disallowed.allowClear())
+        assertEquals(0, disallowed.remainingBreakBudget())
+        assertNull(disallowed.preferredEscapeTarget())
+
+        val noRetreat = SelfRescueController.noRetreatResult(RescueKind.RETREAT_HAZARD, "boxed")
+        assertFalse(noRetreat.active())
+        assertNull(noRetreat.retreatTarget())
+        assertNull(noRetreat.clearIntent())
+
+        val r4 = SelfRescueController.RescueResult(RescueKind.RETREAT_HOSTILE, false, "none", null)
+        assertNull(r4.motion())
+        assertNull(r4.clearIntent())
+
+        val r5 = SelfRescueController.RescueResult(RescueKind.RETREAT_HOSTILE, false, "none", null, null)
+        assertNull(r5.clearIntent())
+
+        val intent = SelfRescueController.RescueClearIntent(BlockPosDto(1, 65, 0), Direction.WEST)
+        val r6 = SelfRescueController.RescueResult(RescueKind.RETREAT_HAZARD, true, "clear", null, null, intent)
+        assertEquals(intent, r6.clearIntent())
     }
 
     private fun HazardSnapshot.copy(stopped: Boolean): HazardSnapshot = HazardSnapshot(

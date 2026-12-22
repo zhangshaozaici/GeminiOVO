@@ -8,13 +8,18 @@ import javax.annotation.Nullable;
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.Locale;
+import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Pure-JVM companion skin PNG validation, arm-width model detection, and home-directory storage.
@@ -33,6 +38,35 @@ public final class CompanionSkinCodec {
 
     private CompanionSkinCodec() {}
 
+    public static byte[] sha256(@Nullable byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return new byte[0];
+        }
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(bytes);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    public static boolean isSameSyncState(
+        boolean hasApplied,
+        @Nullable UUID prevUuid,
+        @Nullable String prevModel,
+        int prevRevision,
+        @Nullable byte[] prevDigest,
+        @Nullable UUID nextUuid,
+        @Nullable String nextModel,
+        int nextRevision,
+        @Nullable byte[] nextDigest
+    ) {
+        return hasApplied
+            && Objects.equals(prevUuid, nextUuid)
+            && Objects.equals(prevModel, nextModel)
+            && prevRevision == nextRevision
+            && Arrays.equals(prevDigest, nextDigest);
+    }
+
     public static String normalizeModel(@Nullable String raw) {
         if (raw == null || raw.isBlank()) {
             return "auto";
@@ -50,6 +84,70 @@ public final class CompanionSkinCodec {
     public static byte[] validatePngBytes(byte[] pngBytes) {
         decodeValidatedPng(pngBytes);
         return pngBytes;
+    }
+
+    /**
+     * Converts legacy 2:1 player skins (64x32 or 128x64) into modern square UV layout (64x64 or 128x128)
+     * by copying the top half and horizontally mirroring the right leg and right arm onto the left leg/arm
+     * regions, matching vanilla {@code HttpTexture.processLegacySkin}. Square skins are returned untouched.
+     */
+    public static byte[] normalizeLegacySkinPng(byte[] pngBytes) {
+        BufferedImage src = decodeValidatedPng(pngBytes);
+        int width = src.getWidth();
+        int height = src.getHeight();
+        if (height == width) {
+            return pngBytes;
+        }
+        int scale = width / 64;
+        BufferedImage dst = new BufferedImage(width, width, BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                dst.setRGB(x, y, src.getRGB(x, y));
+            }
+        }
+        // Right leg -> Left leg (scaled vanilla HttpTexture.processLegacySkin offsets)
+        copyMirroredRect(dst, 4 * scale, 16 * scale, 16 * scale, 32 * scale, 4 * scale, 4 * scale);
+        copyMirroredRect(dst, 8 * scale, 16 * scale, 16 * scale, 32 * scale, 4 * scale, 4 * scale);
+        copyMirroredRect(dst, 0, 20 * scale, 24 * scale, 32 * scale, 4 * scale, 12 * scale);
+        copyMirroredRect(dst, 4 * scale, 20 * scale, 16 * scale, 32 * scale, 4 * scale, 12 * scale);
+        copyMirroredRect(dst, 8 * scale, 20 * scale, 8 * scale, 32 * scale, 4 * scale, 12 * scale);
+        copyMirroredRect(dst, 12 * scale, 20 * scale, 16 * scale, 32 * scale, 4 * scale, 12 * scale);
+        // Right arm -> Left arm
+        copyMirroredRect(dst, 44 * scale, 16 * scale, -8 * scale, 32 * scale, 4 * scale, 4 * scale);
+        copyMirroredRect(dst, 48 * scale, 16 * scale, -8 * scale, 32 * scale, 4 * scale, 4 * scale);
+        copyMirroredRect(dst, 40 * scale, 20 * scale, 0, 32 * scale, 4 * scale, 12 * scale);
+        copyMirroredRect(dst, 44 * scale, 20 * scale, -8 * scale, 32 * scale, 4 * scale, 12 * scale);
+        copyMirroredRect(dst, 48 * scale, 20 * scale, -16 * scale, 32 * scale, 4 * scale, 12 * scale);
+        copyMirroredRect(dst, 52 * scale, 20 * scale, -8 * scale, 32 * scale, 4 * scale, 12 * scale);
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.max(1024, pngBytes.length * 2));
+        try {
+            if (!ImageIO.write(dst, "png", out)) {
+                throw new IllegalStateException("PNG writer unavailable");
+            }
+        } catch (IOException e) {
+            throw new IllegalArgumentException("Failed to encode normalized skin PNG: " + e.getMessage(), e);
+        }
+        return out.toByteArray();
+    }
+
+    private static void copyMirroredRect(
+        BufferedImage image,
+        int srcX,
+        int srcY,
+        int dx,
+        int dy,
+        int width,
+        int height
+    ) {
+        int dstX = srcX + dx;
+        int dstY = srcY + dy;
+        for (int ry = 0; ry < height; ry++) {
+            for (int rx = 0; rx < width; rx++) {
+                int argb = image.getRGB(srcX + rx, srcY + ry);
+                image.setRGB(dstX + (width - 1 - rx), dstY + ry, argb);
+            }
+        }
     }
 
     public static String detectModelFromPng(byte[] pngBytes) {

@@ -90,46 +90,6 @@ object PlanEngine {
         return step.shortagePolicy?.trim()?.lowercase() != "require_full"
     }
 
-    /**
-     * Computes remaining collection need vs confirmed owner delivery for a step snapshot.
-     */
-    @JvmStatic
-    fun computeDeliveryGap(step: PlanStepDto, input: PlanTickInput): DeliveryGap {
-        val requested = (step.count ?: 1).coerceAtLeast(0)
-        val spec = step.itemId?.takeIf { it.isNotBlank() }
-            ?: step.itemTag?.takeIf { it.isNotBlank() }?.let { ItemMatcher.asTagSpec(it) }
-        val available = ItemMatcher.countMatching(spec, input.unreservedInventoryCounts, input.companionItemTags)
-        return computeGap(
-            requested = requested,
-            availableUnreserved = available,
-            sourceRestricted = step.sourceRestricted == true,
-            ownerConfirmedDelivered = input.confirmedDeliveredForJob
-        )
-    }
-
-    @JvmStatic
-    fun computeGap(
-        requested: Int,
-        availableUnreserved: Int,
-        sourceRestricted: Boolean,
-        ownerConfirmedDelivered: Int
-    ): DeliveryGap {
-        val safeRequested = requested.coerceAtLeast(0)
-        val safeAvailable = availableUnreserved.coerceAtLeast(0)
-        val safeDelivered = ownerConfirmedDelivered.coerceAtLeast(0)
-        val stillNeededToCollect = if (sourceRestricted) {
-            safeRequested
-        } else {
-            (safeRequested - safeAvailable).coerceAtLeast(0)
-        }
-        val deliveryRemaining = (safeRequested - safeDelivered).coerceAtLeast(0)
-        return DeliveryGap(
-            stillNeededToCollect = stillNeededToCollect,
-            ownerConfirmedDelivered = safeDelivered,
-            deliveryRemaining = deliveryRemaining
-        )
-    }
-
     @JvmStatic
     fun validateSteps(steps: List<PlanStepDto>): String? {
         if (steps.isEmpty()) {
@@ -213,7 +173,9 @@ object PlanEngine {
      * Core tick transition function executed on the game thread via Java -> Kotlin value handoff.
      */
     @JvmStatic
-    fun tick(state: PlanState, input: PlanTickInput): PlanTickOutput {
+    fun tick(previous: PlanState, input: PlanTickInput): PlanTickOutput {
+        val remaining = (previous.deliveryTarget - input.confirmedDeliveredForJob).coerceAtLeast(0)
+        val state = if (remaining == previous.deliveryRemaining) previous else previous.copy(deliveryRemaining = remaining)
         // 0. Terminal, blocked, or paused states do not advance
         if (state.status.isTerminal() || state.status == JobStatus.BLOCKED || state.status == JobStatus.PAUSED) {
             return PlanTickOutput(
@@ -766,7 +728,7 @@ object PlanEngine {
             nextPlaceUsed += 1
         }
 
-        // Pre-dispatch reservation & tag allocation check for outgoing inventory steps
+        // Resolve outgoing items against the available inventory before dispatch.
         var dispatchedStep = resolvedStep
         var nextSteps = state.steps
         var dispatchDetail = "Dispatching ${resolvedStep.type} (${resolvedStep.id})"
@@ -811,7 +773,11 @@ object PlanEngine {
                 )
                 return PlanTickOutput(next, PlanDecision.Pause(PauseReason.INSUFFICIENT_STOCK, next.detail, rule))
             }
-            if (available < requested || (resolvedStep.itemId.isNullOrBlank() && !resolvedStep.itemTag.isNullOrBlank())) {
+            if (resolvedStep.type == "deliver_to_owner") {
+                // One logical delivery owns all matching stacks. Never count a tag continuation as a new order.
+                dispatchedStep = copyStepWithResolvedRefs(resolvedStep, resolvedStep.targetPos, resolvedStep.itemId, available)
+                if (deficit > 0) dispatchDetail = "Delivering $available/$requested (remaining=$deficit)"
+            } else if (available < requested || (resolvedStep.itemId.isNullOrBlank() && !resolvedStep.itemTag.isNullOrBlank())) {
                 val first = allocations[0]
                 dispatchedStep = copyStepWithResolvedRefs(
                     resolvedStep, resolvedStep.targetPos, first.itemId, first.count,
@@ -835,6 +801,9 @@ object PlanEngine {
             }
         }
 
+        val deliveryTarget = if (resolvedStep.type == "deliver_to_owner") {
+            (state.deliveryTarget.toLong() + (resolvedStep.count ?: 1).coerceAtLeast(1)).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        } else state.deliveryTarget
         val rule = "dispatch_${dispatchedStep.type}_${dispatchedStep.id}"
         val next = state.recordDecision(
             newStatus = JobStatus.RUNNING,
@@ -847,7 +816,9 @@ object PlanEngine {
             rule = rule
         ).copy(
             breakBudgetUsed = nextBreakUsed,
-            placeBudgetUsed = nextPlaceUsed
+            placeBudgetUsed = nextPlaceUsed,
+            deliveryTarget = deliveryTarget,
+            deliveryRemaining = (deliveryTarget - input.confirmedDeliveredForJob).coerceAtLeast(0)
         )
         return PlanTickOutput(next, PlanDecision.IssueAction(state.stepIndex, dispatchedStep, rule))
     }
@@ -1232,8 +1203,10 @@ object PlanEngine {
                         "Invalid count '$rawCount' in step output '$refStepId'"
                     )
                 }
-                if (resolvedCount == null || refField == "count") {
-                    resolvedCount = parsed
+                resolvedCount = if (refField == "count" || resolvedCount == null) {
+                    parsed
+                } else {
+                    minOf(resolvedCount, parsed)
                 }
                 resolvedAny = true
             } else if (refField == "count") {
@@ -1404,12 +1377,36 @@ object PlanEngine {
         nextTicks: Int
     ): PlanTickOutput {
         val rule = "plan_completed"
+        val detail = buildString {
+            if (state.deliveryRemaining > 0) {
+                append("Steps completed with partial delivery: ")
+                append(state.deliveryTarget - state.deliveryRemaining)
+                append('/')
+                append(state.deliveryTarget)
+                append(", remaining=")
+                append(state.deliveryRemaining)
+                if (state.skippedSteps.isNotEmpty()) {
+                    append(" (skipped ")
+                    append(state.skippedSteps.size)
+                    append(": ")
+                    append(state.skippedSteps.joinToString(","))
+                    append(')')
+                }
+            } else if (state.skippedSteps.isNotEmpty()) {
+                append("Plan reached end with ")
+                append(state.skippedSteps.size)
+                append(" skipped step(s): ")
+                append(state.skippedSteps.joinToString(","))
+            } else {
+                append("All plan steps completed")
+            }
+        }
         val done = state.recordDecision(
             newStatus = JobStatus.COMPLETED,
             newPauseReason = null,
             newTicksElapsed = nextTicks,
             newStepStarted = false,
-            newDetail = "All plan steps completed",
+            newDetail = detail,
             rule = rule
         )
         return PlanTickOutput(done, PlanDecision.Complete(done.detail, rule))

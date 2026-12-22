@@ -25,7 +25,7 @@ import java.util.UUID;
 
 /**
  * World-scoped SavedData persisted inside <world>/data/geminiovo_world.dat (schema v5).
- * Silently ignores removed legacy NBT keys (unresolvedOps, sharedMemories, reusableSteps).
+ * Retains unowned NBT fields without executing or exposing their contents.
  * Refuses to overwrite saves with unsupported schemaVersion (< 1 or > CURRENT_SCHEMA_VERSION).
  */
 public final class CompanionStore extends SavedData {
@@ -71,6 +71,7 @@ public final class CompanionStore extends SavedData {
     private int loadedSchemaVersion = CURRENT_SCHEMA_VERSION;
     private boolean writeBlockedByUnknownSchema = false;
 
+    private final CompoundTag retainedFields = new CompoundTag();
     private String worldId;
     private UUID companionUuid;
     private String companionName;
@@ -196,6 +197,13 @@ public final class CompanionStore extends SavedData {
                 ));
             }
         }
+        // Preserve extension fields and old v5 records verbatim. Known fields are always rebuilt from live state.
+        var owned = Set.of("schemaVersion", "worldId", "companionUuid", "companionName",
+            "companionEverSpawned", "companionWasPresentOnShutdown", "stopped", "stopGeneration",
+            "stopReason", "privateChests", "zones", "stoppedTodos", "environmentMemories");
+        for (String key : tag.getAllKeys()) {
+            if (!owned.contains(key)) store.retainedFields.put(key, tag.get(key).copy());
+        }
         return store;
     }
 
@@ -224,6 +232,15 @@ public final class CompanionStore extends SavedData {
             if (file.getParentFile() != null) {
                 file.getParentFile().mkdirs();
             }
+            if (loadedSchemaVersion < CURRENT_SCHEMA_VERSION && file.isFile()) {
+                // Keep the original until a matching, readable pre-upgrade backup exists.
+                File backup = new File(file.getParentFile(), file.getName() + ".v" + loadedSchemaVersion + ".bak");
+                if (!backup.exists()) Files.copy(file.toPath(), backup.toPath());
+                if (Files.mismatch(file.toPath(), backup.toPath()) != -1L
+                    || !NbtIo.readCompressed(backup).contains("data", Tag.TAG_COMPOUND)) {
+                    throw new IOException("Refusing migration: backup missing, stale or unreadable");
+                }
+            }
             NbtIo.writeCompressed(root, tmp);
             try {
                 Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
@@ -240,6 +257,7 @@ public final class CompanionStore extends SavedData {
 
     @Override
     public CompoundTag save(CompoundTag tag) {
+        tag.merge(retainedFields);
         tag.putInt("schemaVersion", CURRENT_SCHEMA_VERSION);
         tag.putString("worldId", worldId);
         tag.putUUID("companionUuid", companionUuid);

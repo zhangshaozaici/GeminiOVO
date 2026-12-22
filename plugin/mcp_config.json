@@ -2,7 +2,7 @@
   "mcpServers": {
     "gemini-ovo": {
       "command": "node",
-      "args": ["forge-mcp-bridge.mjs"]
+      "args": ["${PLUGIN_ROOT}/forge-mcp-bridge.mjs"]
     }
   }
 }

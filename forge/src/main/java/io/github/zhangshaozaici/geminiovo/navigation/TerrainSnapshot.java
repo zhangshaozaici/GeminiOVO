@@ -10,6 +10,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.BaseFireBlock;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CactusBlock;
@@ -30,6 +31,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Half;
 import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.level.pathfinder.BlockPathTypes;
 import net.minecraft.world.phys.AABB;
@@ -56,7 +58,12 @@ public final class TerrainSnapshot {
         DOOR_CLOSED_OPENABLE,
         DOOR_OPEN,
         LADDER,
-        WATER
+        WATER,
+        WATER_FLOWING
+    }
+
+    public static boolean isWaterKind(@Nullable CellKind kind) {
+        return kind == CellKind.WATER || kind == CellKind.WATER_FLOWING;
     }
 
     public enum HazardKind {
@@ -147,7 +154,7 @@ public final class TerrainSnapshot {
             f = (byte) (HazardKind.OTHER.ordinal() << HAZARD_SHIFT);
         }
         flags[idx] = f;
-        setBit(replaceableBits, idx, kind == CellKind.PASSABLE || kind == CellKind.WATER);
+        setBit(replaceableBits, idx, kind == CellKind.PASSABLE || isWaterKind(kind));
         if (outlineBoxOverrides != null) {
             outlineBoxOverrides.remove(BlockPos.asLong(x, y, z));
         }
@@ -246,7 +253,7 @@ public final class TerrainSnapshot {
         }
         int idx = index(x, y, z);
         CellKind kind = KINDS[cells[idx] & 0xFF];
-        setBit(replaceableBits, idx, replaceable && (kind == CellKind.PASSABLE || kind == CellKind.WATER));
+        setBit(replaceableBits, idx, replaceable && (kind == CellKind.PASSABLE || isWaterKind(kind)));
         return this;
     }
 
@@ -301,7 +308,7 @@ public final class TerrainSnapshot {
                     cells[idx] = ordinal;
                     surfaceHeightSixteenths[idx] = height;
                     flags[idx] = f;
-                    setBit(replaceableBits, idx, kind == CellKind.PASSABLE || kind == CellKind.WATER);
+                    setBit(replaceableBits, idx, kind == CellKind.PASSABLE || isWaterKind(kind));
                     if (outlineBoxOverrides != null) {
                         outlineBoxOverrides.remove(BlockPos.asLong(x, y, z));
                     }
@@ -465,7 +472,7 @@ public final class TerrainSnapshot {
                                     f |= FLAG_CLEARABLE;
                                 }
                             }
-                            if (!st.isAir() && kind != CellKind.WATER) {
+                            if (!st.isAir() && !isWaterKind(kind)) {
                                 VoxelShape outline = st.getShape(level, cursor);
                                 if (!outline.isEmpty()) {
                                     f |= FLAG_HAS_OUTLINE;
@@ -475,7 +482,7 @@ public final class TerrainSnapshot {
                                 }
                             }
                             snap.flags[idx] = f;
-                            if ((kind == CellKind.PASSABLE || kind == CellKind.WATER) && st.canBeReplaced()) {
+                            if ((kind == CellKind.PASSABLE || isWaterKind(kind)) && st.canBeReplaced()) {
                                 setBit(snap.replaceableBits, idx, true);
                             }
                         }
@@ -569,9 +576,12 @@ public final class TerrainSnapshot {
             return CellKind.HAZARD.ordinal() | (hk.ordinal() << 16);
         }
         int slowBit = classifySlow(level, pos, st) ? (1 << 19) : 0;
-        if (st.getFluidState().is(FluidTags.WATER)
-            || st.getFluidState().is(Fluids.WATER) || st.getFluidState().is(Fluids.FLOWING_WATER)) {
-            return CellKind.WATER.ordinal() | slowBit;
+        FluidState fluidState = st.getFluidState();
+        boolean hasWaterFluid = fluidState.is(FluidTags.WATER)
+            || fluidState.is(Fluids.WATER) || fluidState.is(Fluids.FLOWING_WATER);
+        if (hasWaterFluid && st.getCollisionShape(level, pos).isEmpty()) {
+            CellKind waterKind = fluidState.isSource() ? CellKind.WATER : CellKind.WATER_FLOWING;
+            return waterKind.ordinal() | slowBit;
         }
         if (st.getBlock() instanceof LadderBlock || st.getBlock() instanceof VineBlock
             || st.is(BlockTags.CLIMBABLE) || st.isLadder(level, pos, null)) {
@@ -725,7 +735,7 @@ public final class TerrainSnapshot {
         }
         int idx = index(x, y, z);
         CellKind kind = KINDS[cells[idx] & 0xFF];
-        if (kind != CellKind.PASSABLE && kind != CellKind.WATER) {
+        if (kind != CellKind.PASSABLE && !isWaterKind(kind)) {
             return false;
         }
         return (flags[idx] & (FLAG_PROTECTED | FLAG_UNBREAKABLE)) == 0
@@ -747,6 +757,7 @@ public final class TerrainSnapshot {
                 return true;
             }
             CellKind k = get(x, cy, z);
+            if (k == CellKind.UNLOADED) return true;
             if (k == CellKind.PASSABLE) {
                 passableDepth++;
             } else {
@@ -824,11 +835,32 @@ public final class TerrainSnapshot {
         return FULL_UNIT_BOX;
     }
 
+    private static final List<AABB> WATER_SURFACE_BOX = List.of(new AABB(0.0, 0.0, 0.0, 1.0, 8.0 / 9.0, 1.0));
+
+    private List<AABB> outlineBoxesForFluidMode(int x, int y, int z, ClipContext.Fluid fluidMode) {
+        CellKind kind = get(x, y, z);
+        if (isWaterKind(kind)) {
+            if (fluidMode == ClipContext.Fluid.NONE) {
+                return List.of();
+            }
+            if (fluidMode == ClipContext.Fluid.SOURCE_ONLY && kind != CellKind.WATER) {
+                return List.of();
+            }
+            return isWaterKind(get(x, y + 1, z)) ? FULL_UNIT_BOX : WATER_SURFACE_BOX;
+        }
+        return outlineBoxes(x, y, z);
+    }
+
     /**
      * Exact Amanatides & Woo 3D DDA raycast port over this snapshot's selection (OUTLINE) boxes.
      * Stops cleanly on UNLOADED cells and never treats saplings/foliage with outline boxes as invisible.
      */
     public TargetReachPolicy.RaycastPort asRaycastPort() {
+        return asRaycastPort(ClipContext.Fluid.NONE);
+    }
+
+    public TargetReachPolicy.RaycastPort asRaycastPort(@Nullable ClipContext.Fluid fluidMode) {
+        ClipContext.Fluid effectiveFluid = fluidMode != null ? fluidMode : ClipContext.Fluid.NONE;
         return new TargetReachPolicy.RaycastPort() {
             @Override
             public boolean isChunkLoaded(BlockPos pos) {
@@ -837,17 +869,17 @@ public final class TerrainSnapshot {
 
             @Override
             public List<AABB> getOutlineBoxes(BlockPos pos) {
-                return outlineBoxes(pos.getX(), pos.getY(), pos.getZ());
+                return outlineBoxesForFluidMode(pos.getX(), pos.getY(), pos.getZ(), effectiveFluid);
             }
 
             @Override
             public TargetReachPolicy.RayHit clipFirstHit(Vec3 from, Vec3 to) {
-                return raycastExact(from, to);
+                return raycastExact(from, to, effectiveFluid);
             }
         };
     }
 
-    private TargetReachPolicy.RayHit raycastExact(Vec3 from, Vec3 to) {
+    private TargetReachPolicy.RayHit raycastExact(Vec3 from, Vec3 to, ClipContext.Fluid fluidMode) {
         int bx = (int) Math.floor(from.x);
         int by = (int) Math.floor(from.y);
         int bz = (int) Math.floor(from.z);
@@ -874,8 +906,8 @@ public final class TerrainSnapshot {
             if (kind == CellKind.UNLOADED) {
                 return TargetReachPolicy.RayHit.unloaded(new BlockPos(bx, by, bz));
             }
-            if (kind != CellKind.WATER) {
-                List<AABB> boxes = outlineBoxes(bx, by, bz);
+            if (!isWaterKind(kind) || fluidMode != ClipContext.Fluid.NONE) {
+                List<AABB> boxes = outlineBoxesForFluidMode(bx, by, bz, fluidMode);
                 if (!boxes.isEmpty()) {
                     BlockPos pos = new BlockPos(bx, by, bz);
                     TargetReachPolicy.RayHit best = null;
@@ -926,7 +958,7 @@ public final class TerrainSnapshot {
         return kind == CellKind.PASSABLE
             || kind == CellKind.DOOR_OPEN
             || kind == CellKind.LADDER
-            || kind == CellKind.WATER;
+            || isWaterKind(kind);
     }
 
     public boolean isPassableColumn(int x, int y, int z) {
@@ -945,7 +977,7 @@ public final class TerrainSnapshot {
         if (cur == CellKind.SLAB_BOTTOM || cur == CellKind.STAIRS) {
             return isPassableBody(x, y + 1, z) && isPassableBody(x, y + 2, z);
         }
-        if (cur == CellKind.LADDER || cur == CellKind.WATER) {
+        if (cur == CellKind.LADDER || isWaterKind(cur)) {
             return isPassableBody(x, y + 1, z);
         }
         // PASSABLE or DOOR_OPEN standing on a full SOLID block below (tall >1.0 fences/walls need y+2 headroom too)
@@ -1017,7 +1049,7 @@ public final class TerrainSnapshot {
                         continue;
                     }
                     double distSq = dx * dx + dy * dy + dz * dz;
-                    if (at == CellKind.WATER) {
+                    if (isWaterKind(at)) {
                         if (distSq < bestWaterDistSq) {
                             bestWaterDistSq = distSq;
                             bestWater = new BlockPosDto(cx, cy, cz);
@@ -1063,18 +1095,20 @@ public final class TerrainSnapshot {
     }
 
     public boolean isWater(int x, int y, int z) {
-        return get(x, y, z) == CellKind.WATER;
+        return isWaterKind(get(x, y, z));
     }
 
     public boolean isEdgeDropRisk(int x, int y, int z) {
         CellKind cur = get(x, y, z);
-        if (cur == CellKind.UNLOADED || cur == CellKind.WATER
+        if (cur == CellKind.UNLOADED || isWaterKind(cur)
             || cur == CellKind.LADDER || cur == CellKind.HAZARD) {
             return false;
         }
-        for (int[] d : CARDINAL) {
-            int nx = x + d[0];
-            int nz = z + d[1];
+        for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
+            if (dx == 0 && dz == 0) continue;
+            int nx = x + dx;
+            int nz = z + dz;
+            if (get(nx, y, nz) == CellKind.UNLOADED) return true;
             if (get(nx, y + 1, nz) == CellKind.HAZARD || get(nx, y, nz) == CellKind.HAZARD) {
                 return true;
             }
@@ -1099,7 +1133,7 @@ public final class TerrainSnapshot {
     public boolean isTransparentForLos(int x, int y, int z, double rayLocalY) {
         CellKind kind = get(x, y, z);
         if (kind == CellKind.PASSABLE || kind == CellKind.DOOR_OPEN
-            || kind == CellKind.WATER || kind == CellKind.LADDER) {
+            || isWaterKind(kind) || kind == CellKind.LADDER) {
             return true;
         }
         if (kind == CellKind.SLAB_BOTTOM || kind == CellKind.STAIRS) {
