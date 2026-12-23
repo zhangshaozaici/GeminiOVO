@@ -65,6 +65,13 @@ public final class ActionControl {
         void publish(String type, Map<String, Object> fields);
     }
 
+    /** Optional test driver for exercising real onServerTick scheduling without constructing a live CompanionPlayer. */
+    public interface StepDriver {
+        ActionExecutor.TickOutcome tick(String jobId, int planRev, @Nullable PlanStepDto step, long currentTick);
+
+        default void onLookahead(String jobId, int planRev, @Nullable PlanStepDto nextStep, long currentTick) {}
+    }
+
     public static final String QUEUED_REASON_BUSY = "busy";
     public static final String QUEUED_REASON_DEFERRED_PREEMPT = "deferred_preempt";
     public static final String NEXT_ACTION_WAIT_TURN = "wait_for_turn";
@@ -475,6 +482,7 @@ public final class ActionControl {
     private final InventorySnapshotCache inventorySnapshotCache = new InventorySnapshotCache();
 
     @Nullable private PacketEvidenceBus evidenceBus = null;
+    @Nullable private StepDriver stepDriverForTest = null;
     @Nullable private java.util.function.ToLongBiFunction<String, JobReceiptView> receiptVersionSupplier = null;
     private final Map<String, LocalReceiptVersion> localReceiptVersions = new HashMap<>();
     @Nullable private Map<String, Integer> lastObservedInventoryCounts = null;
@@ -500,6 +508,21 @@ public final class ActionControl {
     private StepExecutionStatus lastExecStatus = StepExecutionStatus.IDLE;
     private String lastExecDetail = "";
     @Nullable private String lastExecOpId = null;
+    private long lastExecStatusTick = Long.MIN_VALUE;
+
+    private void setLastExecOutcome(ActionExecutor.TickOutcome outcome, long currentTick) {
+        this.lastExecStatus = outcome.status();
+        this.lastExecDetail = outcome.detail();
+        this.lastExecOpId = outcome.opId();
+        this.lastExecStatusTick = currentTick;
+    }
+
+    private void clearLastExecStatus() {
+        this.lastExecStatus = StepExecutionStatus.IDLE;
+        this.lastExecDetail = "";
+        this.lastExecOpId = null;
+        this.lastExecStatusTick = Long.MIN_VALUE;
+    }
 
     public ActionControl(
         OwnerRegistry ownerRegistry,
@@ -665,6 +688,12 @@ public final class ActionControl {
     public synchronized double getLastStopLatencyMs() { return lastStopLatencyMs; }
     public synchronized long getLastStopLatencyTicks() { return lastStopLatencyTicks; }
 
+    public synchronized long getLastExecStatusTick() { return lastExecStatusTick; }
+
+    public synchronized void setStepDriverForTest(@Nullable StepDriver driver) {
+        this.stepDriverForTest = driver;
+    }
+
     public synchronized long getLastOrActiveTaskDurationMs() {
         if (activeJobId != null) {
             JobEntry active = jobsById.get(activeJobId);
@@ -750,9 +779,7 @@ public final class ActionControl {
             this.stoppedTodoJobIds.clear();
             this.persistedTodosByJobId.clear();
             this.pendingByJob.clear();
-            this.lastExecStatus = StepExecutionStatus.IDLE;
-            this.lastExecDetail = "";
-            this.lastExecOpId = null;
+            clearLastExecStatus();
             if (todos != null) {
                 for (CompanionStore.StoppedTodoRecord todo : todos) {
                     if (todo == null || todo.jobId() == null || todo.jobId().isBlank()) continue;
@@ -862,9 +889,7 @@ public final class ActionControl {
                 clearJobVolatileState(j);
                 j.lastHarvestSummary = null;
             }
-            lastExecStatus = StepExecutionStatus.IDLE;
-            lastExecDetail = "";
-            lastExecOpId = null;
+            clearLastExecStatus();
         }
         notifyStateChanged();
     }
@@ -1009,9 +1034,7 @@ public final class ActionControl {
         activated.queuedReason = null;
         activated.nextAction = null;
         activated.blockingOps = List.of();
-        lastExecStatus = StepExecutionStatus.IDLE;
-        lastExecDetail = "";
-        lastExecOpId = null;
+        clearLastExecStatus();
         executor.invalidatePreparedLookahead();
         if (clearCompanion != null) {
             executor.clearStep(clearCompanion);
@@ -1213,9 +1236,7 @@ public final class ActionControl {
         drainQueueToStatus(preemptedJobIds, JobStatus.STOPPED, PauseReason.OWNER_STOPPED, stopText, currentTick, true);
         drainQueueToStatus(queuedJobIds, JobStatus.STOPPED, PauseReason.OWNER_STOPPED, stopText, currentTick, true);
 
-        this.lastExecStatus = StepExecutionStatus.IDLE;
-        this.lastExecDetail = "";
-        this.lastExecOpId = null;
+        clearLastExecStatus();
         this.lastStopLatencyMs = Math.max(0.01, (System.nanoTime() - startNs) / 1_000_000.0);
 
         Map<String, Object> fields = new LinkedHashMap<>();
@@ -1305,9 +1326,7 @@ public final class ActionControl {
         }
         changed |= drainQueueToStatus(preemptedJobIds, JobStatus.INVALIDATED, PauseReason.WORLD_INTERRUPTED, detail, currentTick, false);
         changed |= drainQueueToStatus(queuedJobIds, JobStatus.INVALIDATED, PauseReason.WORLD_INTERRUPTED, detail, currentTick, false);
-        lastExecStatus = StepExecutionStatus.IDLE;
-        lastExecDetail = "";
-        lastExecOpId = null;
+        clearLastExecStatus();
         evictTerminalJobsIfNeeded();
         return changed;
     }
@@ -1447,8 +1466,9 @@ public final class ActionControl {
             if (companion != null && currentTick % 200L == 0L) {
                 companion.pruneIgnoredDeliveryPickups(journal::isDeliveryEntityTracked, 200);
             }
+            boolean driverMode = companion == null && stepDriverForTest != null;
             if (activeJobId == null) {
-                if (!stopped && companion != null && companion.isAlive()) {
+                if (!stopped && ((companion != null && companion.isAlive()) || driverMode)) {
                     promoteNextEligibleJob();
                 }
                 if (activeJobId == null) return;
@@ -1459,13 +1479,13 @@ public final class ActionControl {
                 return;
             }
 
-            if (!stopped && companion != null && companion.isAlive() && executor.hasActiveStep()) {
-                ActionExecutor.TickOutcome out = executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
+            if (!stopped && executor.hasActiveStep() && ((companion != null && companion.isAlive()) || driverMode)) {
+                ActionExecutor.TickOutcome out = driverMode
+                    ? stepDriverForTest.tick(entry.jobId, entry.state.getPlanRev(), activeStepOrNull(), currentTick)
+                    : executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
                 entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
                 captureHarvestSummaryIfActive(entry);
-                lastExecStatus = out.status();
-                lastExecDetail = out.detail();
-                lastExecOpId = out.opId();
+                setLastExecOutcome(out, currentTick);
             }
 
             final int maxChainIterations = 16;
@@ -1480,14 +1500,19 @@ public final class ActionControl {
                     && curState.getStepStarted()
                     && curState.getStepIndex() >= 0
                     && curState.getStepIndex() < curState.getSteps().size()) {
-                    recordConfirmedStepOutput(entry, curState.getSteps().get(curState.getStepIndex()), lastExecOpId, level, worldId, currentTick);
+                    long confirmedTick = (lastExecStatusTick >= 0L && lastExecStatusTick <= currentTick)
+                        ? lastExecStatusTick
+                        : currentTick;
+                    recordConfirmedStepOutput(entry, curState.getSteps().get(curState.getStepIndex()), lastExecOpId, level, worldId, confirmedTick);
                 }
 
                 curState = entry.state;
                 PlanStepDto currentPlanStep = (curState.getStepIndex() >= 0 && curState.getStepIndex() < curState.getSteps().size())
                     ? curState.getSteps().get(curState.getStepIndex()) : null;
-                if (currentPlanStep != null && shouldStopSameTickChain(
-                    currentPlanStep.type(), lastExecStatus, executor.shouldDeferWorldWrite(currentTick))) {
+                if (currentPlanStep != null
+                    && lastExecStatusTick == currentTick
+                    && shouldStopSameTickChain(
+                        currentPlanStep.type(), lastExecStatus, executor.shouldDeferWorldWrite(currentTick))) {
                     writeCompletedThisTick = true;
                 }
                 boolean containerAccessAllowed = curState.getStepStarted()
@@ -1513,8 +1538,8 @@ public final class ActionControl {
                     worldId,
                     currentTick,
                     stopped,
-                    companion != null && companion.isAlive(),
-                    companion != null && !companion.isRemoved(),
+                    (companion != null && companion.isAlive()) || driverMode,
+                    (companion != null && !companion.isRemoved()) || driverMode,
                     companion != null ? BlockPosDto.from(companion.blockPosition()) : null,
                     ownerPresent,
                     boundOwner != null ? BlockPosDto.from(boundOwner.blockPosition()) : null,
@@ -1554,21 +1579,19 @@ public final class ActionControl {
                 PlanDecision decision = output.getDecision();
 
                 if (lastExecStatus != StepExecutionStatus.IN_PROGRESS) {
-                    lastExecStatus = StepExecutionStatus.IDLE;
-                    lastExecDetail = "";
-                    lastExecOpId = null;
+                    clearLastExecStatus();
                 }
 
                 if (decision instanceof PlanDecision.IssueAction issue) {
-                    if (companion != null && !stopped) {
+                    if ((companion != null || driverMode) && !stopped) {
                         PlanStepDto nextStep = issue.getStep();
                         executor.startStep(entry.jobId, entry.state.getPlanRev(), nextStep, level, companion, currentTick);
-                        ActionExecutor.TickOutcome firstTick = executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
+                        ActionExecutor.TickOutcome firstTick = driverMode
+                            ? stepDriverForTest.tick(entry.jobId, entry.state.getPlanRev(), nextStep, currentTick)
+                            : executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
                         entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
                         captureHarvestSummaryIfActive(entry);
-                        lastExecStatus = firstTick.status();
-                        lastExecDetail = firstTick.detail();
-                        lastExecOpId = firstTick.opId();
+                        setLastExecOutcome(firstTick, currentTick);
                         publishJobSnapshot(entry);
                         if (shouldStopSameTickChain(nextStep.type(), lastExecStatus, executor.shouldDeferWorldWrite(currentTick))) {
                             writeCompletedThisTick = true;
@@ -1593,13 +1616,19 @@ public final class ActionControl {
                             companion.releaseMountedSteering();
                         }
                     }
-                    if ("step_in_progress".equals(wt.getReason()) && companion != null && !stopped && entry.state.getStepStarted()) {
+                    if ("step_in_progress".equals(wt.getReason()) && (companion != null || driverMode) && !stopped && entry.state.getStepStarted()) {
                         int lookaheadIndex = entry.state.getStepIndex() + 1;
                         List<PlanStepDto> curSteps = entry.state.getSteps();
                         if (lookaheadIndex >= 0 && lookaheadIndex < curSteps.size()) {
-                            executor.prepareNextStepLookahead(
-                                level, companion, entry.jobId, entry.state.getPlanRev(), curSteps.get(lookaheadIndex)
-                            );
+                            if (driverMode) {
+                                stepDriverForTest.onLookahead(
+                                    entry.jobId, entry.state.getPlanRev(), curSteps.get(lookaheadIndex), currentTick
+                                );
+                            } else {
+                                executor.prepareNextStepLookahead(
+                                    level, companion, entry.jobId, entry.state.getPlanRev(), curSteps.get(lookaheadIndex)
+                                );
+                            }
                         } else {
                             executor.invalidatePreparedLookahead();
                         }
@@ -1617,6 +1646,7 @@ public final class ActionControl {
                         ? TransitionKind.COMPLETE
                         : (decision instanceof PlanDecision.Pause ? TransitionKind.YIELD : TransitionKind.CANCEL_OR_INVALIDATE);
                     cleanupStepTransition(transitionKind, companion);
+                    clearLastExecStatus();
                     entry.settledAtMs = System.currentTimeMillis();
                     if (decision instanceof PlanDecision.Stop) entry.stoppedAtTick = currentTick;
                     lastCompletedTaskDurationMs = Math.max(1L, entry.settledAtMs - entry.submittedAtMs);

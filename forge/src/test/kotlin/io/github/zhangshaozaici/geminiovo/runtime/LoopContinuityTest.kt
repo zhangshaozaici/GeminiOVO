@@ -1,12 +1,19 @@
 package io.github.zhangshaozaici.geminiovo.runtime
 
 import com.google.gson.JsonParser
+import io.github.zhangshaozaici.geminiovo.action.ActionExecutor
+import io.github.zhangshaozaici.geminiovo.control.ActionControl
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.*
 import io.github.zhangshaozaici.geminiovo.planning.*
+import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy
+import io.github.zhangshaozaici.geminiovo.protection.OwnerRegistry
+import io.github.zhangshaozaici.geminiovo.storage.HomePaths
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.nio.file.Path
 
 class LoopContinuityTest {
     private fun runLoop(effect: EffectsState, kind: String = "use_block", repeatReceipt: Boolean = false): PlanState {
@@ -158,5 +165,39 @@ class LoopContinuityTest {
         )
         assertEquals(JobStatus.COMPLETED, skipped.state.status)
         assertEquals(1, skipped.state.breakBudgetUsed)
+    }
+
+    @Test
+    fun `loop of confirmed instant writes advances every iteration on earliest legal tick without dead ticks`(@TempDir dir: Path) {
+        val steps = ServerRuntime.parseSteps(JsonParser.parseString("""
+            [{"id":"repeat","type":"loop","max_iterations":3,"body_steps":[
+              {"id":"press","type":"use_block","pos":{"x":1,"y":64,"z":0}}
+            ]}]
+        """).asJsonArray)
+        val policy = AccessPolicy()
+        val journal = OperationJournal()
+        val executor = ActionExecutor(policy, journal)
+        val control = ActionControl(OwnerRegistry(HomePaths(dir)), policy, journal, executor) { _, _ -> }
+        executor.setRuntimeContext(null) { control.isStopped }
+        val writeTicks = mutableListOf<Long>()
+        val markWrite = ActionExecutor::class.java.getDeclaredMethod("markWorldWrite", Long::class.javaPrimitiveType)
+            .apply { isAccessible = true }
+        control.setStepDriverForTest(object : ActionControl.StepDriver {
+            override fun tick(jobId: String, planRev: Int, step: PlanStepDto?, currentTick: Long): ActionExecutor.TickOutcome {
+                writeTicks += currentTick
+                markWrite.invoke(executor, currentTick)
+                val opId = journal.recordCompletedOp(jobId, "press", "use_block", EffectsState.CONFIRMED, 1, 1, "ok", currentTick)
+                executor.clearStep(null, false)
+                return ActionExecutor.TickOutcome(StepExecutionStatus.SUCCEEDED, "ok", opId)
+            }
+        })
+        val sub = control.submitPlan("w1", "req-loop-timing", "loop timing", PlanBudgetDto(16, 100, 8, 0, 0), steps, true)
+        assertTrue(sub.ok(), sub.message())
+        for (t in 10L..15L) {
+            executor.beginServerTick(t)
+            control.onServerTick(null, null, "w1", t, null, null)
+        }
+        assertEquals(listOf(10L, 11L, 12L), writeTicks)
+        assertEquals(JobStatus.COMPLETED, control.queryJobOffThread(sub.jobId(), null)?.status())
     }
 }
