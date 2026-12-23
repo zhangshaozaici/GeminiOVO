@@ -137,4 +137,131 @@ class PlanRoundTripTest {
             assertEquals(wakeSpec.first, res.events().single()["type"])
         }
     }
+
+    @Test
+    fun `partial delivery of the waited job stays local until settlement while urgent events still wake`() {
+        val c = EventCursor(2)
+        val waiter = CompletableFuture.supplyAsync { c.pollForJob(0L, 5.0, "job-A") }
+        Thread.sleep(25)
+        c.publish("delivery_updated", 1L, mapOf("job_id" to "job-A", "received" to 1, "remaining" to 3))
+        c.publish("self_rescue", 2L, mapOf("job_id" to "job-A", "kind" to "retreat_hazard"))
+        c.publish("delivery_updated", 3L, mapOf("job_id" to "job-A", "received" to 2, "remaining" to 2))
+        assertThrows(java.util.concurrent.TimeoutException::class.java) { waiter.get(120, TimeUnit.MILLISECONDS) }
+        c.publish("plan_completed", 4L, mapOf("job_id" to "job-A", "status" to "completed"))
+        val settled = waiter.get(2, TimeUnit.SECONDS)
+        assertEquals(4L, settled.cursor())
+        val types = settled.events().map { it["type"] }
+        assertEquals(listOf("self_rescue", "delivery_updated", "plan_completed"), types)
+        assertEquals(2, settled.events()[1]["remaining"], "latest partial delivery is carried with the settlement, not lost")
+
+        // A late pickup after the job settled is the delivery settlement itself and wakes.
+        val late = CompletableFuture.supplyAsync { c.pollForJob(4L, 5.0, "job-A") }
+        Thread.sleep(20)
+        c.publish("delivery_updated", 5L, mapOf("job_id" to "job-A", "received" to 3, "remaining" to 1))
+        assertEquals(5L, late.get(2, TimeUnit.SECONDS).cursor())
+
+        // An unscoped attention wait also keeps mid-job partial progress local but wakes on full delivery.
+        val global = CompletableFuture.supplyAsync { c.poll(5L, 5.0, "attention", true) }
+        Thread.sleep(20)
+        c.publish("delivery_updated", 6L, mapOf("job_id" to "job-C", "received" to 1, "remaining" to 4))
+        assertThrows(java.util.concurrent.TimeoutException::class.java) { global.get(100, TimeUnit.MILLISECONDS) }
+        c.publish("delivery_updated", 7L, mapOf("job_id" to "job-C", "received" to 5, "remaining" to 0))
+        val full = global.get(2, TimeUnit.SECONDS)
+        assertEquals(7L, full.cursor())
+        assertEquals(0, full.events().single()["remaining"])
+
+        for ((type, fields) in listOf(
+            "companion_hurt" to mapOf<String, Any>("source" to "zombie", "health" to 4.0),
+            "companion_died" to mapOf<String, Any>("cause" to "lava"),
+            "protection_changed" to mapOf<String, Any>("action" to "set_zone"),
+            "self_rescue" to mapOf<String, Any>("job_id" to "job-B", "requires_decision" to true),
+            "plan_failed" to mapOf<String, Any>("job_id" to "job-A")
+        )) {
+            val base = c.currentCursor()
+            val f = CompletableFuture.supplyAsync { c.pollForJob(base, 5.0, "job-A") }
+            Thread.sleep(20)
+            c.publish("plan_completed", 8L, mapOf("job_id" to "job-B"))
+            assertThrows(java.util.concurrent.TimeoutException::class.java) { f.get(60, TimeUnit.MILLISECONDS) }
+            c.publish(type, 9L, fields)
+            val res = f.get(2, TimeUnit.SECONDS)
+            assertEquals(base + 2L, res.cursor(), type)
+            assertEquals(listOf("plan_completed", type), res.events().map { it["type"] }, type)
+        }
+    }
+
+    private fun events(
+        c: EventCursor, json: String, lookups: MutableList<String> = mutableListOf()
+    ): Map<String, Any?> = ServerRuntime.dispatchGetEvents(
+        c, JsonParser.parseString(json).asJsonObject,
+        { mapOf("full" to true) },
+        { mapOf("world_id" to "w1") },
+        { id -> lookups += id; mapOf("job_id" to id, "status" to "running", "plan_rev" to 3) }
+    )
+
+    @Test
+    fun `get_events job_id scopes the wake and always reports the waited job`() {
+        val tools = JsonParser.parseString(com.google.gson.Gson().toJson(ServerRuntime.buildToolDefinitions())).asJsonArray
+        val def = tools.single { it.asJsonObject["name"].asString == "get_events" }.asJsonObject
+        assertEquals("string", def.getAsJsonObject("inputSchema").getAsJsonObject("properties")
+            .getAsJsonObject("job_id")["type"].asString)
+
+        val c = EventCursor(2)
+        c.publish("owner_chat", 1L, mapOf("text" to "old"))
+        val scoped = CompletableFuture.supplyAsync {
+            events(c, """{"after":1,"wait_s":5,"wait_mode":"attention","summary":true,"brief_state":true,"job_id":"job-A"}""")
+        }
+        Thread.sleep(25)
+        c.publish("plan_completed", 2L, mapOf("job_id" to "job-B"))
+        c.publish("delivery_updated", 3L, mapOf("job_id" to "job-A", "received" to 1, "remaining" to 2))
+        assertThrows(java.util.concurrent.TimeoutException::class.java) { scoped.get(100, TimeUnit.MILLISECONDS) }
+        c.publish("plan_blocked", 4L, mapOf("job_id" to "job-A"))
+        val woken = scoped.get(2, TimeUnit.SECONDS)
+        assertEquals(4L, woken["cursor"])
+        assertEquals(listOf("plan_completed", "delivery_updated", "plan_blocked"),
+            (woken["events"] as List<*>).map { (it as Map<*, *>)["type"] })
+        assertEquals("job-A", ((woken["brief_state"] as Map<*, *>)["job"] as Map<*, *>)["job_id"])
+
+        // An ordinary timeout is a read-only snapshot of the waited job.
+        val lookups = mutableListOf<String>()
+        val before = c.currentCursor()
+        val timedOut = events(c, """{"after":$before,"wait_s":0.05,"wait_mode":"attention","brief_state":true,"job_id":"job-A"}""", lookups)
+        assertEquals(before, timedOut["cursor"])
+        assertTrue((timedOut["events"] as List<*>).isEmpty())
+        assertEquals("running", ((timedOut["brief_state"] as Map<*, *>)["job"] as Map<*, *>)["status"])
+        assertEquals(listOf("job-A"), lookups)
+        assertEquals(before, c.currentCursor(), "a timeout publishes nothing")
+
+        assertEquals("INVALID_PARAMS", events(c, """{"wait_mode":"attention","job_id":7}""")["error_code"])
+
+        c.clear()
+        val resync = events(c, """{"after":0,"wait_s":5,"wait_mode":"attention","brief_state":true,"job_id":"job-A"}""")
+        assertEquals(true, resync["resync_required"])
+        assertEquals(c.currentCursor(), resync["cursor"])
+        assertEquals("job-A", ((resync["brief_state"] as Map<*, *>)["job"] as Map<*, *>)["job_id"])
+    }
+
+    @Test
+    fun `decision-required self_rescue attaches brief_state like any attention event`() {
+        val c = EventCursor(1)
+        c.publish("self_rescue", 1L, mapOf("job_id" to "job-A", "kind" to "retreat_hazard"))
+        val routine = events(c, """{"after":0,"wait_mode":"attention","brief_state":true}""")
+        assertFalse(routine.containsKey("brief_state"))
+        c.publish("self_rescue", 2L, mapOf("job_id" to "job-A", "kind" to "stuck", "requires_decision" to true))
+        val decision = events(c, """{"after":1,"wait_mode":"attention","brief_state":true}""")
+        assertEquals("job-A", ((decision["brief_state"] as Map<*, *>)["job"] as Map<*, *>)["job_id"])
+    }
+
+    @Test
+    fun `a split submit reports the pre-submission cursor so a later wait loses nothing`() {
+        cursor.publish("owner_chat", 1L, mapOf("text" to "before"))
+        val result = call("""{"wait_s":0,"report_cursor":true}""") {
+            cursor.publish("plan_queued", 2L, mapOf("job_id" to "mine"))
+            accepted()
+        }
+        assertEquals(1L, result["submit_cursor"])
+        assertEquals("queued", result["status"])
+        assertEquals(7L, call("""{"wait_s":0,"after":7,"report_cursor":true}""")["submit_cursor"])
+        val rejected = mapOf<String, Any>("ok" to false, "error_code" to "STOP_LOCKED")
+        assertSame(rejected, call("""{"wait_s":0,"report_cursor":true}""") { rejected })
+    }
 }

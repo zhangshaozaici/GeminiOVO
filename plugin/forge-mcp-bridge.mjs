@@ -15,12 +15,75 @@ let lastInitialize = null;
 let sessionChangePending = false;
 let closing = false;
 let stopGeneration = 0;
+let latestStopPromise = Promise.resolve();
+let syntheticId = 0;
 const inflight = new Set();
+const activePlanWaits = new Set();
+const sleepTimers = new Set();
 
 function isProtectionListTool(msg) {
   return msg?.method === "tools/call"
     && msg.params?.name === "protection"
     && String(msg.params?.arguments?.action ?? "").trim().toLowerCase() === "list";
+}
+
+function isReadOnlyTool(tool, msg) {
+  return tool === "observe"
+    || tool === "plan_query"
+    || tool === "companion_status"
+    || isProtectionListTool(msg);
+}
+
+function isSplitPlanSubmit(tool, msg) {
+  if (tool !== "plan_submit") return false;
+  if (process.env.GEMINI_OVO_BRIDGE_INLINE_WAIT === "1") return false;
+  const waitS = msg.params?.arguments?.wait_s;
+  return typeof waitS === "number" && Number.isFinite(waitS) && waitS > 0 && waitS <= 45;
+}
+
+function isActiveJobStatus(status) {
+  return status === "queued" || status === "running" || status === "waiting";
+}
+
+function extractToolPayload(parsed) {
+  if (parsed?.result?.structuredContent && typeof parsed.result.structuredContent === "object") {
+    return parsed.result.structuredContent;
+  }
+  const text = parsed?.result?.content?.[0]?.text;
+  if (typeof text === "string") {
+    try {
+      const obj = JSON.parse(text);
+      if (obj && typeof obj === "object") return obj;
+    } catch { /* Non-JSON tool content */ }
+  }
+  return null;
+}
+
+function buildToolResultRpc(id, payload, isError = false) {
+  return {
+    jsonrpc: "2.0",
+    id,
+    result: {
+      structuredContent: payload,
+      content: [{ type: "text", text: JSON.stringify(payload) }],
+      isError,
+    },
+  };
+}
+
+function abortableSleep(ms, signal) {
+  if (closing || ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      sleepTimers.delete(t);
+      clearTimeout(t);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const t = setTimeout(finish, ms);
+    sleepTimers.add(t);
+    signal?.addEventListener("abort", finish, { once: true });
+  });
 }
 
 function isAllowedDuringSessionChange(tool, msg) {
@@ -80,21 +143,24 @@ function emitSse(text) {
   }
 }
 
-async function post(ep, msg, internal = false) {
+async function post(ep, msg, opts = {}) {
+  const { internal = false, capture = false, signal = null, sentSessionOverride = undefined } = opts;
   const headers = {
     "Content-Type": "application/json", Accept: "application/json, text/event-stream",
     Authorization: `Bearer ${ep.token}`,
   };
   const initializing = msg.method === "initialize";
   const tool = msg.method === "tools/call" ? msg.params?.name : null;
-  const sentSession = initializing ? null : sessionId;
+  const sentSession = initializing ? null : (sentSessionOverride !== undefined ? sentSessionOverride : sessionId);
   if (sentSession) headers["MCP-Session-Id"] = sentSession;
   const controller = new AbortController();
   inflight.add(controller);
+  const signals = [controller.signal, AbortSignal.timeout(65000)];
+  if (signal) signals.push(signal);
   try {
     const res = await fetch(ep.url, {
       method: "POST", headers, body: JSON.stringify(msg),
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(65000)]),
+      signal: AbortSignal.any(signals),
     });
     if (initializing && res.ok && ep.key === lastEndpointKey) {
       sessionId = res.headers.get("mcp-session-id");
@@ -107,23 +173,215 @@ async function post(ep, msg, internal = false) {
       sessionId = null;
       sessionChangePending = true;
     }
-    if (res.status === 202 || res.status === 204) return;
+    if (res.status === 202 || res.status === 204) return null;
     const body = await res.text();
     if (internal) {
       if (!res.ok || !sessionId) throw new Error("Session initialization failed");
-      return;
+      return null;
     }
     if (!body.trim()) {
+      if (capture) throw new Error("Empty MCP response (HTTP " + res.status + ")");
       if (msg.id !== undefined) sendRpcError(msg.id, "Empty MCP response (HTTP " + res.status + ")");
-      return;
+      return null;
     }
-    if (res.headers.get("content-type")?.includes("text/event-stream")) return emitSse(body);
+    if (res.headers.get("content-type")?.includes("text/event-stream")) {
+      if (capture) throw new Error("Unexpected SSE response for split wait request");
+      emitSse(body);
+      return null;
+    }
     const parsed = JSON.parse(body);
+    if (capture) {
+      if (!res.ok && !parsed.jsonrpc) {
+        throw new Error("HTTP " + res.status + ": " + (parsed.error_code || "MCP error"));
+      }
+      return { parsed, sentSession, status: res.status };
+    }
     if (!res.ok && !parsed.jsonrpc) {
       if (msg.id !== undefined) sendRpcError(msg.id, "HTTP " + res.status + ": " + (parsed.error_code || "MCP error"));
     } else sendLine(parsed);
+    return null;
   } finally {
     inflight.delete(controller);
+  }
+}
+
+function mergeSplitResult(payload, evPayload) {
+  const merged = { ...payload };
+  delete merged.submit_cursor;
+  merged.ok = true;
+  merged.cursor = evPayload.cursor;
+  merged.events = Array.isArray(evPayload.events) ? evPayload.events : [];
+  if (evPayload.resync_required) {
+    merged.resync_required = true;
+    if (evPayload.earliest_seq !== undefined) merged.earliest_seq = evPayload.earliest_seq;
+  }
+  if (evPayload.long_poll_busy) {
+    merged.long_poll_busy = true;
+    if (evPayload.retry_after_ms !== undefined) merged.retry_after_ms = evPayload.retry_after_ms;
+  }
+  if (evPayload.brief_state && typeof evPayload.brief_state === "object") {
+    merged.brief_state = evPayload.brief_state;
+    const job = evPayload.brief_state.job;
+    if (job && typeof job === "object") {
+      if (job.status !== undefined) merged.status = job.status;
+      if (job.plan_rev !== undefined) merged.plan_rev = job.plan_rev;
+      delete merged.queued_reason;
+      delete merged.blocking_ops;
+      delete merged.next_action;
+    }
+  }
+  return merged;
+}
+
+function buildInterruptedResult(payload, after) {
+  const out = { ...payload };
+  delete out.submit_cursor;
+  out.ok = true;
+  out.cursor = after;
+  out.events = [];
+  out.wait_interrupted = true;
+  out.detail = "Wait interrupted after plan acceptance; do not resubmit. Query plan_query or get_events from cursor.";
+  return out;
+}
+
+async function submitSplitPlan(msg, generation) {
+  if (closing) return null;
+  try {
+    if (generation !== stopGeneration) {
+      throw new Error("Cancelled by a newer stop. Query current state before retrying.");
+    }
+    const ep = readEndpoint();
+    if (sessionChangePending) {
+      throw new Error("Session changed. Check companion_status and prior results before writing.");
+    }
+    if (!sessionId && lastInitialize) {
+      await ensureSession(ep);
+    }
+    if (closing || generation !== stopGeneration) throw new Error("Cancelled by stop");
+    const args = msg.params?.arguments ?? {};
+    const waitS = args.wait_s;
+    const submitMsg = {
+      ...msg,
+      params: {
+        ...msg.params,
+        arguments: { ...args, wait_s: 0, report_cursor: true },
+      },
+    };
+    const res = await post(ep, submitMsg, { capture: true });
+    if (!res || closing) return null;
+    const { parsed, sentSession } = res;
+    const payload = extractToolPayload(parsed);
+    if (!payload || payload.ok !== true || parsed.error) {
+      sendLine(parsed);
+      return null;
+    }
+    const after = typeof payload.submit_cursor === "number"
+      ? payload.submit_cursor
+      : (typeof args.after === "number" ? args.after : 0);
+    return {
+      ep,
+      sentSession,
+      msgId: msg.id,
+      payload,
+      jobId: typeof payload.job_id === "string" && payload.job_id.trim() ? payload.job_id : null,
+      after,
+      active: isActiveJobStatus(payload.status),
+      waitS,
+      generation,
+    };
+  } catch (err) {
+    if (!closing && msg.id !== undefined) sendRpcError(msg.id, "Forge MCP: " + err.message);
+    return null;
+  }
+}
+
+async function waitForSplitPlan(ctx) {
+  if (closing) return;
+  const deadline = Date.now() + ctx.waitS * 1000;
+  const waiter = {
+    stopTriggered: ctx.generation !== stopGeneration,
+    stopPromise: ctx.generation !== stopGeneration ? latestStopPromise : null,
+    controller: new AbortController(),
+    notifyStop(stopPromise) {
+      this.stopTriggered = true;
+      this.stopPromise = stopPromise;
+      this.controller.abort();
+    },
+  };
+  activePlanWaits.add(waiter);
+  try {
+    let finalSnapshotAfterStop = false;
+    while (!closing) {
+      if (waiter.stopTriggered && !finalSnapshotAfterStop) {
+        if (waiter.stopPromise) {
+          try { await waiter.stopPromise; } catch { /* Best effort wait for stop RPC. */ }
+        }
+        finalSnapshotAfterStop = true;
+        waiter.controller = new AbortController();
+      }
+      const remainingS = (!ctx.active || waiter.stopTriggered)
+        ? 0
+        : Math.max(0, (deadline - Date.now()) / 1000);
+      const getEventsArgs = {
+        after: ctx.after,
+        wait_s: remainingS,
+        wait_mode: "attention",
+        summary: true,
+        brief_state: true,
+      };
+      if (ctx.jobId) getEventsArgs.job_id = ctx.jobId;
+      const pollMsg = {
+        jsonrpc: "2.0",
+        id: `bridge-wait-${++syntheticId}`,
+        method: "tools/call",
+        params: { name: "get_events", arguments: getEventsArgs },
+      };
+      let res;
+      try {
+        res = await post(ctx.ep, pollMsg, {
+          capture: true,
+          signal: waiter.controller.signal,
+          sentSessionOverride: ctx.sentSession,
+        });
+      } catch (err) {
+        if (closing) return;
+        if (waiter.stopTriggered && !finalSnapshotAfterStop) {
+          continue;
+        }
+        if (ctx.msgId !== undefined) {
+          sendLine(buildToolResultRpc(ctx.msgId, buildInterruptedResult(ctx.payload, ctx.after), false));
+        }
+        return;
+      }
+      if (closing) return;
+      if (!res) {
+        if (ctx.msgId !== undefined) {
+          sendLine(buildToolResultRpc(ctx.msgId, buildInterruptedResult(ctx.payload, ctx.after), false));
+        }
+        return;
+      }
+      const evPayload = extractToolPayload(res.parsed);
+      if (!evPayload || evPayload.ok !== true || res.parsed.error) {
+        if (ctx.msgId !== undefined) {
+          sendLine(buildToolResultRpc(ctx.msgId, buildInterruptedResult(ctx.payload, ctx.after), false));
+        }
+        return;
+      }
+      if (evPayload.long_poll_busy && ctx.active && !waiter.stopTriggered && Date.now() < deadline) {
+        const retryMs = Math.min(
+          Math.max(10, Number(evPayload.retry_after_ms) || 250),
+          Math.max(10, deadline - Date.now()),
+        );
+        await abortableSleep(retryMs, waiter.controller.signal);
+        continue;
+      }
+      if (ctx.msgId !== undefined) {
+        sendLine(buildToolResultRpc(ctx.msgId, mergeSplitResult(ctx.payload, evPayload), false));
+      }
+      return;
+    }
+  } finally {
+    activePlanWaits.delete(waiter);
   }
 }
 
@@ -139,6 +397,8 @@ rl.on("line", (raw) => {
   const tool = msg.method === "tools/call" ? msg.params?.name : null;
   const stop = tool === "stop";
   const poll = tool === "get_events";
+  const readOnly = isReadOnlyTool(tool, msg);
+  const splitSubmit = isSplitPlanSubmit(tool, msg);
   if (stop) stopGeneration++;
   const generation = stopGeneration;
   const run = async () => {
@@ -163,10 +423,19 @@ rl.on("line", (raw) => {
       if (!closing && msg.id !== undefined) sendRpcError(msg.id, "Forge MCP: " + err.message);
     }
   };
-  // Long polls and emergency stop must never queue behind each other. Ordinary writes remain ordered.
-  if (stop) void run();
-  else if (poll) void initialized.then(run);
-  else {
+  // Long polls, read-only queries, and emergency stop must never queue behind writes or long waits.
+  // Ordinary writes remain ordered; plan_submit(wait_s > 0) submits on serial and waits off-serial.
+  if (stop) {
+    const p = run();
+    latestStopPromise = p;
+    for (const waiter of activePlanWaits) waiter.notifyStop(p);
+  } else if (poll || readOnly) {
+    void initialized.then(run);
+  } else if (splitSubmit) {
+    const submitPromise = serial.then(() => submitSplitPlan(msg, generation));
+    serial = submitPromise.then(() => {});
+    void submitPromise.then((ctx) => (ctx ? waitForSplitPlan(ctx) : undefined));
+  } else {
     serial = serial.then(run);
     if (msg.method === "initialize") initialized = serial;
   }
@@ -177,7 +446,7 @@ let reconnectKey = null;
 function ensureSession(ep) {
   if (!reconnect || reconnectKey !== ep.key) {
     reconnectKey = ep.key;
-    const p = post(ep, lastInitialize, true).finally(() => {
+    const p = post(ep, lastInitialize, { internal: true }).finally(() => {
       if (reconnect === p) {
         reconnect = null;
         reconnectKey = null;
@@ -192,6 +461,9 @@ async function shutdown() {
   if (closing) return;
   closing = true;
   rl.close();
+  for (const t of sleepTimers) clearTimeout(t);
+  sleepTimers.clear();
+  for (const waiter of activePlanWaits) waiter.controller.abort();
   for (const controller of inflight) controller.abort();
   if (sessionId && sessionEndpoint) {
     try {
