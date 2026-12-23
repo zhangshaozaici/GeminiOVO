@@ -446,3 +446,215 @@ test("permanently malformed endpoint mid-recording closes cleanly with connectio
     assert.ok(!read(dir, file).includes(privateText) && !read(dir, file).includes(url));
   }
 });
+
+test("records missing_receipts, disconnect_count, unavailable_metrics, and distinguishes null from valid zero", async t => {
+  const dir = workspace(t);
+  const endpoint = path.join(dir, "runtime-endpoint.json");
+  let polls = 0;
+  let planQueries = 0;
+  let initializes = 0;
+  const server = http.createServer(async (req, res) => {
+    if (req.method === "DELETE") {
+      res.writeHead(204).end();
+      return;
+    }
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const msg = JSON.parse(body);
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+    if (msg.method === "initialize") {
+      res.setHeader("MCP-Session-Id", "session-" + ++initializes);
+      return reply({ protocolVersion: "2025-11-25" });
+    }
+    if (msg.method === "notifications/initialized") return res.writeHead(202).end();
+    const { name, arguments: args } = msg.params;
+    if (name === "get_events") {
+      polls++;
+      if (polls === 2) return res.writeHead(502).end();
+      const events = polls === 1 ? [
+        { type: "plan_completed", seq: 1, tick: 10, job_id: "job-gap-1" },
+        { type: "self_rescue", seq: 2, tick: 11, kind: "in_flight_write_danger", requires_decision: true },
+      ] : [];
+      return reply({ structuredContent: { ok: true, cursor: polls === 1 ? 2 : args.after, events } });
+    }
+    if (name === "plan_query") {
+      planQueries++;
+      return res.writeHead(500).end();
+    }
+    return reply({
+      structuredContent: {
+        ok: true,
+        owner_bound: true,
+        companion_present: true,
+        metrics: {
+          tick_median_ms: null,
+          tick_p95_ms: null,
+          max_main_thread_stall_ms: null,
+          stop_latency_ms: null,
+          memory_used_mb: 64,
+          loaded_chunks_count: 0,
+          physics_advance_count: 0,
+          model_wakeups: 0,
+          mcp_roundtrips: 0,
+          recorder_mcp_calls: 3,
+          total_mcp_calls: 3,
+          lookahead: { attempts: 0, hits: 0, invalidations: 0, wasted_path_expansions: 0 },
+          token_input: "unmeasured",
+          token_output: "unmeasured",
+          cache_read_tokens: "unmeasured",
+          host_cost_usd: "unmeasured",
+        },
+      },
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const url = `http://127.0.0.1:${server.address().port}/mcp`;
+  fs.writeFileSync(endpoint, JSON.stringify({ url, token: privateText, instance_id: "inst-gap", world_id: "world-gap" }));
+
+  const { done } = start(t, dir, "--watch", "--wait-timeout", "3");
+  await until(() => planQueries >= 3 && polls >= 3, "missing_receipt retry loop did not exhaust");
+  fs.unlinkSync(endpoint);
+  await until(() => fs.readdirSync(dir).filter(f => f.endsWith(".summary.json")).length === 1, "summary missing");
+  assert.deepEqual(await done, { code: 0, output: "" });
+
+  const summaryFile = fs.readdirSync(dir).find(f => f.endsWith(".summary.json"));
+  const summary = JSON.parse(read(dir, summaryFile));
+  assert.equal(summary.missing_receipts, 1);
+  assert.equal(summary.disconnect_count, 1);
+  assert.equal(summary.mcp_roundtrip_source, "server_separated");
+  assert.equal(summary.agent_mcp_roundtrips, 0);
+  assert.equal(summary.recorder_mcp_calls_server, 3);
+  assert.equal(summary.model_wakeups, 0);
+  assert.equal(summary.hurt_count, 0);
+  assert.equal(summary.stop_count, 0);
+  assert.equal(summary.max_stop_latency_ms, null);
+  assert.equal(summary.tick_ms_summary.median_avg, null);
+  assert.equal(summary.tick_ms_summary.p95_avg, null);
+  assert.equal(summary.loaded_chunks_min_max.min, 0);
+  assert.equal(summary.physics_advance_final, 0);
+  assert.equal(summary.lookahead_hit_rate, null);
+  assert.equal(summary.total_delivered, 0);
+  assert.equal(summary.host_cost_usd, "unmeasured");
+  for (const metric of ["tick_median_ms", "tick_p95_ms", "max_main_thread_stall_ms", "stop_latency_ms", "token_input", "token_output", "cache_read_tokens", "host_cost_usd"]) {
+    assert.ok(summary.unavailable_metrics.includes(metric), `expected ${metric} in unavailable_metrics`);
+  }
+  const ndjson = read(dir, summary.ndjson_file).trim().split("\n").map(line => JSON.parse(line));
+  assert.ok(ndjson.some(e => e.kind === "missing_receipt" && e.attempts === 3));
+  assert.ok(ndjson.some(e => e.kind === "disconnect" && e.error_code === "http_502"));
+  assert.ok(ndjson.some(e => e.kind === "event" && e.event.type === "self_rescue" && e.event.requires_decision === true));
+});
+
+test("server-separated recorder_mcp_calls never double-subtracts and late delivery updates the same job", async t => {
+  const dir = workspace(t);
+  const endpoint = path.join(dir, "runtime-endpoint.json");
+  let polls = 0;
+  let queries = 0;
+  const server = http.createServer(async (req, res) => {
+    if (req.method === "DELETE") {
+      res.writeHead(204).end();
+      return;
+    }
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const msg = JSON.parse(body);
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+    if (msg.method === "initialize") {
+      res.setHeader("MCP-Session-Id", "session-sep");
+      return reply({ protocolVersion: "2025-11-25" });
+    }
+    if (msg.method === "notifications/initialized") return res.writeHead(202).end();
+    const { name, arguments: args } = msg.params;
+    if (name === "get_events") {
+      polls++;
+      const events = polls === 1
+        ? [{ type: "plan_completed", seq: 1, tick: 10, job_id: "j-late", plan_rev: 1, receipt_version: 1 }]
+        : polls === 2
+          ? [{ type: "delivery_updated", seq: 2, tick: 18, job_id: "j-late", target: 4, received: 3, remaining: 1, pending: 1 }]
+          : polls === 3
+            ? [{ type: "plan_stopped", seq: 3, tick: 25, invalidated_job_id: "j-late", stop_latency_ms: 0 }]
+            : [];
+      return reply({ structuredContent: { ok: true, cursor: events.at(-1)?.seq ?? args.after, events } });
+    }
+    if (name === "plan_query") {
+      queries++;
+      const late = queries >= 2;
+      return reply({
+        structuredContent: {
+          ok: true,
+          job_id: "j-late",
+          status: queries >= 3 ? "stopped" : "completed",
+          plan_rev: 2,
+          receipt_version: late ? 2 : 1,
+          delivery: { target: 4, received: late ? 3 : 1, remaining: late ? 1 : 3, pending: late ? 1 : 3 },
+          harvest: { matched: 5, confirmed: 4, skipped: 1, remaining: 0, failed: 0, stop_reason: "completed", truncated: false },
+          receipt: {
+            effects: "confirmed",
+            delivered_count: 99,
+            deficit_count: 0,
+            operations: [{
+              kind: "drop",
+              effects: "confirmed",
+              evidence_source: "server_direct",
+              late_evidence_applied: late,
+              issued_at_tick: 8,
+              settled_at_tick: late ? 18 : 10,
+              dropped_count: 4,
+              delivered_count: late ? 3 : 1,
+              pending_unknown_count: late ? 1 : 3,
+            }],
+          },
+        },
+      });
+    }
+    return reply({
+      structuredContent: {
+        ok: true,
+        metrics: {
+          tick_median_ms: 0,
+          tick_p95_ms: 1.5,
+          max_main_thread_stall_ms: 3.0,
+          stop_latency_ms: polls >= 3 ? 0 : null,
+          memory_used_mb: 80,
+          loaded_chunks_count: 4,
+          physics_advance_count: 20,
+          model_wakeups: 1,
+          mcp_roundtrips: 2,
+          recorder_mcp_calls: polls * 3,
+          total_mcp_calls: 2 + polls * 3,
+          lookahead: { attempts: 2, hits: 0, invalidations: 0, wasted_path_expansions: 0 },
+        },
+      },
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const url = `http://127.0.0.1:${server.address().port}/mcp`;
+  fs.writeFileSync(endpoint, JSON.stringify({ url, token: privateText, instance_id: "inst-sep", world_id: "world-sep" }));
+  const { done } = start(t, dir, "--watch", "--wait-timeout", "3");
+  await until(() => polls >= 3 && queries >= 3, "late delivery and stop polls did not finish");
+  fs.unlinkSync(endpoint);
+  await until(() => fs.readdirSync(dir).filter(f => f.endsWith(".summary.json")).length === 1, "summary missing");
+  assert.deepEqual(await done, { code: 0, output: "" });
+
+  const summary = JSON.parse(read(dir, fs.readdirSync(dir).find(f => f.endsWith(".summary.json"))));
+  assert.equal(summary.mcp_roundtrip_source, "server_separated");
+  assert.equal(summary.agent_mcp_roundtrips, 2);
+  assert.equal(summary.agent_mcp_roundtrips_est, 2);
+  assert.equal(summary.jobs_recorded, 1);
+  assert.equal(summary.total_delivered, 3);
+  assert.equal(summary.max_stop_latency_ms, 0);
+  assert.equal(summary.tick_ms_summary.median_avg, 0);
+  assert.equal(summary.lookahead_hit_rate, 0);
+  assert.equal(summary.disconnect_count, 0);
+  const ndjson = read(dir, summary.ndjson_file).trim().split("\n").map(line => JSON.parse(line));
+  const lastReceipt = ndjson.filter(e => e.kind === "job_receipt").at(-1);
+  assert.equal(lastReceipt.plan_rev, 2);
+  assert.equal(lastReceipt.receipt_version, 2);
+  assert.equal(lastReceipt.receipt.operations[0].issued_at_tick, 8);
+  assert.equal(lastReceipt.receipt.operations[0].settled_at_tick, 18);
+  assert.equal(lastReceipt.receipt.operations[0].late_evidence_applied, true);
+});
+
