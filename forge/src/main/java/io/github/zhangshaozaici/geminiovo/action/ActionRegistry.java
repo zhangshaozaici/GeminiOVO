@@ -66,7 +66,11 @@ public final class ActionRegistry {
     private static final Set<String> VALID_USE_END_MODES = Set.of("release", "cancel", "hold");
     private static final Set<String> AUTO_EQUIP_ACTIONS = Set.of("break_block", "place_block", "harvest_blocks");
     private static final Set<String> SKIP_IF_AIR_ACTIONS = Set.of("break_block", "harvest_blocks");
-    private static final Set<String> CONTROL_FLOW_ACTIONS = Set.of("branch", "loop", "wait");
+    public static final Set<String> SKIPPABLE_ON_FAIL_ACTIONS = Set.of("break_block", "harvest_blocks");
+
+    public static boolean isSkippableOnFail(@Nullable String type) {
+        return type != null && SKIPPABLE_ON_FAIL_ACTIONS.contains(type);
+    }
 
     public record ActionSpec(
         String type,
@@ -204,7 +208,7 @@ public final class ActionRegistry {
             "break_block", "world", false, false, true, true, true, false,
             ActionRegistry::validateRequirePos,
             UnaryOperator.identity(),
-            "Break an unprotected block at target coordinates using break_budget."
+            "Break an unprotected block at target coordinates using break_budget (supports on_fail='skip' if missing before any write)."
         ));
         register(m, new ActionSpec(
             "place_block", "world", false, true, true, true, false, true,
@@ -286,7 +290,7 @@ public final class ActionRegistry {
             "harvest_blocks", "world", false, false, true, true, true, false,
             ActionRegistry::validateHarvestBlocks,
             ActionRegistry::canonicalizeHarvestBlocks,
-            "Harvest exact matching blocks within radius 1..8 of target pos (origin) up to max_blocks (1..64) using break_budget."
+            "Harvest exact matching blocks within radius 1..8 of target pos (origin) up to max_blocks (1..64) using break_budget (supports on_fail='skip' if zero-write unreachable)."
         ));
         register(m, new ActionSpec(
             "equip_item", "inventory", false, true, false, true, false, false,
@@ -345,12 +349,12 @@ public final class ActionRegistry {
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
             List.of(), Map.of("id", "bb1", "type", "break_block", "pos", pos)));
         md.put("place_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "hand", "sneak", "auto_approach", "auto_equip", "on_fail", "allow_place"),
-            Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false, "on_fail", "fail"),
+            List.of("face", "hand", "sneak", "auto_approach", "auto_equip", "allow_place"),
+            Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false),
             List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand")));
         md.put("use_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "hand", "sneak", "auto_approach", "on_fail", "allow_place"),
-            Map.of("hand", "main_hand", "auto_approach", true, "on_fail", "fail"),
+            List.of("face", "hand", "sneak", "auto_approach", "allow_place"),
+            Map.of("hand", "main_hand", "auto_approach", true),
             List.of(), Map.of("id", "ub1", "type", "use_block", "pos", pos, "face", "north", "hand", "main_hand")));
         md.put("select_hotbar", new ActionMetadata(List.of("hotbar_slot"), Map.of(), List.of(),
             Map.of("id", "sh1", "type", "select_hotbar", "hotbar_slot", 0)));
@@ -389,12 +393,12 @@ public final class ActionRegistry {
             Map.of("id", "hb1", "type", "harvest_blocks", "pos", Map.of("x", 12, "y", 66, "z", -4), "radius", 3,
                 "block_ids", List.of("minecraft:oak_log"), "order", "nearest", "max_blocks", 6,
                 "auto_approach", true, "auto_equip", true, "skip_if_air", true)));
-        md.put("equip_item", new ActionMetadata(List.of("item_id|item_tag"), List.of("hotbar_slot", "slot", "on_fail"),
-            Map.of("slot", "mainhand", "on_fail", "fail"), List.of(),
+        md.put("equip_item", new ActionMetadata(List.of("item_id|item_tag"), List.of("hotbar_slot", "slot"),
+            Map.of("slot", "mainhand"), List.of(),
             Map.of("id", "eq1", "type", "equip_item", "item_id", "minecraft:iron_axe", "slot", "mainhand")));
         md.put("collect_drops", new ActionMetadata(List.of(),
-            List.of("pos", "radius", "item_id", "item_tag", "max_wait_ticks", "on_fail"),
-            Map.of("radius", 6, "max_wait_ticks", 100, "on_fail", "fail"), List.of(),
+            List.of("pos", "radius", "item_id", "item_tag", "max_wait_ticks"),
+            Map.of("radius", 6, "max_wait_ticks", 100), List.of(),
             Map.of("id", "cd1", "type", "collect_drops", "radius", 6)));
         return Collections.unmodifiableMap(md);
     }
@@ -465,6 +469,7 @@ public final class ActionRegistry {
             item.put("unsafe_to_preempt", spec.unsafeToPreempt());
             item.put("requires_break_budget", spec.requiresBreakBudget());
             item.put("requires_place_budget", spec.requiresPlaceBudget());
+            item.put("skippable_on_fail", isSkippableOnFail(spec.type()));
             item.put("example", meta == null ? Map.of("id", "s1", "type", spec.type()) : meta.example());
             entries.add(item);
         }
@@ -787,8 +792,9 @@ public final class ActionRegistry {
             if (!VALID_ON_FAIL.contains(normOnFail)) {
                 return "Invalid on_fail '" + s.onFail() + "' on " + type + " step '" + s.id() + "'; expected 'fail' or 'skip'";
             }
-            if ("skip".equals(normOnFail) && CONTROL_FLOW_ACTIONS.contains(type)) {
-                return "Control-flow " + type + " step '" + s.id() + "' does not support on_fail='skip'";
+            if ("skip".equals(normOnFail) && !isSkippableOnFail(type)) {
+                return type + " step '" + s.id() + "' does not support on_fail='skip' (supported: "
+                    + String.join(", ", SKIPPABLE_ON_FAIL_ACTIONS.stream().sorted().toList()) + ")";
             }
         }
         return null;

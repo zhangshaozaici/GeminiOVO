@@ -3,6 +3,7 @@ package io.github.zhangshaozaici.geminiovo.interaction;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
@@ -66,10 +67,80 @@ public final class WorldInteractions {
         OK,
         IN_PROGRESS,
         COMPLETED_ACTION,
+        UNKNOWN_EFFECT,
         PROTECTION_DENIED,
         BUDGET_EXHAUSTED,
         ABORTED,
         FAILED
+    }
+
+    public enum EffectOutcome {
+        CONFIRMED_CHANGE,
+        ACCEPTED_ONLY,
+        DELAYED_IN_PROGRESS,
+        NO_CHANGE,
+        UNKNOWN_EFFECT,
+        NOT_ISSUED
+    }
+
+    public record EffectClassification(
+        EffectOutcome outcome,
+        EffectsState effectsState,
+        int confirmedCount,
+        boolean worldWriteIssued,
+        boolean retrySafe,
+        boolean shouldKeepBudgetOccupied
+    ) {}
+
+    public static EffectClassification classifyActionEffect(@Nullable Status status) {
+        if (status == null) {
+            return new EffectClassification(EffectOutcome.NOT_ISSUED, EffectsState.NONE, 0, false, false, false);
+        }
+        return switch (status) {
+            case COMPLETED_ACTION ->
+                new EffectClassification(EffectOutcome.CONFIRMED_CHANGE, EffectsState.CONFIRMED, 1, true, false, true);
+            case OK ->
+                new EffectClassification(EffectOutcome.ACCEPTED_ONLY, EffectsState.NONE, 0, true, false, false);
+            case IN_PROGRESS ->
+                new EffectClassification(EffectOutcome.DELAYED_IN_PROGRESS, EffectsState.NONE, 0, true, false, true);
+            case UNKNOWN_EFFECT ->
+                new EffectClassification(EffectOutcome.UNKNOWN_EFFECT, EffectsState.UNKNOWN, 0, true, false, true);
+            case FAILED ->
+                new EffectClassification(EffectOutcome.NO_CHANGE, EffectsState.NONE, 0, false, false, false);
+            case PROTECTION_DENIED, BUDGET_EXHAUSTED, ABORTED ->
+                new EffectClassification(EffectOutcome.NOT_ISSUED, EffectsState.NONE, 0, false, false, false);
+        };
+    }
+
+    public static EffectClassification classifyActionEffect(@Nullable ActionResult result) {
+        return classifyActionEffect(result != null ? result.status() : null);
+    }
+
+    public static EffectClassification classifyActionEffect(@Nullable BreakTickResult result) {
+        if (result == null) {
+            return classifyActionEffect((Status) null);
+        }
+        if (result.status() == Status.IN_PROGRESS && result.session() == null) {
+            return new EffectClassification(EffectOutcome.NOT_ISSUED, EffectsState.NONE, 0, false, true, false);
+        }
+        return classifyActionEffect(result.status());
+    }
+
+    public static EffectClassification classifyDelayedEffect(
+        boolean observedChange,
+        boolean timedOut,
+        boolean chunkLoaded
+    ) {
+        if (!chunkLoaded) {
+            return new EffectClassification(EffectOutcome.UNKNOWN_EFFECT, EffectsState.UNKNOWN, 0, true, false, true);
+        }
+        if (observedChange) {
+            return new EffectClassification(EffectOutcome.CONFIRMED_CHANGE, EffectsState.CONFIRMED, 1, true, false, true);
+        }
+        if (timedOut) {
+            return new EffectClassification(EffectOutcome.NO_CHANGE, EffectsState.NONE, 0, true, false, false);
+        }
+        return new EffectClassification(EffectOutcome.DELAYED_IN_PROGRESS, EffectsState.NONE, 0, true, false, true);
     }
 
     public static final class BreakSession {
@@ -466,6 +537,11 @@ public final class WorldInteractions {
             session.ticksElapsed = 0;
 
             if (speed >= 1.0F) {
+                if (!level.hasChunkAt(mcPos)) {
+                    clearBreakSessionState(session);
+                    return new BreakTickResult(Status.UNKNOWN_EFFECT,
+                        "Chunk unloaded after instant START_DESTROY_BLOCK at " + pos.key() + "; effect unknown", null);
+                }
                 BlockState afterStart = level.getBlockState(mcPos);
                 if (!afterStart.equals(state)) {
                     companion.inventoryMenu.broadcastChanges();
@@ -513,7 +589,12 @@ public final class WorldInteractions {
             existingSession.sequence
         );
         companion.inventoryMenu.broadcastChanges();
-        BlockState afterStop = level.hasChunkAt(mcPos) ? level.getBlockState(mcPos) : state;
+        if (!level.hasChunkAt(mcPos)) {
+            clearBreakSessionState(existingSession);
+            return new BreakTickResult(Status.UNKNOWN_EFFECT,
+                "Chunk unloaded after STOP_DESTROY_BLOCK at " + pos.key() + "; effect unknown", null);
+        }
+        BlockState afterStop = level.getBlockState(mcPos);
         if (!afterStop.equals(state)) {
             clearBreakSessionState(existingSession);
             return new BreakTickResult(Status.COMPLETED_ACTION,
@@ -799,7 +880,15 @@ public final class WorldInteractions {
         }
         companion.inventoryMenu.broadcastChanges();
 
-        BlockState afterState = level.hasChunkAt(mcPos) ? level.getBlockState(mcPos) : beforeState;
+        if (!level.hasChunkAt(mcPos)) {
+            return new ActionResult(
+                Status.UNKNOWN_EFFECT,
+                "Chunk unloaded after useItemOn during place_block at " + placePos.key() + "; effect unknown",
+                check.beforeBlockId(),
+                check.expectedAfterBlockId()
+            );
+        }
+        BlockState afterState = level.getBlockState(mcPos);
         PacketEvidenceBus.SlotItemSnapshot handAfter = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(hand));
         boolean blockChanged = !afterState.equals(beforeState);
         boolean handChanged = !handAfter.equals(handBefore);
@@ -815,6 +904,23 @@ public final class WorldInteractions {
                 check.beforeBlockId(),
                 blockIdOf(afterState),
                 blockChanged || handChanged
+            );
+        }
+        if (handChanged || blockChanged) {
+            return new ActionResult(
+                Status.UNKNOWN_EFFECT,
+                "useItemOn mutated hand or target unexpectedly at " + placePos.key() + " (" + result + ")",
+                check.beforeBlockId(),
+                check.expectedAfterBlockId(),
+                blockChanged || handChanged
+            );
+        }
+        if (result.consumesAction()) {
+            return new ActionResult(
+                Status.OK,
+                "place_block accepted without visible change at " + placePos.key() + " (" + result + ")",
+                check.beforeBlockId(),
+                check.expectedAfterBlockId()
             );
         }
         return new ActionResult(
@@ -1120,7 +1226,15 @@ public final class WorldInteractions {
             }
         }
 
-        if (changes.isEmpty() && !canFallbackToItemUse && result.consumesAction()) {
+        if (!level.hasChunkAt(mcPos)) {
+            return new ActionResult(
+                Status.UNKNOWN_EFFECT,
+                "Chunk unloaded after use_block at " + pos.key() + "; effect unknown",
+                check.beforeBlockId(),
+                null
+            );
+        }
+        if (changes.isEmpty() && result.consumesAction()) {
             // Vanilla accepted the input. No observed change can be credited to a repeat loop.
             return new ActionResult(Status.OK, "use_block accepted without a visible change at " + pos.key(),
                 check.beforeBlockId(), null);
