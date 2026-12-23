@@ -26,6 +26,8 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.OperationReceiptVi
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
 import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
+import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
+import net.minecraft.world.phys.Vec3;
 import io.github.zhangshaozaici.geminiovo.network.GeminiNetwork;
 import io.github.zhangshaozaici.geminiovo.perception.EnvironmentMemory;
 import io.github.zhangshaozaici.geminiovo.perception.ObservationStore;
@@ -237,6 +239,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private boolean lastPersistedStopped = false;
     private long lastPersistedStopGen = 0L;
 
+    private static final double IDLE_PICKUP_RADIUS = 3.0;
+    @Nullable private Vec3 idleAnchor;
+    @Nullable private ServerLevel idleLevel;
     private final PathFollower idleDropPathFollower;
     @Nullable private UUID idleDropTargetUuid = null;
     private long idleDropTargetStartTick = -1L;
@@ -618,6 +623,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 }
             }
         } else {
+            idleAnchor = null;
+            idleLevel = null;
             resetIdleDropSweep();
         }
 
@@ -670,14 +677,24 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             resetIdleDropSweep();
             return false;
         }
+        // Do not re-center after every pickup. A chain of drops must not walk the player away.
+        if (idleAnchor == null || idleLevel != level) {
+            resetIdleDropSweep();
+            idleAnchor = companion.position();
+            idleLevel = level;
+        }
+        if (companion.position().distanceToSqr(idleAnchor) > IDLE_PICKUP_RADIUS * IDLE_PICKUP_RADIUS) {
+            if (idleDropTargetUuid != null) companion.releaseAutonomousMovement();
+            resetIdleDropSweep();
+            return false;
+        }
         idleDropCooldownUntilTick.entrySet().removeIf(e -> serverTickCount >= e.getValue());
         ItemEntity target = null;
         if (idleDropTargetUuid != null) {
             var ent = level.getEntity(idleDropTargetUuid);
             if (ent instanceof ItemEntity ie && !ie.isRemoved() && ie.isAlive() && !ie.getItem().isEmpty()
                 && !companion.isIgnoringPickup(ie.getUUID())
-                && ie.position().distanceToSqr(companion.position()) <= 36.0
-                && ActionExecutor.isSafeDropPosition(level, ie.blockPosition())
+                && isIdlePickupSafe(level, ie)
                 && ActionExecutor.hasFreeInventorySpace(companion, ie.getItem())
                 && (serverTickCount - idleDropTargetStartTick) < 60L) {
                 target = ie;
@@ -686,6 +703,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     idleDropCooldownUntilTick.put(ie.getUUID(), serverTickCount + 100L);
                 }
                 resetIdleDropSweep();
+                companion.releaseAutonomousMovement();
             }
         }
         if (target == null) {
@@ -693,9 +711,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 return false;
             }
             target = ActionExecutor.findNearestReachableDrop(
-                level, companion, companion.position(), 5.0, null, null, idleDropCooldownUntilTick.keySet()
+                level, companion, idleAnchor, IDLE_PICKUP_RADIUS, null, null, idleDropCooldownUntilTick.keySet()
             );
             if (target == null) {
+                return false;
+            }
+            if (!isIdlePickupSafe(level, target)) {
+                idleDropCooldownUntilTick.put(target.getUUID(), serverTickCount + 100L);
                 return false;
             }
             idleDropTargetUuid = target.getUUID();
@@ -716,6 +738,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             return false;
         }
         return true;
+    }
+
+    private boolean isIdlePickupSafe(ServerLevel level, ItemEntity item) {
+        return idleAnchor != null && item.position().distanceToSqr(idleAnchor) <= IDLE_PICKUP_RADIUS * IDLE_PICKUP_RADIUS
+            && Math.abs(item.getY() - idleAnchor.y) <= 0.75
+            && TerrainSnapshot.hasGroundMargin(level, item.blockPosition());
     }
 
     public void handlePlayerLoggedIn(ServerPlayer player) {

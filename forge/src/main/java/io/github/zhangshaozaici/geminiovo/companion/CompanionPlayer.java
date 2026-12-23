@@ -1436,7 +1436,8 @@ public final class CompanionPlayer extends ServerPlayer {
                 inputState.heldSneak, edgeBrake, inputState.hasMovementInput, inputState.wantsSneak
             );
             this.setShiftKeyDown(sneakActive);
-            this.setJumping(jumpAllowed && !sneakActive);
+            // A ground jump has already passed the landing/arc guard. Shift is independent input.
+            this.setJumping(jumpAllowed);
             this.setSprinting(inputState.hasMovementInput && canSprint && !sneakActive && this.zza > 0.1F);
         }
     }

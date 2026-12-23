@@ -400,6 +400,12 @@ public final class PathSearch {
         int ty = target.y();
         int tz = target.z();
 
+        // Both the partial floor cell and the air cell above it denote the same walkable surface.
+        if (terrain.get(tx, ty - 1, tz) == TerrainSnapshot.CellKind.SLAB_BOTTOM
+            && terrain.isPassableBody(tx, ty, tz) && terrain.isStandable(tx, ty - 1, tz)) {
+            ty--;
+        }
+
         // Normalize start to nearest standable block vertically if slightly above/below surface
         int sx = start.x();
         int sy = start.y();

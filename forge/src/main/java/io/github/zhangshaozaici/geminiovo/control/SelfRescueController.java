@@ -990,6 +990,8 @@ public final class SelfRescueController {
                     double score = dx * dx + dz * dz;
                     if (isSafeWater || (preferWaterToExtinguish && feetWater)) {
                         score += 50.0;
+                    } else if (!TerrainSnapshot.hasGroundMargin(level, cand)) {
+                        score -= 100.0;
                     }
                     if (isAdjacentToFireOrLava(level, cand) || isAdjacentToFireOrLava(level, cand.above())) {
                         score -= 100.0;
@@ -1000,7 +1002,7 @@ public final class SelfRescueController {
                     }
                     if (accessPolicy != null && accessPolicy.isBlockProtectedForModify(level, BlockPosDto.from(cand))) {
                         // Prefer cells outside protected zones when equal/safe alternatives exist.
-                        score *= 0.9;
+                        score -= Math.abs(score) * 0.1;
                     }
                     if (bestPos == null || score > bestScore) {
                         bestPos = BlockPosDto.from(cand);

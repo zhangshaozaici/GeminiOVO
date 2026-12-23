@@ -1098,6 +1098,18 @@ public final class TerrainSnapshot {
         return isWaterKind(get(x, y, z));
     }
 
+    /** Optional movement prefers a loaded landing with room to stop in every direction. */
+    public static boolean hasGroundMargin(ServerLevel level, BlockPos feet) {
+        for (int dx = -1; dx <= 1; dx++) for (int dz = -1; dz <= 1; dz++) {
+            BlockPos floor = feet.offset(dx, -1, dz);
+            if (!level.hasChunkAt(floor)) return false;
+            BlockState block = level.getBlockState(floor);
+            if (isHazardBlock(block) || isHazardBlock(level.getBlockState(floor.above()))
+                || block.getCollisionShape(level, floor).isEmpty()) return false;
+        }
+        return true;
+    }
+
     public boolean isEdgeDropRisk(int x, int y, int z) {
         CellKind cur = get(x, y, z);
         if (cur == CellKind.UNLOADED || isWaterKind(cur)
@@ -1112,19 +1124,13 @@ public final class TerrainSnapshot {
             if (get(nx, y + 1, nz) == CellKind.HAZARD || get(nx, y, nz) == CellKind.HAZARD) {
                 return true;
             }
-            if (isPassableBody(nx, y, nz)) {
-                if (get(nx, y - 1, nz) == CellKind.HAZARD) {
-                    return true;
-                }
-                if (isDeepVoidBelow(nx, y, nz)) {
-                    return true;
-                }
-                if (isPassableBody(nx, y - 1, nz)) {
-                    CellKind down2 = get(nx, y - 2, nz);
-                    if (down2 == CellKind.HAZARD || down2 == CellKind.PASSABLE) {
-                        return true;
-                    }
-                }
+            if (get(nx, y, nz) != CellKind.PASSABLE) continue;
+            // One shallow, supported depression must not turn its entire rim into sneak waypoints.
+            for (int drop = 1; drop <= DEEP_VOID_DROP; drop++) {
+                CellKind below = get(nx, y - drop, nz);
+                if (below == CellKind.HAZARD || below == CellKind.UNLOADED) return true;
+                if (below != CellKind.PASSABLE && below != CellKind.DOOR_OPEN) break;
+                if (drop == DEEP_VOID_DROP) return true;
             }
         }
         return false;

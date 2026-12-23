@@ -2606,8 +2606,21 @@ public final class PathFollower {
     }
 
     private static boolean isCloseEnough(CompanionPlayer companion, BlockPosDto target, double range) {
-        double dist = target.distanceTo(companion.getX(), companion.getY() + 0.5, companion.getZ());
-        return dist <= range && Math.abs(companion.getY() - target.y()) <= 2.2;
+        double horizontal = target.horizontalDistSq(companion.getX(), companion.getZ());
+        if (horizontal > range * range) return false;
+        double feet = companion.getY();
+        double dy = feet - target.y();
+        BlockPos floor = target.toBlockPos();
+        ServerLevel level = companion.serverLevel();
+        if (Math.abs(dy) <= 1.0 && level.hasChunkAt(floor)) {
+            if (dy < 0.0) floor = floor.below();
+            var shape = level.getBlockState(floor).getCollisionShape(level, floor);
+            if (!shape.isEmpty()) {
+                double top = shape.max(Direction.Axis.Y);
+                if (top > 0.0 && top < 1.0) dy = feet - (floor.getY() + top);
+            }
+        }
+        return Math.abs(dy) <= 2.2 && horizontal + dy * dy <= range * range;
     }
 
     private static boolean hasClearProximity(ServerLevel level, CompanionPlayer companion, BlockPosDto target) {
