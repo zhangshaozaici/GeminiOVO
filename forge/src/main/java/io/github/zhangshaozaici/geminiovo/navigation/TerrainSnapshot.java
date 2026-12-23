@@ -415,6 +415,20 @@ public final class TerrainSnapshot {
             target.x(), target.y(), target.z(),
             margin, level.getMinBuildHeight(), level.getMaxBuildHeight() - 1
         );
+        return captureBounds(level, bounds, accessPolicy);
+    }
+
+    static boolean impossibleExactWalk(ServerLevel level, BlockPosDto start, BlockPosDto target, int margin) {
+        int x = target.x(), y = target.y(), z = target.z();
+        int[] b = computeCaptureBounds(start.x(), start.y(), start.z(), x, y, z, margin,
+            level.getMinBuildHeight(), level.getMaxBuildHeight() - 1);
+        // Outside the current segment the frontier, rather than the final cell, is the immediate goal.
+        if (x < b[0] || x > b[1] || y < b[2] || y > b[3] || z < b[4] || z > b[5]) return false;
+        int[] column = {x, x, Math.max(y - 2, b[2]), Math.min(y + 2, b[3]), z, z};
+        return !PathSearch.canEndWalk(captureBounds(level, column, null), x, y, z);
+    }
+
+    private static TerrainSnapshot captureBounds(ServerLevel level, int[] bounds, @Nullable AccessPolicy accessPolicy) {
         int minX = bounds[0], maxX = bounds[1];
         int minY = bounds[2], maxY = bounds[3];
         int minZ = bounds[4], maxZ = bounds[5];
@@ -444,10 +458,24 @@ public final class TerrainSnapshot {
                 int z0 = Math.max(minZ, cz << 4);
                 int z1 = Math.min(maxZ, (cz << 4) + 15);
 
+                boolean unprotected = modSnap == null || modSnap.isEmpty();
                 for (int x = x0; x <= x1; x++) {
                     for (int z = z0; z <= z1; z++) {
                         int base = ((x - minX) * snap.sizeZ + (z - minZ)) * snap.sizeY;
                         for (int y = minY; y <= maxY; y++) {
+                            // LevelChunk returns empty space for an all-air section. Preserve protection flags.
+                            if ((y == minY || (y & 15) == 0)
+                                && chunk.getSection(chunk.getSectionIndex(y)).hasOnlyAir()) {
+                                int end = Math.min(maxY, y | 15);
+                                for (; y <= end; y++) {
+                                    int i = base + (y - minY);
+                                    snap.cells[i] = (byte) CellKind.PASSABLE.ordinal();
+                                    if (!unprotected && modSnap.isProtected(x, y, z)) snap.flags[i] = FLAG_PROTECTED;
+                                    setBit(snap.replaceableBits, i, true);
+                                }
+                                y--;
+                                continue;
+                            }
                             cursor.set(x, y, z);
                             BlockState st = chunk.getBlockState(cursor);
                             int packed = classifyPacked(level, cursor, st);

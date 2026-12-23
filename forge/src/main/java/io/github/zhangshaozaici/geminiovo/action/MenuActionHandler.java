@@ -542,6 +542,11 @@ final class MenuActionHandler {
         TickOutcome approach = alignWorkstation(level, companion, step);
         if (approach != null) return approach;
         Map<String, Integer> liveCounts = CraftingAndSmelting.countInventoryByItem(companion);
+        if (step.rawExtras().get("objective_inputs") instanceof Map<?, ?> inputs) {
+            // Do not let a flexible ingredient spend stock reserved for a different goal.
+            liveCounts.keySet().retainAll(inputs.keySet());
+            liveCounts.replaceAll((id, count) -> Math.min(count, (Integer) inputs.get(id)));
+        }
         var previousMenu = companion.containerMenu;
         CraftingAndSmelting.CraftPrepareResult prepared = CraftingAndSmelting.prepareCraft(
             level, companion, exec.accessPolicy, exec.evidenceBus, step, exec.openContainerPos, liveCounts

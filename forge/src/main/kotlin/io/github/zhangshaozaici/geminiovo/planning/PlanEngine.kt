@@ -262,6 +262,7 @@ object PlanEngine {
 
         // 4. All steps finished
         if (countedState.stepIndex >= countedState.steps.size) {
+            if (countedState.objective != null) return advanceObjective(countedState, input, nextTicks)
             return finalizeCompletion(countedState, nextTicks)
         }
 
@@ -274,6 +275,34 @@ object PlanEngine {
 
         // 6. Check pre-start budgets/guards and dispatch control flow or action step
         return prepareAndDispatchAction(countedState, currentStep, nextTicks, input)
+    }
+
+    private fun advanceObjective(state: PlanState, input: PlanTickInput, ticks: Int): PlanTickOutput {
+        val advice = input.objectiveAdvice
+        if (advice?.satisfied == true && input.latestReceipt.pendingUnknownCount() == 0)
+            return finalizeCompletion(state, ticks)
+        val reason = when {
+            advice == null || input.latestReceipt.pendingUnknownCount() > 0 -> PauseReason.UNKNOWN_EFFECTS
+            state.executedActionCount >= state.budget.maxSteps -> PauseReason.BUDGET_EXHAUSTED
+            else -> advice.blocker
+        }
+        if (reason != null) {
+            val detail = when (reason) {
+                PauseReason.UNKNOWN_EFFECTS -> "Objective facts or previous effects unconfirmed"
+                PauseReason.BUDGET_EXHAUSTED -> advice?.takeIf { it.blocker == reason }?.detail
+                    ?: "Objective action budget exhausted"
+                else -> advice?.detail.orEmpty()
+            }
+            val paused = state.recordDecision(newStatus = JobStatus.PAUSED, newPauseReason = reason,
+                newDetail = detail, newTicksElapsed = ticks, rule = "objective_blocked")
+            return PlanTickOutput(paused, PlanDecision.Pause(reason, detail, "objective_blocked"))
+        }
+        val step = advice?.step ?: return PlanTickOutput(
+            state.copy(status = JobStatus.WAITING, ticksElapsed = ticks, detail = advice?.detail.orEmpty()),
+            PlanDecision.WaitTick("objective_pending", "objective_pending"))
+        val next = state.recordDecision(newSteps = state.steps + step, newDetail = advice.detail,
+            rule = "objective_choose_${step.type}")
+        return prepareAndDispatchAction(next, step, ticks, input)
     }
 
     private fun prepareAndDispatchAction(
@@ -668,7 +697,7 @@ object PlanEngine {
                     breakBudgetUsed = syncedBreakUsed,
                     placeBudgetUsed = syncedPlaceUsed
                 )
-                if (nextIndex >= advanced.steps.size) {
+                if (nextIndex >= advanced.steps.size && advanced.objective == null) {
                     finalizeCompletion(advanced, nextTicks)
                 } else {
                     PlanTickOutput(advanced, PlanDecision.WaitTick("advance_next_step", rule))
@@ -1737,7 +1766,7 @@ object PlanEngine {
                 append(" skipped step(s): ")
                 append(state.skippedSteps.joinToString(","))
             } else {
-                append("All plan steps completed")
+                append(if (state.objective != null) "Objective verified against current facts" else "All plan steps completed")
             }
         }
         val done = state.recordDecision(

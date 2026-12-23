@@ -40,7 +40,6 @@ import net.minecraft.world.phys.Vec3;
 import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -1722,20 +1721,18 @@ public final class ActionExecutor {
             if (skipUuids != null && skipUuids.contains(ie.getUUID())) return false;
             return matchesDropFilter(stack, itemFilter, itemTagFilter);
         });
-        if (candidates.isEmpty()) {
-            return null;
-        }
         Vec3 compPos = companion.position();
-        if (candidates.size() > 1) {
-            candidates = new ArrayList<>(candidates);
-            candidates.sort(Comparator.comparingDouble(ie -> ie.position().distanceToSqr(compPos)));
-        }
+        ItemEntity best = null;
+        double bestDistance = Double.POSITIVE_INFINITY;
         for (ItemEntity ie : candidates) {
-            if (hasFreeInventorySpace(companion, ie.getItem()) && isSafeDropPosition(level, ie.blockPosition())) {
-                return ie;
+            double distance = ie.position().distanceToSqr(compPos);
+            if (distance < bestDistance && hasFreeInventorySpace(companion, ie.getItem())
+                && isSafeDropPosition(level, ie.blockPosition())) {
+                best = ie;
+                bestDistance = distance;
             }
         }
-        return null;
+        return best;
     }
 
     public static DropStepKind stepTowardDrop(

@@ -11,6 +11,7 @@ Use [Launch and Doctor](../SKILL.md) before driving. Each command creates and cl
 | [Continuous replacement](batch.md) | `node tools/verify-forge.mjs batch` | Six steps, changed cells, consumption and request deduplication |
 | [Precise clicks](precision.md) | `node tools/verify-forge.mjs precision` | Native state, conflicting intent, item count, movement and seven-step handoff |
 | [Visible player](precision.md) | `node tools/verify-forge.mjs observer --open-game-window` | Opt-in remote render events on a dedicated desktop |
+| [Goal and recovery](plan.md) | `node tools/verify-forge.mjs objective` | One final state, real supply changes, explicit permissions and cancellation |
 | [Stop and reopen](stop.md) | `node tools/verify-forge.mjs stop` | New work before and after restart, old task stays cancelled |
 
 Keep exactly four H2 sections in each feature. Add a named mode and include it in `all` before claiming automation. Record the exercised entry point and result. A missing prerequisite fails the journey. A CLI bridge test cannot cover a spectator view, a manual command or a particular modpack. Keep raw fixtures and private endpoints out of proof.

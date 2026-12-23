@@ -2486,7 +2486,6 @@ public final class PathFollower {
         this.sprint = sprinting;
 
         BlockPosDto start = BlockPosDto.from(companion.blockPosition());
-        TerrainSnapshot snap = TerrainSnapshot.capture(level, start, target, 10, policy);
         SearchOptions options;
         if (companion.isPassenger() && companion.getVehicle() != null) {
             Entity vehicle = companion.getVehicle();
@@ -2498,6 +2497,18 @@ public final class PathFollower {
                 ? SearchOptions.withBudgets(clearBudget, placeBudget)
                 : SearchOptions.DEFAULT;
         }
+        if (goalMode == GoalMode.MOVE_TO && range < 1.25 && !start.equals(target)
+            && !options.canClear() && !options.canPlace()
+            && TerrainSnapshot.impossibleExactWalk(level, start, target, 10)) {
+            this.waypoints = List.of();
+            this.actions = List.of();
+            this.waypointIndex = this.doorOpenAttempts = 0;
+            this.isFrontierSegment = false;
+            this.segmentTarget = null;
+            this.lastReason = "No safe footing at " + target.key();
+            return false;
+        }
+        TerrainSnapshot snap = TerrainSnapshot.capture(level, start, target, 10, policy);
         PathSearch.PathResult res;
         if (goalMode == GoalMode.INTERACTION) {
             TargetReachPolicy.ActionKind kind = interactionKind != null ? interactionKind : TargetReachPolicy.ActionKind.BREAK;

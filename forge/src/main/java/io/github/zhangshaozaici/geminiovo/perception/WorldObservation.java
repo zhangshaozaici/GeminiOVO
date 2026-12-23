@@ -2523,6 +2523,8 @@ public final class WorldObservation {
         if (includeTerrain && level != null && origin != null) {
             int size = radius * 2 + 1;
             List<List<String>> rows = new ArrayList<>(size);
+            var loaded = LoadedChunkCache.forLevel(level);
+            var protections = accessPolicy.snapshotModifyForDimension(dimensionId);
             BlockPos.MutableBlockPos feet = new BlockPos.MutableBlockPos();
             BlockPos.MutableBlockPos head = new BlockPos.MutableBlockPos();
             BlockPos.MutableBlockPos below = new BlockPos.MutableBlockPos();
@@ -2534,11 +2536,7 @@ public final class WorldObservation {
                     int z = origin.z() + dz;
                     int cx = x >> 4;
                     int cz = z >> 4;
-                    if (!level.getChunkSource().hasChunk(cx, cz)) {
-                        row.add("UNLOADED");
-                        continue;
-                    }
-                    LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                    LevelChunk chunk = loaded.getLoadedChunk(cx, cz);
                     if (chunk == null) {
                         row.add("UNLOADED");
                         continue;
@@ -2546,21 +2544,19 @@ public final class WorldObservation {
                     feet.set(x, y, z);
                     head.set(x, y + 1, z);
                     below.set(x, y - 1, z);
-                    BlockPosDto feetDto = new BlockPosDto(x, y, z);
-                    BlockPosDto headDto = new BlockPosDto(x, y + 1, z);
                     BlockState feetState = chunk.getBlockState(feet);
-                    BlockEntity feetBe = chunk.getBlockEntity(feet);
-                    boolean isProtected = accessPolicy.isBlockProtectedForModify(dimensionId, feetDto)
-                        || accessPolicy.isBlockProtectedForModify(dimensionId, headDto);
+                    BlockEntity feetBe = feetState.hasBlockEntity() ? chunk.getBlockEntity(feet) : null;
+                    BlockState headState = chunk.getBlockState(head);
+                    boolean isProtected = protections.isProtected(x, y, z) || protections.isProtected(x, y + 1, z);
                     if (!isProtected && feetBe != null && isDiscoverableContainer(feetBe)) {
-                        AccessPolicy.ContainerAccess ca = accessPolicy.checkContainerAccess(level, feetDto);
+                        AccessPolicy.ContainerAccess ca = accessPolicy.checkContainerAccess(level, new BlockPosDto(x, y, z));
                         isProtected = ca == AccessPolicy.ContainerAccess.PRIVATE_DENIED
                             || ca == AccessPolicy.ContainerAccess.ZONE_DENIED;
                     }
                     if (!isProtected) {
-                        BlockEntity headBe = chunk.getBlockEntity(head);
+                        BlockEntity headBe = headState.hasBlockEntity() ? chunk.getBlockEntity(head) : null;
                         if (headBe != null && isDiscoverableContainer(headBe)) {
-                            AccessPolicy.ContainerAccess ca = accessPolicy.checkContainerAccess(level, headDto);
+                            AccessPolicy.ContainerAccess ca = accessPolicy.checkContainerAccess(level, new BlockPosDto(x, y + 1, z));
                             isProtected = ca == AccessPolicy.ContainerAccess.PRIVATE_DENIED
                                 || ca == AccessPolicy.ContainerAccess.ZONE_DENIED;
                         }
@@ -2573,7 +2569,6 @@ public final class WorldObservation {
                         row.add("COMPANION");
                         continue;
                     }
-                    BlockState headState = chunk.getBlockState(head);
                     BlockState belowState = chunk.getBlockState(below);
                     row.add(classifySchematicCell(level, feet, head, below, feetState, headState, belowState, feetBe));
                 }

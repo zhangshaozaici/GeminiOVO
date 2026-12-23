@@ -15,6 +15,16 @@ description: 用本机 MCP 陪玩 GeminiOVO Forge，在主人授权的目标内�
 4. 运行中用 `get_events(after=cursor,job_id=当前任务号,wait_mode="attention",wait_s=15,summary=true,brief_state=true,compact=true)`。闲置陪玩时去掉 job_id 继续听。长轮询上限 45 秒。超时不重发，忙时保留原游标并遵守 retry_after_ms。失联用原请求号 `plan_query(detail="summary",request_id=原号)`。重同步只查受影响范围。
 5. 已确认效果沿用，未知效果先查原任务和现场。用 `plan_modify(expected_rev,tail_steps,job_id)` 只改未起手部分。同一原因受阻先换站位或核对目标，别原样重试。缺少目标时用有限 `wait` 配 `wake_on`，有条件分支用 `branch`，重复操作用设上限的 `loop`。达到目标、预算耗尽或需要选择时才汇报。游戏内用语见[聊天](references/companion.md)和[人设](references/persona.md)。
 
+## 用最终状态交代任务
+
+当要求能用主背包最低数量、主手物品、最终脚下格表达，优先一次提交 `objective`，省略 `steps`。游戏端按真实背包决定先补哪些材料、何时换手和移动。只有获准消耗材料才开 `allow_craft`，获准捡取附近物品才给 `pickup_radius`（1 到 16）。不支持另有限定来源、保留指定物品变体等约束时，不得猜测授权。不能用背包达标代替交付。
+
+```json
+{"request_id":"supply-1","goal":"备好至少八根木棍并拿在主手，允许用现有材料合成","objective":{"inventory":{"minecraft:stick":8},"main_hand":"minecraft:stick","allow_craft":true},"budget":{"max_steps":16,"max_ticks":600},"wait_s":15,"compact":true}
+```
+
+`position` 使用当前维度的整数坐标。执行中只在必要时按原任务号续等。阶段完成后游戏端会核对所有条件，能局部补足就自行继续。受阻时看 `detail`，只补查缺口。目标任务不能用 `plan_modify` 改写。目标被否定时先取消，再按新授权重新判断。
+
 ## 按缺口观察
 
 同一次查询首读加 `want_delta=true`。再次发送相同范围和参数，附 `base_id=上次 snapshot_id`。full 替换，unchanged 沿用，delta 应用 patch、unset 和 deltas。每次记住新 snapshot_id。没有可用基线就重新首读。无需反复查静态参数。

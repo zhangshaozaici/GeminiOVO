@@ -71,6 +71,12 @@ public final class GeminiOVO {
     }
 
     @SubscribeEvent
+    public void onDatapackSync(net.minecraftforge.event.OnDatapackSyncEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime != null && event.getPlayer() == null) runtime.invalidateRecipeIndexes();
+    }
+
+    @SubscribeEvent
     public void onServerTick(TickEvent.ServerTickEvent event) {
         ServerRuntime runtime = activeRuntime;
         if (runtime == null) return;

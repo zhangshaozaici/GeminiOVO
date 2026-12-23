@@ -55,6 +55,9 @@ minecraft {
 tasks.withType(JavaExec).configureEach {
     if (name == 'runServer' && System.getenv('GEMINI_OVO_VERIFY_DIR')) {
         standardInput = System.in
+        if (System.getenv('GEMINI_OVO_VERIFY_JFR') == 'true') {
+            jvmArgs '-XX:StartFlightRecording=settings=profile,filename=server.jfr,dumponexit=true,maxsize=128m'
+        }
     }
 }
 

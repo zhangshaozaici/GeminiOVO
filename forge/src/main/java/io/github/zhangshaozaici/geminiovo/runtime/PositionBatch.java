@@ -96,7 +96,7 @@ final class PositionBatch {
         return new BlockPosDto(integer(obj, "x"), integer(obj, "y"), integer(obj, "z"));
     }
 
-    private static int integer(JsonObject obj, String name) {
+    static int integer(JsonObject obj, String name) {
         JsonElement value = obj.get(name);
         if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()) {
             try {

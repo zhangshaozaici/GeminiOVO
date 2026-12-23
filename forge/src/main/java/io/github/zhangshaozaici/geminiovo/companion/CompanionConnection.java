@@ -1,14 +1,14 @@
 package io.github.zhangshaozaici.geminiovo.companion;
 
 import io.netty.channel.Channel;
+import io.netty.util.AttributeKey;
 import io.netty.channel.embedded.EmbeddedChannel;
 import net.minecraft.network.Connection;
 import net.minecraft.network.ConnectionProtocol;
 import net.minecraft.network.PacketSendListener;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
-import net.minecraft.network.protocol.handshake.ClientIntentionPacket;
-import net.minecraftforge.network.NetworkHooks;
+import net.minecraftforge.network.NetworkConstants;
 
 import javax.annotation.Nullable;
 import java.net.InetSocketAddress;
@@ -20,13 +20,34 @@ import java.net.SocketAddress;
 public final class CompanionConnection extends Connection {
     private static final SocketAddress LOOPBACK_ADDR = InetSocketAddress.createUnresolved("127.0.0.1", 0);
 
+    /** Exclusive handoff of a local, unbound transport. No world, player or listener on the worker. */
+    public static final class Pending implements AutoCloseable {
+        private CompanionConnection connection = new CompanionConnection();
+
+        synchronized CompanionConnection take() {
+            if (connection == null) throw new IllegalStateException("Expired join request");
+            var owned = connection;
+            connection = null;
+            return owned;
+        }
+
+        @Override public synchronized void close() {
+            if (connection != null) {
+                connection.closeEmbedded();
+                connection = null;
+            }
+        }
+    }
+
     private final EmbeddedChannel embeddedChannel;
 
     public CompanionConnection() {
         super(PacketFlow.SERVERBOUND);
         this.embeddedChannel = new EmbeddedChannel();
         this.embeddedChannel.pipeline().addLast("packet_handler", this);
-        NetworkHooks.registerServerLoginChannel(this, new ClientIntentionPacket("127.0.0.1", 0, ConnectionProtocol.LOGIN));
+        // Forge 47 checks this attribute when registering a player. This play-only local sink has
+        // no remote login peer to receive the per-mod payloads gathered by HandshakeHandler.
+        this.embeddedChannel.attr(AttributeKey.<String>valueOf("fml:netversion")).set(NetworkConstants.NETVERSION);
         this.embeddedChannel.attr(Connection.ATTRIBUTE_PROTOCOL).set(ConnectionProtocol.PLAY);
     }
 

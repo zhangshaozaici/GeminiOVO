@@ -20,6 +20,7 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.TaskMetricsView;
 import io.github.zhangshaozaici.geminiovo.perception.ObservationStore;
 import io.github.zhangshaozaici.geminiovo.perception.WorldObservation;
 import io.github.zhangshaozaici.geminiovo.planning.PlanDecision;
+import io.github.zhangshaozaici.geminiovo.planning.Objective;
 import io.github.zhangshaozaici.geminiovo.planning.PlanEngine;
 import io.github.zhangshaozaici.geminiovo.planning.PlanModifyResult;
 import io.github.zhangshaozaici.geminiovo.planning.PlanState;
@@ -280,7 +281,12 @@ public final class ActionControl {
         }
     }
 
+    private final ObjectiveController objectives = new ObjectiveController();
+
+    public void invalidateRecipes() { objectives.invalidate(); }
+
     public static final class JobEntry {
+        private ObjectiveController.Memory objectiveMemory;
         public final String jobId;
         public final String requestId;
         public final String payloadHash;
@@ -687,6 +693,9 @@ public final class ActionControl {
     // Only true while unwinding the active input stack. This is never an admission or restart condition.
     private boolean cancelling;
     private long stopGeneration = 0L;
+    private volatile long submissionEpoch;
+
+    public long submissionEpoch() { return submissionEpoch; }
     private long lastStopTick = -1L;
     private double lastStopLatencyMs = 0.0;
     private long lastStopLatencyTicks = 0L;
@@ -1238,36 +1247,56 @@ public final class ActionControl {
         @Nullable CompanionPlayer companion,
         @Nullable ServerLevel level
     ) {
+        PreparedPlan prepared;
+        try {
+            prepared = preparePlan(worldId, requestId, goal, budget, steps, priority, null);
+        } catch (IllegalArgumentException invalid) {
+            return new SubmitOutcome(false, "INVALID_PARAMS", invalid.getMessage(), null, requestId, false, 0, null);
+        }
+        return submitPrepared(prepared, companionPresent, companion);
+    }
+
+    /** Pure request work may run on the HTTP worker. No lock, game object or queue mutation here. */
+    public static final class PreparedPlan {
+        private final String worldId, requestId, goal, priority, signature;
+        private final PlanBudgetDto budget;
+        private final List<PlanStepDto> steps;
+        private final Objective objective;
+
+        private PreparedPlan(String worldId, String requestId, String goal, PlanBudgetDto budget,
+                             List<PlanStepDto> steps, String priority, Objective objective) {
+            this.worldId = worldId;
+            this.requestId = requestId;
+            this.goal = goal;
+            this.budget = budget;
+            this.steps = steps;
+            this.priority = priority;
+            this.objective = objective;
+            this.signature = RequestDedupIndex.computePayloadSignature(worldId, priority,
+                objective == null ? goal : goal + "\n" + objective, budget, steps);
+        }
+    }
+
+    public static PreparedPlan preparePlan(String worldId, String requestId, String goal, PlanBudgetDto budget,
+        List<PlanStepDto> steps, @Nullable String priority, @Nullable Objective objective) {
+        if (requestId == null || requestId.isBlank()) throw new IllegalArgumentException("request_id is required");
+        if (steps == null) throw new IllegalArgumentException("Plan must contain at least one step");
+        List<PlanStepDto> canonical = canonicalizeSteps(steps, 0);
+        String invalid = objective == null ? PlanEngine.validateSteps(canonical)
+            : canonical.isEmpty() ? null : "Cannot combine steps and objective";
+        if (invalid != null) throw new IllegalArgumentException(invalid);
+        String normalized = RequestDedupIndex.normalizeAndValidatePriority(priority);
+        PlanBudgetDto limits = budget == null ? PlanBudgetDto.defaults() : budget;
+        String budgetErr = objective == null ? validateCompositeBudget(canonical, limits) : limits.validateForComposite(true);
+        if (objective != null && limits.maxSteps() > 256) budgetErr = "Objective max_steps exceeds 256";
+        if (budgetErr != null) throw new IllegalArgumentException(budgetErr);
+        return new PreparedPlan(worldId, requestId, goal == null ? "" : goal, limits, canonical, normalized, objective);
+    }
+
+    public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion) {
         synchronized (this) {
-            if (requestId == null || requestId.isBlank()) {
-                return new SubmitOutcome(false, "INVALID_PARAMS", "request_id is required", null, null, false, 0, null);
-            }
-            if (steps == null) {
-                return new SubmitOutcome(false, "INVALID_PARAMS", "Plan must contain at least one step", null, requestId, false, 0, null);
-            }
-            List<PlanStepDto> canonicalSteps = canonicalizeSteps(steps, 0);
-            String validationErr = PlanEngine.validateSteps(canonicalSteps);
-            if (validationErr != null) {
-                return new SubmitOutcome(false, "INVALID_PARAMS", validationErr, null, requestId, false, 0, null);
-            }
-
-            final String normPriority;
-            try {
-                normPriority = RequestDedupIndex.normalizeAndValidatePriority(priority);
-            } catch (IllegalArgumentException e) {
-                return new SubmitOutcome(false, "INVALID_PARAMS", e.getMessage(), null, requestId, false, 0, null);
-            }
-
-            String effectiveGoal = goal == null ? "" : goal;
-            PlanBudgetDto effectiveBudget = budget == null ? PlanBudgetDto.defaults() : budget;
-            String budgetErr = validateCompositeBudget(canonicalSteps, effectiveBudget);
-            if (budgetErr != null) {
-                return new SubmitOutcome(false, "INVALID_PARAMS", budgetErr, null, requestId, false, 0, null);
-            }
-            String payloadHash = RequestDedupIndex.computePayloadSignature(
-                worldId, normPriority, effectiveGoal, effectiveBudget, canonicalSteps
-            );
-
+            String requestId = plan.requestId, payloadHash = plan.signature, normPriority = plan.priority;
+            Objective objective = plan.objective;
             RequestDedupIndex.LookupResult dup = dedupIndex.lookup(requestId, payloadHash);
             if (dup.conflict()) {
                 return new SubmitOutcome(false, "REQUEST_CONFLICT",
@@ -1297,8 +1326,10 @@ public final class ActionControl {
             }
 
             String jobId = "job-" + sessionToken + "-" + jobSeq.getAndIncrement();
-            PlanState initial = PlanState.createInitial(jobId, requestId, worldId, effectiveGoal, effectiveBudget, canonicalSteps);
+            PlanState initial = PlanState.createInitial(jobId, requestId, plan.worldId, plan.goal, plan.budget, plan.steps);
+            if (objective != null) initial = initial.withObjective(objective);
             JobEntry entry = new JobEntry(jobId, requestId, payloadHash, System.currentTimeMillis(), initial);
+            if (objective != null) entry.objectiveMemory = new ObjectiveController.Memory();
             jobsById.put(jobId, entry);
             jobsByRequestId.put(requestId, entry);
             dedupIndex.record(requestId, jobId, payloadHash, initial.getPlanRev(), initial.getStatus());
@@ -1435,6 +1466,10 @@ public final class ActionControl {
                 return new ModifyOutcome(false, "INVALID_PARAMS", "Cannot modify terminal or blocked plan",
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
             }
+            if (entry.state.getObjective() != null) {
+                return new ModifyOutcome(false, "INVALID_PARAMS", "Stop and submit a new objective to change its authorization",
+                    jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
+            }
             if (tailSteps == null) {
                 return new ModifyOutcome(false, "INVALID_PARAMS", "Plan must contain at least one step",
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
@@ -1506,6 +1541,7 @@ public final class ActionControl {
         long startNs = System.nanoTime();
         String stopText = reason != null && !reason.isBlank() ? reason : "Stopped by owner";
         this.lastServerTick = Math.max(this.lastServerTick, currentTick);
+        submissionEpoch++;
         this.stopGeneration++;
         this.lastStopTick = currentTick;
         this.lastStopLatencyTicks = 0L;
@@ -1563,6 +1599,7 @@ public final class ActionControl {
     public void onCompanionDied(long currentTick, @Nullable CompanionPlayer companion) {
         boolean changed;
         synchronized (this) {
+            submissionEpoch++;
             cleanupStepTransition(TransitionKind.CANCEL_OR_INVALIDATE, companion);
             executor.closeOpenContainer(companion);
             changed = invalidateActiveAndQueuedJobs("Companion died", currentTick);
@@ -1573,6 +1610,7 @@ public final class ActionControl {
     public void onWorldInterrupted(long currentTick, @Nullable CompanionPlayer companion) {
         boolean changed;
         synchronized (this) {
+            submissionEpoch++;
             cleanupStepTransition(TransitionKind.CANCEL_OR_INVALIDATE, companion);
             executor.closeOpenContainer(companion);
             changed = invalidateActiveAndQueuedJobs("World session interrupted", currentTick);
@@ -1778,7 +1816,8 @@ public final class ActionControl {
             for (int chainIter = 0; chainIter < maxChainIterations; chainIter++) {
                 PlanState curState = entry.state;
                 invalidateStaleStepOutputs(entry, companion, level, worldId);
-                if (lastExecStatus == StepExecutionStatus.SUCCEEDED
+                // Objective actions have no from_step_ref. The journal alone owns their effects.
+                if (curState.getObjective() == null && lastExecStatus == StepExecutionStatus.SUCCEEDED
                     && curState.getStepStarted()
                     && curState.getStepIndex() >= 0
                     && curState.getStepIndex() < curState.getSteps().size()) {
@@ -1832,6 +1871,18 @@ public final class ActionControl {
                 boolean ownerPresent = boundOwner != null && !boundOwner.isRemoved();
                 boolean ownerSameDim = ownerPresent && companion != null && boundOwner.serverLevel() == companion.serverLevel();
 
+                Objective.Advice advice = null;
+                if (curState.getObjective() != null && currentPlanStep == null && !cancelling
+                    && companion != null && companion.isAlive() && latestReceipt.pendingUnknownCount() == 0) {
+                    try {
+                        advice = objectives.decide(curState, entry.objectiveMemory, companion, level,
+                            invSnap.mainCounts(), accessPolicy, currentTick);
+                    } catch (RuntimeException failure) {
+                        // Third-party recipe and capability probes can throw. Never dispatch a partial choice.
+                        advice = Objective.Advice.blocked(PauseReason.RECIPE_UNAVAILABLE,
+                            "Failed to inspect objective inputs: " + failure.getClass().getSimpleName());
+                    }
+                }
                 PlanTickInput input = new PlanTickInput(
                     worldId,
                     currentTick,
@@ -1868,7 +1919,8 @@ public final class ActionControl {
                     compFood,
                     ownerSameDim,
                     inventoryChangeSeq,
-                    menuChangeSeq
+                    menuChangeSeq,
+                    advice
                 );
 
                 PlanTickOutput output = PlanEngine.tick(curState, input);
@@ -2459,6 +2511,7 @@ public final class ActionControl {
     }
 
     private void clearJobVolatileState(JobEntry entry) {
+        entry.objectiveMemory = null;
         entry.suspendedStep = null;
         entry.confirmedStepOutputs.clear();
         entry.queuedReason = null;

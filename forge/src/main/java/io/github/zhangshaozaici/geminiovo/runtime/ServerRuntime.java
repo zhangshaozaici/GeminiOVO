@@ -9,6 +9,7 @@ import com.google.gson.JsonObject;
 import io.github.zhangshaozaici.geminiovo.action.ActionExecutor;
 import io.github.zhangshaozaici.geminiovo.action.ActionRegistry;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionLifecycle;
+import io.github.zhangshaozaici.geminiovo.companion.CompanionConnection;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionSkinCodec;
 import io.github.zhangshaozaici.geminiovo.control.ActionControl;
@@ -68,6 +69,7 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import io.github.zhangshaozaici.geminiovo.planning.Objective;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -162,7 +164,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         private int index = 0;
         private int count = 0;
         private long version = 0L;
-        private double maxStall = 0.0;
         private final Object buildLock = new Object();
         private long cachedVersion = -1L;
         private Map<String, Object> cached = Map.of();
@@ -172,21 +173,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 samples[index] = durMs;
                 index = (index + 1) % samples.length;
                 if (count < samples.length) count++;
-                if (durMs > maxStall) maxStall = durMs;
                 version++;
             }
         }
 
         Map<String, Object> getOrBuild(java.util.function.BiFunction<double[], Double, Map<String, Object>> builder) {
-            long v;
-            synchronized (samples) {
-                v = version;
-            }
-            Map<String, Object> existing = cached;
-            if (!existing.isEmpty() && cachedVersion == v) {
-                return existing;
-            }
             synchronized (buildLock) {
+                long v;
                 double[] copy;
                 double max;
                 synchronized (samples) {
@@ -194,9 +187,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     if (!cached.isEmpty() && cachedVersion == v) {
                         return cached;
                     }
-                    max = maxStall;
                     copy = count > 0 ? Arrays.copyOf(samples, count) : new double[0];
                 }
+                max = 0;
+                for (double sample : copy) max = Math.max(max, sample);
                 Map<String, Object> built = java.util.Collections.unmodifiableMap(builder.apply(copy, max));
                 cached = built;
                 cachedVersion = v;
@@ -205,6 +199,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
     }
 
+    private final MainThreadTimings timings = new MainThreadTimings();
     private long tickStartNs = 0L;
     private final LazyMetricsCache lazyMetrics = new LazyMetricsCache();
     private volatile int cachedLoadedChunksCount = 0;
@@ -359,7 +354,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 return;
             }
             long t0 = System.nanoTime();
-            server.overworld().getDataStorage().save();
+            companionStore.flushOwnData(server);
             long elapsed = Math.max(0L, System.nanoTime() - t0);
             persistFlushCount++;
             persistLastFlushNanos = elapsed;
@@ -425,7 +420,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 companionStore.setEnvironmentMemories(environmentMemory.exportRecords());
                 companionStore.setDirty();
             }
-            server.overworld().getDataStorage().save();
+            companionStore.flushOwnData(server);
         } catch (Exception e) {
             LOGGER.warn("Error saving GeminiOVO state during server stop", e);
         } finally {
@@ -437,6 +432,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         mcpEndpoint.stop();
         deleteRuntimeEndpointFile();
         LOGGER.info("GeminiOVO runtime stopped cleanly (world_id={})", worldId);
+    }
+
+    void invalidateRecipeIndexes() {
+        actionControl.invalidateRecipes();
+        worldObservation.invalidateStaticCaches();
+        observationStore.invalidateSameTickReads();
     }
 
     public void onTickStart() {
@@ -471,6 +472,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public void onTickEnd() {
         if (!running) return;
+        long endStart = System.nanoTime();
         serverTickCount++;
 
         ServerLevel overworld = server.overworld();
@@ -563,7 +565,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 }
                 return rRes.active();
             },
-            () -> actionControl.onServerTick(server, compLevel, worldId, serverTickCount, companion, owner)
+            () -> {
+                long start = System.nanoTime();
+                actionControl.onServerTick(server, compLevel, worldId, serverTickCount, companion, owner);
+                timings.plan.record(start, serverTickCount);
+            }
         );
 
         if (lastTickIntentOwner == TickIntentOwner.IDLE && companionAlive && !inFlightMenuOrWrite
@@ -582,7 +588,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
 
         if (companionPresent) {
+            long physicsStart = System.nanoTime();
             companion.tickCompanionPhysics();
+            timings.physics.record(physicsStart, serverTickCount);
             physicsAdvanceCount.incrementAndGet();
             if (companion.containerMenu == companion.inventoryMenu) {
                 actionExecutor.reconcileClosedExternalMenu(companion);
@@ -591,10 +599,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observationStore.invalidateSameTickReads();
         cachedLoadedChunksCount = Math.max(0, overworld.getChunkSource().getLoadedChunksCount());
 
-        if (tickStartNs > 0L) {
-            lazyMetrics.record((System.nanoTime() - tickStartNs) / 1_000_000.0);
-        }
+        long publishStart = System.nanoTime();
         publishStatusSnapshot();
+        timings.publish.record(publishStart, serverTickCount);
+        timings.tickEnd.record(endStart, serverTickCount);
+        if (tickStartNs != 0L) {
+            lazyMetrics.record(timings.tick.record(tickStartNs, serverTickCount) / 1_000_000.0);
+        }
     }
 
     private void publishDecisionRequiredSelfRescueIfNew(
@@ -1106,8 +1117,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "compact", Map.of("type", "boolean"),
                     "wait_s", Map.of("type", "number", "minimum", 0, "maximum", 45),
                     "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed event cursor. Defaults to the cursor just before submission."),
+                    "objective", Map.of("type", "object", "additionalProperties", false,
+                        "description", "Instead of steps, require final main inventory counts, held item and/or feet cell. Only allow_craft permits spending materials. pickup_radius enables filtered nearby pickups.",
+                        "properties", Map.of("inventory", Map.of("type", "object", "additionalProperties", integer),
+                            "main_hand", Map.of("type", "string"), "position", Map.of("type", "object",
+                                "properties", Map.of("x", integer, "y", integer, "z", integer)),
+                            "allow_craft", Map.of("type", "boolean"), "pickup_radius", Map.of("type", "integer", "minimum", 1, "maximum", 16))),
                     "steps", stepArraySchema
-                ), List.of("request_id", "steps")),
+                ), List.of("request_id")),
             toolDef("plan_query", "Query status, verified receipt, Kotlin decision trace, and metrics for a submitted plan. Use detail='summary' for compact progress.",
                 Map.of(
                     "job_id", Map.of("type", "string"),
@@ -1157,6 +1174,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
         schema.put("properties", properties);
+        if ("plan_submit".equals(name)) {
+            schema.put("oneOf", List.of(Map.of("required", List.of("steps")), Map.of("required", List.of("objective"))));
+        }
         if (!required.isEmpty()) {
             schema.put("required", required);
         }
@@ -1212,13 +1232,23 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
         if ("plan_submit".equals(toolName)) {
             return dispatchPlanSubmit(eventCursor, args, server.isSameThread(),
-                () -> dispatchOnGameThread(toolName, args), () -> cachedBriefStateSnapshot, this::publishedJobSummary);
+                () -> prepareAndSubmit(args), () -> cachedBriefStateSnapshot, this::publishedJobSummary);
         }
-        return dispatchOnGameThread(toolName, args);
+        if ("companion_join".equals(toolName) && !server.isSameThread()
+            && !Boolean.TRUE.equals(cachedStatusSnapshot.get("companion_present"))) {
+            try (var pending = new CompanionConnection.Pending()) {
+                return dispatchOnGameThread(toolName, args, null, pending);
+            }
+        }
+        return dispatchOnGameThread(toolName, args, null, null);
     }
 
-    private Map<String, Object> dispatchOnGameThread(String toolName, JsonObject args) {
+    private Map<String, Object> dispatchOnGameThread(String toolName, JsonObject args, @Nullable Submission submission,
+                                                      @Nullable CompanionConnection.Pending pending) {
+        long enqueued = System.nanoTime();
         return runOnServerThread(() -> {
+            timings.queue.record(enqueued, serverTickCount);
+            long started = System.nanoTime();
             boolean isProtectionWrite = "protection".equals(toolName)
                 && args != null
                 && args.has("action")
@@ -1251,11 +1281,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             }
             try {
                 return switch (toolName) {
-                    case "companion_join" -> handleCompanionJoin();
+                    case "companion_join" -> handleCompanionJoin(pending);
                     case "companion_leave" -> handleCompanionLeave();
                     case "companion_status" -> handleCompanionStatus(args);
                     case "observe" -> handleObserve(args);
-                    case "plan_submit" -> handlePlanSubmit(args);
+                    case "plan_submit" -> handlePlanSubmit(submission);
                     case "plan_query" -> handlePlanQuery(args);
                     case "plan_modify" -> handlePlanModify(args);
                     case "stop" -> handleStop(args);
@@ -1264,6 +1294,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     default -> error("INVALID_PARAMS", "Unknown MCP tool: " + toolName);
                 };
             } finally {
+                timings.tool(toolName).record(started, serverTickCount);
                 if (isMutatingTool) {
                     observationStore.invalidateSameTickReads();
                 }
@@ -1271,14 +1302,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         });
     }
 
-    private Map<String, Object> handleCompanionJoin() {
+    private Map<String, Object> handleCompanionJoin(@Nullable CompanionConnection.Pending pending) {
         ownerRegistry.reload();
         if (!ownerRegistry.isBound()) {
             return error("OWNER_NOT_BOUND", "Local owner binding missing; bind owner before joining companion");
         }
         CompanionLifecycle.JoinResult res;
         try {
-            res = companionLifecycle.join(findBoundOwner());
+            res = companionLifecycle.join(findBoundOwner(), pending);
         } catch (IllegalStateException unavailable) {
             return error("WORLD_NOT_READY", unavailable.getMessage());
         }
@@ -2154,31 +2185,80 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return compactIfRequested(args, result);
     }
 
-    private Map<String, Object> handlePlanSubmit(JsonObject args) {
+    static Objective parseObjective(JsonObject args, String dimension) {
+        if (!args.has("objective")) return null;
+        if (args.has("steps") || !args.get("objective").isJsonObject())
+            throw new IllegalArgumentException("Choose steps or an objective object");
+        JsonObject o = args.getAsJsonObject("objective");
+        if (!Set.of("inventory", "main_hand", "position", "allow_craft", "pickup_radius").containsAll(o.keySet()))
+            throw new IllegalArgumentException("Unknown objective condition");
+        Map<String, Integer> inventory = new LinkedHashMap<>();
+        if (o.has("inventory")) {
+            if (!o.get("inventory").isJsonObject() || o.getAsJsonObject("inventory").size() > 16)
+                throw new IllegalArgumentException("Expected up to 16 inventory targets");
+            var counts = o.getAsJsonObject("inventory");
+            for (String id : counts.keySet()) {
+                int count = PositionBatch.integer(counts, id);
+                if (count < 1 || count > 2304) throw new IllegalArgumentException("Invalid inventory target count");
+                inventory.put(objectiveItem(id), count);
+            }
+        }
+        String hand = null;
+        if (o.has("main_hand")) {
+            if (!o.get("main_hand").isJsonPrimitive() || !o.getAsJsonPrimitive("main_hand").isString())
+                throw new IllegalArgumentException("Expected main_hand item id");
+            hand = objectiveItem(o.get("main_hand").getAsString());
+        }
+        BlockPosDto pos = o.has("position") ? PositionBatch.position(o.get("position")) : null;
+        if (pos != null && (!o.getAsJsonObject("position").keySet().equals(Set.of("x", "y", "z"))
+            || Math.abs((long)pos.x()) >= 30000000 || Math.abs((long)pos.z()) >= 30000000
+            || pos.y() < -2048 || pos.y() > 2047)) throw new IllegalArgumentException("Invalid objective position");
+        if (pos == null && inventory.isEmpty() && hand == null) throw new IllegalArgumentException("Empty objective");
+        if (o.has("allow_craft") && (!o.get("allow_craft").isJsonPrimitive() || !o.getAsJsonPrimitive("allow_craft").isBoolean()))
+            throw new IllegalArgumentException("allow_craft requires a boolean");
+        int radius = o.has("pickup_radius") ? PositionBatch.integer(o, "pickup_radius") : 0;
+        if (o.has("pickup_radius") && (radius < 1 || radius > 16)) throw new IllegalArgumentException("pickup_radius must be 1..16");
+        return new Objective(inventory, hand, pos, o.has("allow_craft") && o.get("allow_craft").getAsBoolean(), radius, dimension);
+    }
+
+    private static String objectiveItem(String id) {
+        if (id.length() > 256 || !id.matches("[a-z0-9_.-]+:[a-z0-9_./-]+"))
+            throw new IllegalArgumentException("Use a namespaced item id");
+        return id;
+    }
+
+    private record Submission(ActionControl.PreparedPlan plan, long epoch, String dimension, String owner) {}
+
+    private Map<String, Object> prepareAndSubmit(JsonObject args) {
+        long epoch = actionControl.submissionEpoch();
+        String owner = (String) cachedStatusSnapshot.get("owner_uuid");
+        String dimension = (String) cachedBriefStateSnapshot.get("dimension");
+        Submission submission;
+        try {
+            Objective objective = parseObjective(args, dimension);
+            var steps = parseSteps(args.has("steps") && args.get("steps").isJsonArray() ? args.getAsJsonArray("steps") : null);
+            var budget = parseBudget(args.has("budget") && args.get("budget").isJsonObject() ? args.getAsJsonObject("budget") : null);
+            var plan = ActionControl.preparePlan(worldId, optString(args, "request_id"), optString(args, "goal"),
+                budget, steps, optString(args, "priority"), objective);
+            submission = new Submission(plan, epoch, dimension, owner);
+        } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException invalid) {
+            return error("INVALID_PARAMS", invalid.getMessage());
+        }
+        return dispatchOnGameThread("plan_submit", args, submission, null);
+    }
+
+    private Map<String, Object> handlePlanSubmit(Submission submission) {
         ownerRegistry.reload();
         if (!ownerRegistry.isBound()) {
             return error("OWNER_NOT_BOUND", "Local owner binding required before submitting plan");
         }
-        String requestId = args.has("request_id") && !args.get("request_id").isJsonNull()
-            ? args.get("request_id").getAsString() : null;
-        String goal = args.has("goal") && !args.get("goal").isJsonNull()
-            ? args.get("goal").getAsString() : "";
-        String priority = args.has("priority") && !args.get("priority").isJsonNull()
-            ? args.get("priority").getAsString() : "normal";
-        PlanBudgetDto budget = parseBudget(args.has("budget") && args.get("budget").isJsonObject()
-            ? args.getAsJsonObject("budget") : null);
-        List<PlanStepDto> steps;
-        try {
-            steps = parseSteps(args.has("steps") && args.get("steps").isJsonArray() ? args.getAsJsonArray("steps") : null);
-        } catch (IllegalArgumentException invalid) {
-            return error("INVALID_PARAMS", invalid.getMessage());
-        }
-
         CompanionPlayer companion = companionLifecycle.getCompanion();
-        ServerLevel compLevel = companion != null ? companion.serverLevel() : server.overworld();
-        ActionControl.SubmitOutcome res = actionControl.submitPlan(
-            worldId, requestId, goal, budget, steps, companionLifecycle.isAlive(), priority, companion, compLevel
-        );
+        if (submission == null || submission.epoch() != actionControl.submissionEpoch()
+            || !Objects.equals(submission.owner(), ownerRegistry.getOwnerUuid().toString())
+            || (companion != null && !Objects.equals(submission.dimension(), AccessPolicy.dimensionIdOf(companion.serverLevel())))) {
+            return error("WORLD_NOT_READY", "Owner, control or world changed while preparing this request");
+        }
+        ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.plan(), companionLifecycle.isAlive(), companion);
         if (!res.ok()) {
             return error(res.errorCode(), res.message());
         }
@@ -2972,7 +3052,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         });
         Runtime rt = Runtime.getRuntime();
         double memUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0);
-        return buildMetricsMap(
+        Map<String, Object> result = buildMetricsMap(
             (Double) tickStats.get("tick_median_ms"),
             (Double) tickStats.get("tick_p95_ms"),
             (Double) tickStats.get("max_main_thread_stall_ms"),
@@ -2989,6 +3069,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             physicsAdvanceCount.get(),
             actionExecutor.getLookaheadMetricsSnapshot()
         );
+        result.put("timing", timings.snapshot());
+        result.put("last_join_us", companionLifecycle.lastJoinMicros());
+        return result;
     }
 
     private void writeRuntimeEndpointFile() throws IOException {
@@ -3158,7 +3241,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             steps.add(new PlanStepDto(
                 id, type, targetPos, range, sprint, direction, itemId, count,
                 allowPartial, maxWaitTicks, ticks, text, replyTo, condition,
-                thenSteps, elseSteps, bodySteps, maxIterations, rawExtras.isEmpty() ? Map.of() : rawExtras,
+                thenSteps, elseSteps, bodySteps, maxIterations, rawExtras.isEmpty() ? Map.of() : java.util.Collections.unmodifiableMap(rawExtras),
                 slotIndex, button, clickType, expectedMenuGen, face, hotbarSlot,
                 hand, itemTag, shortagePolicy, sourceRestricted, confirmAmbiguous, dimensionId,
                 recipeId, fuelItemId, entityUuid, entityType, useTicks, wakeOn,
@@ -3167,7 +3250,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ));
             idx++;
         }
-        return steps;
+        return List.copyOf(steps);
     }
 
     private static List<String> optStringListPair(JsonObject obj, String snake, String camel) {

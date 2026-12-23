@@ -3,7 +3,7 @@
 import { loopbackPort, startWitness } from "./observer/witness.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "placement", "precision", "observer", "batch", "series", "stop"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
   throw Error("Observer opens Minecraft and may capture the mouse. Run only on an available desktop with --open-game-window.");
@@ -66,7 +66,8 @@ async function launch() {
   const win = process.platform === "win32";
   const flags = ["--console=plain", "--no-daemon", "-x", "downloadAssets", ...(process.argv.includes("--offline") ? ["--offline"] : []), "runServer"];
   child = spawn(win ? "cmd.exe" : "./gradlew", win ? ["/d", "/c", "gradlew.bat", ...flags] : flags, {
-    cwd: root, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_VERIFY_DIR: dir, GEMINI_OVO_FORGE_HOME: home },
+    cwd: root, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_VERIFY_DIR: dir, GEMINI_OVO_FORGE_HOME: home,
+      GEMINI_OVO_VERIFY_JFR: String(mode === "profile" && !process.argv.includes("--no-jfr")) },
   });
   child.stdin.on("error", () => {});
   ended = new Promise(resolve => {
@@ -103,10 +104,41 @@ async function doctor(restarted = false) {
     ["observe", "plan_submit", "get_events", "stop"].every(t => tools.includes(t)), restarted ? "restart has no active task or stop lock" : "authenticated clean world and tools");
 }
 async function drive() {
-  await call("companion_join");
+  if (mode === "profile") {
+    proof.mobSpawning = !process.argv.includes("--no-spawning");
+    if (!proof.mobSpawning) child.stdin.write("gamerule doMobSpawning false\n");
+    await measure("absent", () => sleep(3000));
+  }
+  if (mode === "profile") await measure("join", () => call("companion_join"));
+  else await call("companion_join");
   const status = await call("companion_status");
   check(status.companion_present && status.alive && status.position, "join visible in companion_status");
   let origin = status.position;
+  if (mode === "profile") {
+    await measure("idle", () => sleep(3000));
+    await measure("warm_idle", () => sleep(5000));
+    await measure("rejoin", async () => {
+      await call("companion_leave");
+      await call("companion_join");
+      origin = (await call("companion_status")).position;
+    });
+    for (const query of [
+      { scope: "world", radius: 32 },
+      { scope: "blocks", radius: 32, vertical_radius: 32, item_filter: "minecraft:dirt", limit: 128 },
+      { scope: "schematic", radius: 6 },
+      { scope: "catalog", kind: "recipes", limit: 32 },
+    ]) await measure(query.scope, async () => {
+      for (let i = 0; i < 32; i++) await call("observe", { ...query, compact: true });
+    });
+    await measure("unreachable", async () => {
+      for (let i = 0; i < 16; i++) {
+        const result = await call("plan_submit", { request_id: "blocked-" + i, wait_s: 10,
+          budget: { max_ticks: 100, break_budget: 0, place_budget: 0 },
+          steps: [{ id: "go", type: "move_to", pos: { x: origin.x + 28, y: origin.y + 24, z: origin.z + 28 }, range: 0.5 }] });
+        check(["blocked", "failed", "paused"].includes(result.status), "inaccessible target stops", { status: result.status });
+      }
+    });
+  }
   if (mode === "all" || mode === "series") {
     // A different user action exercises the same position syntax without mining or placing privileges.
     const width = 10;
@@ -351,6 +383,87 @@ async function drive() {
       "remote player rendered head, body, swing, crouch and moving use followed by cancellation", metrics);
     if (process.argv.includes("--capture")) await witness.capture(evidence.replace(/\.json$/, ".png"));
   }
+  if (mode === "all" || mode === "objective") {
+    origin = (await call("companion_status")).position;
+    const stock = async id => (await call("observe", { scope: "inventory", item_filter: id }))
+      .inventory.reduce((sum, entry) => sum + entry.count, 0);
+    child.stdin.write("give @a minecraft:birch_log 2\n");
+    for (let i = 0; i < 40 && await stock("minecraft:birch_log") < 2; i++) await sleep(100);
+    check(await stock("minecraft:birch_log") === 2, "objective starts with raw inputs only");
+    const args = { request_id: "objective", wait_s: 12, budget: { max_steps: 12, max_ticks: 200 },
+      objective: { inventory: { "minecraft:stick": 8 }, main_hand: "minecraft:stick",
+        position: { ...origin, z: origin.z - 5 }, allow_craft: true } };
+    const result = await call("plan_submit", args);
+    const now = await call("companion_status");
+    const query = await call("plan_query", { job_id: result.job_id, detail: "summary" });
+    console.log("objective", result.status, query.completed_steps, query.detail);
+    const hand = (await call("get_events", { brief_state: true, summary: true })).brief_state.main_hand;
+    check(result.status === "completed" && hand?.item_id === "minecraft:stick" && await stock("minecraft:stick") >= 8 &&
+      now.position.z === origin.z - 5, "one objective acquires, equips and moves", { status: result.status, actions: query.completed_steps });
+    check((await call("plan_submit", { ...args, wait_s: 0 })).deduplicated &&
+      await stock("minecraft:birch_log") === 1, "same objective request does not repeat consumption");
+    const satisfied = await call("plan_submit", { ...args, request_id: "already-supplied" });
+    check(satisfied.status === "completed" &&
+      (await call("plan_query", { job_id: satisfied.job_id, detail: "summary" })).completed_steps === 0,
+      "already true conditions require no action");
+
+    // Change inventory only after movement begins. The original instruction must recover on its own.
+    const goal = { ...args.objective, position: { ...now.position, z: now.position.z - 10 } };
+    const disturbed = await call("plan_submit", { ...args, objective: goal, request_id: "disturbed", wait_s: 0 });
+    let moved = false;
+    for (let i = 0; i < 100; i++) {
+      const status = await call("companion_status");
+      if (status.active_job_id === disturbed.job_id && status.position.z < now.position.z) { moved = true; break; }
+      await sleep(40);
+    }
+    check(moved, "companion starts toward objective with existing stock");
+    child.stdin.write("clear @a minecraft:stick 4\n");
+    for (let i = 0; i < 20 && await stock("minecraft:stick") !== 4; i++) await sleep(40);
+    check(await stock("minecraft:stick") === 4, "external removal verified during approach");
+    const recovered = await call("get_events", { job_id: disturbed.job_id, wait_s: 12, after: disturbed.next_cursor ?? 0,
+      wait_mode: "attention", brief_state: true, summary: true });
+    const actual = await call("plan_query", { job_id: disturbed.job_id, detail: "summary" });
+    const final = await call("companion_status");
+    check(actual.status === "completed" && actual.completed_steps >= 3 && await stock("minecraft:stick") === 8 &&
+      final.position.z === goal.position.z && recovered.brief_state.main_hand?.item_id === "minecraft:stick",
+      "same job detects a new deficit and restores it without another submission", { actions: actual.completed_steps });
+    child.stdin.write("give @a minecraft:bone 1\n");
+    for (let i = 0; i < 40 && !(await stock("minecraft:bone")); i++) await sleep(50);
+    const other = { inventory: { "minecraft:bone_meal": 3 } };
+    const denied = await call("plan_submit", { request_id: "no-consumption", objective: other, wait_s: 5 });
+    check(denied.status === "paused" && await stock("minecraft:bone") === 1, "no implicit recipe authorization");
+    const tooShort = await call("plan_submit", { request_id: "budget-short", wait_s: 5,
+      objective: { ...other, main_hand: "minecraft:bone_meal", allow_craft: true }, budget: { max_steps: 1 } });
+    check(tooShort.status === "paused" && await stock("minecraft:bone") === 1,
+      "insufficient action budget preserves unspent raw input");
+    const made = await call("plan_submit", { request_id: "other-output", objective: { ...other, allow_craft: true }, wait_s: 5 });
+    check(made.status === "completed" && await stock("minecraft:bone_meal") === 3 && await stock("minecraft:bone") === 0,
+      "independent recipe verified by input and output");
+    // Out of the idle sweep radius. The goal provides neither the drop position nor a recipe.
+    const here = (await call("companion_status")).position;
+    child.stdin.write("summon minecraft:item " + [here.x + 6.5, here.y + 0.2, here.z + 0.5].join(" ") +
+      ' {Item:{id:"minecraft:clay_ball",Count:4b},PickupDelay:0s}\n');
+    for (let i = 0; i < 40; i++) {
+      const world = await call("observe", { scope: "world", radius: 10 });
+      if (JSON.stringify(world).includes("minecraft:clay_ball")) break;
+      await sleep(50);
+    }
+    const pickup = await call("plan_submit", { request_id: "pickup-supply", wait_s: 15,
+      objective: { inventory: { "minecraft:clay": 1 }, allow_craft: true, pickup_radius: 9 },
+      budget: { max_ticks: 260, max_steps: 4 } });
+    const picked = await call("plan_query", { job_id: pickup.job_id, detail: "summary" });
+    console.log("pickup supply", pickup.status, picked.completed_steps, picked.detail);
+    check(pickup.status === "completed" && picked.completed_steps >= 2 &&
+      await stock("minecraft:clay") === 1 && await stock("minecraft:clay_ball") === 0,
+      "locate and collect a missing ingredient then verify an independent output", { actions: picked.completed_steps });
+    const interrupted = await call("plan_submit", { request_id: "cancel-objective", objective: { position: origin } });
+    await call("stop");
+    const replacement = await call("plan_submit", { request_id: "new-objective", objective: other, wait_s: 5 });
+    check(replacement.status === "completed" &&
+      (await call("plan_query", { job_id: interrupted.job_id, detail: "summary" })).status === "stopped",
+      "stop cancels unfinished objective and accepts a new one");
+    origin = (await call("companion_status")).position;
+  }
   if (mode === "all" || mode === "stop") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });
     await call("stop");
@@ -363,6 +476,8 @@ async function drive() {
     check(fresh.status === "completed" && (await call("plan_query", { job_id: plan.job_id, detail: "summary" })).status === "stopped",
       "new request completes immediately and old task stays stopped");
     await call("stop");
+    const persisted = await readFile(path.join(dir, "world", "data", "geminiovo_world.dat"));
+    check(persisted.length > 0, "companion history saved before server shutdown");
     const instance = endpoint.instance_id;
     const world = endpoint.world_id;
     await shutdown();
@@ -373,6 +488,16 @@ async function drive() {
     await call("companion_join");
     check((await nextPlan("after-restart")).status === "completed", "fresh work runs after restart without resume");
   }
+}
+async function measure(phase, run) {
+  const start = Date.now();
+  await run();
+  const end = Date.now();
+  const metrics = (await call("companion_status", { include_metrics: true })).metrics;
+  const data = { phase, start, end, elapsed: end - start, peak: metrics.max_main_thread_stall_ms,
+    heapMb: metrics.memory_used_mb, timing: metrics.timing, joinMicros: ["join", "rejoin"].includes(phase) ? metrics.last_join_us : undefined };
+  console.log(phase, data.elapsed, "ms", "window peak", data.peak);
+  proof.checks.push(data);
 }
 async function shutdown() {
   let forced = false;
@@ -394,6 +519,11 @@ async function shutdown() {
   if (endpoint) {
     const alive = await fetch(endpoint.url, { signal: AbortSignal.timeout(1000) }).then(() => true, () => false);
     check(!alive && exit === 0 && !forced, "server stopped and MCP port released");
+    if (mode === "profile" && !process.argv.includes("--no-jfr")) {
+      const local = path.join(root, "build", "profiles");
+      await mkdir(local, { recursive: true });
+      await copyFile(path.join(dir, "server.jfr"), path.join(local, path.basename(dir) + ".jfr"));
+    }
   }
 }
 async function cleanup() {

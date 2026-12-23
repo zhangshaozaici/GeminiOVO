@@ -211,6 +211,12 @@ public final class CompanionStore extends SavedData {
         super.setDirty(dirty);
     }
 
+    /** Stop history must be durable now. Other mods' SavedData keeps the normal server save cadence. */
+    public void flushOwnData(net.minecraft.server.MinecraftServer server) {
+        save(server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT)
+            .resolve("data").resolve(DATA_NAME + ".dat").toFile());
+    }
+
     @Override
     public void save(File file) {
         if (writeBlockedByUnknownSchema) {

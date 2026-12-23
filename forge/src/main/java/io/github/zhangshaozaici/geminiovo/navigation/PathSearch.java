@@ -355,6 +355,15 @@ public final class PathSearch {
 
     private PathSearch() {}
 
+    // Exact walking goals cannot end mid-air. Water and ladder edges can also be entered vertically.
+    static boolean canEndWalk(TerrainSnapshot terrain, int x, int y, int z) {
+        var cell = terrain.get(x, y, z);
+        return terrain.isStandable(x, y, z) || terrain.requiresDoorOpen(x, y, z)
+            || cell == TerrainSnapshot.CellKind.LADDER || TerrainSnapshot.isWaterKind(cell)
+            || (terrain.get(x, y - 1, z) == TerrainSnapshot.CellKind.SLAB_BOTTOM
+                && terrain.isPassableBody(x, y, z) && terrain.isStandable(x, y - 1, z));
+    }
+
     public static PathResult findPath(
         TerrainSnapshot terrain,
         BlockPosDto start,
@@ -410,6 +419,10 @@ public final class PathSearch {
         if (isGoal(start.x(), start.y(), start.z(), tx, ty, tz, range, terrain)) {
             WaypointAction initial = initialActionFor(terrain, start.x(), start.y(), start.z());
             return PathResult.success(List.of(start), List.of(initial), 0);
+        }
+
+        if (range < 1.0 && !allowClear && !allowPlace && !canEndWalk(terrain, tx, ty, tz)) {
+            return PathResult.blocked(0, "No safe footing at " + target.key());
         }
 
         NodeArena arena = new NodeArena(256);
