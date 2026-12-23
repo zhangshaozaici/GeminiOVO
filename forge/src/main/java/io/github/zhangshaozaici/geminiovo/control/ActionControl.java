@@ -208,7 +208,8 @@ public final class ActionControl {
         @Nullable String queuedReason,
         List<String> blockingOps,
         @Nullable String nextAction,
-        @Nullable HarvestLoopPlanner.HarvestSummary harvestSummary
+        @Nullable HarvestLoopPlanner.HarvestSummary harvestSummary,
+        @Nullable String stepId
     ) {
         public JobQuerySnapshot(
             String jobId,
@@ -228,7 +229,7 @@ public final class ActionControl {
         ) {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
-                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null
             );
         }
 
@@ -251,7 +252,7 @@ public final class ActionControl {
                 queueStatus == null ? null : queueStatus.queuedReason(),
                 queueStatus == null ? List.of() : queueStatus.blockingOps(),
                 queueStatus == null ? null : queueStatus.nextAction(),
-                null
+                null, null
             );
         }
     }
@@ -532,7 +533,9 @@ public final class ActionControl {
             entry.queueStatusSummary().queuedReason(),
             entry.queueStatusSummary().blockingOps(),
             entry.queueStatusSummary().nextAction(),
-            entry.lastHarvestSummary
+            entry.lastHarvestSummary,
+            entry.state.getStepIndex() >= 0 && entry.state.getStepIndex() < entry.state.getSteps().size()
+                ? entry.state.getSteps().get(entry.state.getStepIndex()).id() : null
         );
         publishedJobSnapshots.put(entry.jobId, snap);
         if (snap.receipt().pendingUnknownCount() > 0) {

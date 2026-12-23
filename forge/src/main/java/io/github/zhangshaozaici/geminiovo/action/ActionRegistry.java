@@ -49,7 +49,7 @@ public final class ActionRegistry {
     private static final Set<String> VALID_HANDS = Set.of("main_hand", "off_hand");
     private static final Set<String> VALID_FACES = Set.of("down", "up", "north", "south", "west", "east");
     private static final Set<String> VALID_HARVEST_ORDERS = Set.of("nearest", "bottom_up", "top_down");
-    private static final Set<String> VALID_ON_FAIL = Set.of("fail", "skip");
+    public static final List<String> VALID_ON_FAIL = List.of("fail", "skip");
     private static final Set<String> AUTO_APPROACH_ACTIONS = Set.of(
         "break_block", "place_block", "use_block", "harvest_blocks",
         "open_container", "craft", "smelt", "attack_entity", "use_entity", "sleep", "mount_entity"

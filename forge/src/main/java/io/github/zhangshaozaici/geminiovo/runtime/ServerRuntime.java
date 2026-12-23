@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.runtime;
 
 import com.google.gson.Gson;
+import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -273,7 +274,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             accessPolicy,
             operationJournal,
             actionExecutor,
-            (type, fields) -> eventCursor.publish(type, serverTickCount, fields)
+            this::publishControlEvent
         );
         boolean effectiveStopped = shouldKeepStoppedOnStartup(this.companionStore.isStopped());
         long persistedStopGen = this.companionStore.getStopGeneration();
@@ -955,15 +956,22 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public static List<Map<String, Object>> buildToolDefinitions() {
         List<String> stepTypes = List.copyOf(ActionRegistry.allTypes());
+        Map<String, Object> integer = Map.of("type", "integer");
+        Map<String, Object> budgetSchema = Map.of("type", "object", "properties", Map.of(
+            "max_steps", integer, "max_ticks", integer, "max_loops", integer,
+            "break_budget", integer, "place_budget", integer));
         Map<String, Object> stepArraySchema = Map.of(
             "type", "array",
-            "description", "Ordered plan steps. Common keys: id, type, pos{x,y,z}, radius, block_ids, item_id/item_tag, count, slot, face, hand, auto_approach(default true), auto_equip, on_fail, condition(!, free_slots_lt, durability_lt, health_lt, food_lt, has_item:#tag), then_steps, else_steps, body_steps, max_iterations. Full params: observe(scope='actions', query=<type>).",
-            "items", Map.of(
-                "type", "object",
-                "properties", Map.of(
-                    "type", Map.of("type", "string", "enum", stepTypes)
-                )
-            )
+            "description", "Batch known actions. harvest_blocks requires pos, radius, block_ids and max_blocks, never count. For other fields use observe(scope='actions', query=<type>).",
+            "items", Map.of("type", "object", "required", List.of("id", "type"), "properties", Map.of(
+                "type", Map.of("type", "string", "enum", stepTypes),
+                "id", Map.of("type", "string"),
+                "pos", Map.of("type", "object", "properties", Map.of("x", integer, "y", integer, "z", integer)),
+                "radius", integer,
+                "block_ids", Map.of("type", "array", "items", Map.of("type", "string")),
+                "max_blocks", Map.of("type", "integer", "minimum", 1, "maximum", HarvestLoopPlanner.MAX_BLOCKS_LIMIT),
+                "on_fail", Map.of("type", "string", "enum", ActionRegistry.VALID_ON_FAIL)
+            ))
         );
         Map<String, Object> observeProps = new LinkedHashMap<>();
         observeProps.put("scope", Map.of("type", "string", "enum", List.of(
@@ -1001,12 +1009,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
             toolDef("observe", "Read-only observation of world, inventory, allowed container, menu, catalog, actions metadata, memory, or recipes. Never loads unloaded chunks.",
                 observeProps, List.of("scope")),
-            toolDef("plan_submit", "Submit a bounded composable action plan executed by the Kotlin PlanEngine with idempotent request_id. Writes require explicit budget; query per-action params via observe(scope='actions', query=<type>).",
+            toolDef("plan_submit", "Submit bounded steps once with request_id and explicit budgets. Set wait_s and after to include events, cursor and brief_state.job on completion, interruption or timeout. Check status and delivery, never replay on timeout.",
                 Map.of(
                     "request_id", Map.of("type", "string"),
                     "goal", Map.of("type", "string"),
                     "priority", Map.of("type", "string", "enum", List.of("normal", "preempt", "urgent")),
-                    "budget", Map.of("type", "object"),
+                    "budget", budgetSchema,
+                    "wait_s", Map.of("type", "number", "minimum", 0, "maximum", 45),
+                    "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed event cursor. Defaults to the cursor just before submission."),
                     "steps", stepArraySchema
                 ), List.of("request_id", "steps")),
             toolDef("plan_query", "Query status, verified receipt, Kotlin decision trace, and metrics for a submitted plan. Use detail='summary' for compact progress.",
@@ -1092,6 +1102,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 return res;
             }
         }
+        if ("plan_submit".equals(toolName)) {
+            return dispatchPlanSubmit(eventCursor, args, server.isSameThread(),
+                () -> dispatchOnGameThread(toolName, args), () -> cachedBriefStateSnapshot, this::publishedJobSummary);
+        }
+        return dispatchOnGameThread(toolName, args);
+    }
+
+    private Map<String, Object> dispatchOnGameThread(String toolName, JsonObject args) {
         return runOnServerThread(() -> {
             boolean isProtectionWrite = "protection".equals(toolName)
                 && args != null
@@ -1194,6 +1212,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return out;
     }
 
+    private void publishControlEvent(String type, Map<String, Object> fields) {
+        // Publish the post-action inventory before waking HTTP readers, not one tick afterwards.
+        if (server.isSameThread() && EventCursor.isAttentionType(type)) {
+            cachedBriefStateSnapshot = java.util.Collections.unmodifiableMap(
+                buildBriefStateSnapshot(companionLifecycle.getCompanion()));
+        }
+        eventCursor.publish(type, serverTickCount, fields);
+    }
+
     private void publishStatusSnapshot() {
         CompanionPlayer comp = companionLifecycle.getCompanion();
         Map<String, Object> out = new LinkedHashMap<>();
@@ -1242,15 +1269,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         brief.put("off_hand", present ? briefStack(comp.getOffhandItem()) : null);
         brief.put("active_job_id", actionControl.getActiveJobId());
         Map<String, Integer> allCounts = present ? actionControl.getInventoryCounts(comp) : Map.of();
-        Map<String, Integer> cappedCounts = new LinkedHashMap<>();
-        int taken = 0;
-        for (Map.Entry<String, Integer> e : allCounts.entrySet()) {
-            if (taken >= 16) break;
-            cappedCounts.put(e.getKey(), e.getValue());
-            taken++;
-        }
-        brief.put("inventory_counts", java.util.Collections.unmodifiableMap(cappedCounts));
-        brief.put("inventory_truncated", allCounts.size() > 16);
+        brief.put("selected_hotbar", present ? comp.getInventory().selected : null);
+        brief.put("inventory_counts", allCounts);
+        brief.put("inventory_truncated", false);
         brief.put("pending_deliveries", actionControl.pendingDeliverySummaries());
         return brief;
     }
@@ -1258,7 +1279,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     @Nullable
     private static Map<String, Object> briefStack(@Nullable ItemStack st) {
         if (st == null || st.isEmpty()) return null;
-        return Map.of("item_id", PacketEvidenceBus.itemIdOf(st), "count", st.getCount());
+        if (!st.isDamageableItem()) return Map.of("item_id", PacketEvidenceBus.itemIdOf(st), "count", st.getCount());
+        return Map.of("item_id", PacketEvidenceBus.itemIdOf(st), "count", st.getCount(),
+            "durability", Math.max(0, st.getMaxDamage() - st.getDamageValue()), "max_durability", st.getMaxDamage());
     }
 
     private Map<String, Object> handleCompanionStatus(JsonObject args) {
@@ -1845,6 +1868,64 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return out;
     }
 
+    // Admission and submission stay on the server thread. Only the HTTP caller may block.
+    static Map<String, Object> dispatchPlanSubmit(
+        EventCursor cursor, JsonObject args, boolean onGameThread,
+        java.util.function.Supplier<Map<String, Object>> submit,
+        java.util.function.Supplier<Map<String, Object>> briefState,
+        java.util.function.Function<String, Map<String, Object>> jobLookup
+    ) {
+        JsonElement wait = args.get("wait_s");
+        JsonElement after = args.get("after");
+        double seconds = 0;
+        if (wait != null && !wait.isJsonNull()) {
+            if (!wait.isJsonPrimitive() || !wait.getAsJsonPrimitive().isNumber()) {
+                return error("INVALID_PARAMS", "wait_s must be a number from 0 to 45");
+            }
+            seconds = wait.getAsDouble();
+            if (!Double.isFinite(seconds) || seconds < 0 || seconds > 45) {
+                return error("INVALID_PARAMS", "wait_s must be a number from 0 to 45");
+            }
+        }
+        long start = cursor.currentCursor();
+        if (after != null && !after.isJsonNull()) {
+            try {
+                if (!after.isJsonPrimitive() || !after.getAsJsonPrimitive().isNumber()) {
+                    return error("INVALID_PARAMS", "after must be a non-negative integer cursor");
+                }
+                start = after.getAsBigDecimal().longValueExact();
+                if (start < 0) {
+                    return error("INVALID_PARAMS", "after must be a non-negative integer cursor");
+                }
+            } catch (ArithmeticException | NumberFormatException invalid) {
+                return error("INVALID_PARAMS", "after must be a non-negative integer cursor");
+            }
+        }
+        Map<String, Object> accepted = submit.get();
+        if (seconds == 0 || !Boolean.TRUE.equals(accepted.get("ok"))) return accepted;
+
+        String jobId = (String) accepted.get("job_id");
+        boolean active = switch (String.valueOf(accepted.get("status"))) {
+            case "queued", "running", "waiting" -> true;
+            default -> false;
+        };
+        EventCursor.PollResult poll = cursor.pollForJob(start, active && !onGameThread ? seconds : 0, jobId);
+        Map<String, Object> result = new LinkedHashMap<>(accepted);
+        result.putAll(pollFields(poll));
+        Map<String, Object> brief = new LinkedHashMap<>(briefState.get());
+        Map<String, Object> job = jobLookup.apply(jobId);
+        if (job != null) {
+            brief.put("job", job);
+            result.put("status", job.get("status"));
+            result.put("plan_rev", job.get("plan_rev"));
+            result.remove("queued_reason");
+            result.remove("blocking_ops");
+            result.remove("next_action");
+        }
+        result.put("brief_state", brief);
+        return result;
+    }
+
     private Map<String, Object> handlePlanSubmit(JsonObject args) {
         ownerRegistry.reload();
         if (!ownerRegistry.isBound()) {
@@ -2040,6 +2121,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("detail_mode", "summary");
+        if (snap.stepId() != null) out.put("step_id", snap.stepId());
+        if (snap.detail() != null && !snap.detail().isBlank()) {
+            out.put("detail", snap.detail().length() <= 240 ? snap.detail() : snap.detail().substring(0, 240) + "…");
+        }
         out.put("job_id", snap.jobId());
         out.put("plan_rev", snap.planRev());
         out.put("status", snap.status().wire());
@@ -2205,18 +2290,20 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return Map.of("ok", true, "stopped", res.stopped());
     }
 
+    @Nullable
+    private Map<String, Object> publishedJobSummary(String jobId) {
+        ActionControl.JobQuerySnapshot snap = actionControl.queryJobOffThread(jobId, null);
+        if (snap == null) return null;
+        return buildPlanQuerySummary(snap, receiptVersionTracker.versionFor(snap.jobId(), snap.receipt()));
+    }
+
     private Map<String, Object> handleGetEvents(JsonObject args) {
         Map<String, Object> res = dispatchGetEvents(
             eventCursor,
             args,
             () -> runOnServerThread(() -> handleCompanionStatus(new JsonObject())),
             () -> cachedBriefStateSnapshot,
-            jobId -> {
-                ActionControl.JobQuerySnapshot snap = actionControl.queryJobOffThread(jobId, null);
-                if (snap == null) return null;
-                long receiptVersion = receiptVersionTracker.versionFor(snap.jobId(), snap.receipt());
-                return buildPlanQuerySummary(snap, receiptVersion);
-            }
+            this::publishedJobSummary
         );
         String waitMode = (args != null && args.has("wait_mode") && !args.get("wait_mode").isJsonNull())
             ? args.get("wait_mode").getAsString() : "immediate";
@@ -2287,6 +2374,22 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         java.util.function.Supplier<Map<String, Object>> briefStateSupplier,
         java.util.function.Function<String, Map<String, Object>> jobSummaryLookup
     ) {
+        Map<String, Object> out = pollFields(poll);
+        if (includeFullState) {
+            out.put("state", fullStateSupplier.get());
+        } else if (briefState && !poll.longPollBusy() && (poll.resyncRequired() || hasAttentionEvent(poll.events()))) {
+            Map<String, Object> brief = new LinkedHashMap<>(briefStateSupplier.get());
+            String wokenJobId = findWokenJobId(poll.events());
+            if (wokenJobId != null) {
+                Map<String, Object> jobSummary = jobSummaryLookup.apply(wokenJobId);
+                if (jobSummary != null) brief.put("job", jobSummary);
+            }
+            out.put("brief_state", brief);
+        }
+        return out;
+    }
+
+    private static Map<String, Object> pollFields(EventCursor.PollResult poll) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("cursor", poll.cursor());
@@ -2298,19 +2401,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (poll.longPollBusy()) {
             out.put("long_poll_busy", true);
             out.put("retry_after_ms", poll.retryAfterMs());
-        }
-        if (includeFullState) {
-            out.put("state", fullStateSupplier.get());
-        } else if (briefState && !poll.longPollBusy() && (poll.resyncRequired() || hasAttentionEvent(poll.events()))) {
-            Map<String, Object> brief = new LinkedHashMap<>(briefStateSupplier.get());
-            String wokenJobId = findWokenJobId(poll.events());
-            if (wokenJobId != null) {
-                Map<String, Object> jobSummary = jobSummaryLookup.apply(wokenJobId);
-                if (jobSummary != null) {
-                    brief.put("job", jobSummary);
-                }
-            }
-            out.put("brief_state", brief);
         }
         return out;
     }
