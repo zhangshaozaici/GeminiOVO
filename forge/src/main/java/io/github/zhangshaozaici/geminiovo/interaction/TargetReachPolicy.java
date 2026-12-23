@@ -1134,6 +1134,54 @@ public final class TargetReachPolicy {
         );
     }
 
+    @Nullable
+    public static AABB selectSupportBoxForStanding(List<AABB> localBoxes, BlockPos supportPos, double playerY) {
+        if (localBoxes == null || localBoxes.isEmpty() || supportPos == null) {
+            return null;
+        }
+        AABB best = null;
+        double bestDy = Double.POSITIVE_INFINITY;
+        double bestArea = -1.0;
+        for (AABB box : localBoxes) {
+            double top = supportPos.getY() + box.maxY;
+            double dy = Math.abs(top - playerY);
+            if (dy > 0.65) {
+                continue;
+            }
+            double area = (box.maxX - box.minX) * (box.maxZ - box.minZ);
+            if (best == null || dy < bestDy - 1e-6 || (Math.abs(dy - bestDy) <= 1e-6 && area > bestArea)) {
+                best = box;
+                bestDy = dy;
+                bestArea = area;
+            }
+        }
+        return best;
+    }
+
+    public static Vec3 supportFaceCenter(AABB localBox, BlockPos supportPos, Direction face) {
+        return faceCenter(localBox.move(supportPos), face);
+    }
+
+    public static Vec3 outerEdgeLeanPoint(
+        AABB localBox,
+        BlockPos supportPos,
+        double playerY,
+        double halfWidth,
+        Direction face
+    ) {
+        AABB box = localBox.move(supportPos);
+        double overhang = Math.min(0.20, Math.max(0.05, halfWidth - 0.05));
+        double mx = (box.minX + box.maxX) * 0.5;
+        double mz = (box.minZ + box.maxZ) * 0.5;
+        return switch (face) {
+            case EAST -> new Vec3(box.maxX + overhang, playerY, mz);
+            case WEST -> new Vec3(box.minX - overhang, playerY, mz);
+            case SOUTH -> new Vec3(mx, playerY, box.maxZ + overhang);
+            case NORTH -> new Vec3(mx, playerY, box.minZ - overhang);
+            default -> new Vec3(mx, playerY, mz);
+        };
+    }
+
     private static Vec3 faceCenter(AABB box, Direction face) {
         double mx = (box.minX + box.maxX) * 0.5;
         double my = (box.minY + box.maxY) * 0.5;

@@ -906,6 +906,7 @@ final class WorldActionHandler {
         double dz = (best.getZ() + 0.5) - companion.getZ();
         double dist = Math.max(0.05, Math.hypot(dx, dz));
         double speed = Math.min(0.14, dist);
+        companion.setHeldSneak(true);
         companion.setMovementMotion((dx / dist) * speed, (dz / dist) * speed, false, false, true, false, false, false);
         companion.stepFacingToward(Vec3.atCenterOf(targetMc), CompanionPlayer.FacingOwner.AIM);
         return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
@@ -932,6 +933,7 @@ final class WorldActionHandler {
         }
         this.placeLeanTicks++;
         double speed = Math.min(0.10, dist);
+        companion.setHeldSneak(true);
         companion.setMovementMotion((dx / dist) * speed, (dz / dist) * speed, false, false, true, false, false, false);
         companion.stepFacingToward(Vec3.atCenterOf(pos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
         return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Leaning out to place at " + pos.key());

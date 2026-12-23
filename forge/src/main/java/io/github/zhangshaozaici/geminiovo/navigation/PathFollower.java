@@ -1201,8 +1201,8 @@ public final class PathFollower {
             return FollowStatus.MOVING;
         }
 
-        boolean sneak = (action == WaypointAction.SNEAK);
-        if (sneak && dist > 0.65 && !companion.isInWater()) {
+        boolean sneak = (action == WaypointAction.SNEAK) || companion.isHeldSneak();
+        if (sneak && !companion.isHeldSneak() && dist > 0.65 && !companion.isInWater()) {
             double stepDist = Math.min(0.35, dist);
             double projX = companion.getX() + (dx / dist) * stepDist;
             double projZ = companion.getZ() + (dz / dist) * stepDist;
@@ -1650,9 +1650,27 @@ public final class PathFollower {
             edgeZ = leanTarget.z;
             double fdx = (placeDto.x() + 0.5) - edgeX;
             double fdz = (placeDto.z() + 0.5) - edgeZ;
-            int dirX = Math.abs(fdx) >= Math.abs(fdz) ? (fdx >= 0.0 ? 1 : -1) : 0;
-            int dirZ = dirX == 0 ? (fdz >= 0.0 ? 1 : -1) : 0;
-            faceAim = new Vec3(placeDto.x() + 0.5 - dirX * 0.5, wp.y() - 0.35, placeDto.z() + 0.5 - dirZ * 0.5);
+            Direction aimFace = Math.abs(fdx) >= Math.abs(fdz)
+                ? (fdx >= 0.0 ? Direction.EAST : Direction.WEST)
+                : (fdz >= 0.0 ? Direction.SOUTH : Direction.NORTH);
+            BlockPos supportMc = placeDto.toBlockPos().relative(aimFace.getOpposite());
+            Vec3 computedFaceAim = null;
+            if (level.hasChunkAt(supportMc)) {
+                VoxelShape shape = level.getBlockState(supportMc).getCollisionShape(level, supportMc);
+                if (!shape.isEmpty()) {
+                    var box = TargetReachPolicy.selectSupportBoxForStanding(shape.toAabbs(), supportMc, companion.getY());
+                    if (box != null) {
+                        computedFaceAim = TargetReachPolicy.supportFaceCenter(box, supportMc, aimFace);
+                    }
+                }
+            }
+            faceAim = computedFaceAim != null
+                ? computedFaceAim
+                : new Vec3(
+                    placeDto.x() + 0.5 - aimFace.getStepX() * 0.5,
+                    wp.y() - 0.35,
+                    placeDto.z() + 0.5 - aimFace.getStepZ() * 0.5
+                );
         } else {
             int supportX = prevWp != null ? prevWp.x() : Mth.floor(companion.getX());
             int supportZ = prevWp != null ? prevWp.z() : Mth.floor(companion.getZ());
@@ -1684,8 +1702,9 @@ public final class PathFollower {
     }
 
     /**
-     * Returns a safe sneak-edge target point (edgeX, y, edgeZ) on an adjacent solid support block
-     * (0.70 from support center toward placePos) when leaning out to see its outer side face.
+     * Returns a safe sneak-edge target point on an adjacent solid support block (full block, slab,
+     * stair, or narrow ledge) derived from TargetReachPolicy geometry so PathFollower and
+     * WorldActionHandler evaluate the exact same overhanging support and visible face.
      */
     @Nullable
     public static Vec3 computeOutwardLeanTarget(
@@ -1697,16 +1716,63 @@ public final class PathFollower {
         if (level == null || companion == null || placePos == null) {
             return null;
         }
+        CompanionPlayer.AutonomousInputState.FootprintSampler sampler =
+            new CompanionPlayer.AutonomousInputState.FootprintSampler() {
+                @Override
+                public boolean isLoaded(BlockPos pos) {
+                    return level.hasChunkAt(pos);
+                }
+
+                @Override
+                public boolean isHazard(BlockPos pos) {
+                    return level.hasChunkAt(pos) && CompanionPlayer.isEdgeHazardState(level.getBlockState(pos));
+                }
+
+                @Override
+                public boolean isWater(BlockPos pos) {
+                    return level.hasChunkAt(pos) && level.getBlockState(pos).getFluidState().is(FluidTags.WATER);
+                }
+
+                @Override
+                public List<net.minecraft.world.phys.AABB> getCollisionBoxes(BlockPos pos) {
+                    if (!level.hasChunkAt(pos)) {
+                        return List.of();
+                    }
+                    VoxelShape shape = level.getBlockState(pos).getCollisionShape(level, pos);
+                    return shape.isEmpty() ? List.of() : shape.toAabbs();
+                }
+            };
+        return computeOutwardLeanTarget(
+            sampler,
+            companion.getX(),
+            companion.getY(),
+            companion.getZ(),
+            companion.getBbWidth() * 0.5 - 0.01,
+            placePos,
+            requestedFace
+        );
+    }
+
+    @Nullable
+    public static Vec3 computeOutwardLeanTarget(
+        CompanionPlayer.AutonomousInputState.FootprintSampler sampler,
+        double playerX,
+        double playerY,
+        double playerZ,
+        double halfWidth,
+        BlockPosDto placePos,
+        @Nullable Direction requestedFace
+    ) {
+        if (sampler == null || placePos == null) {
+            return null;
+        }
         if (requestedFace != null && requestedFace.getAxis().isVertical()) {
             return null;
         }
         BlockPos placeMc = placePos.toBlockPos();
-        if (!level.hasChunkAt(placeMc) || TerrainSnapshot.isHazardBlock(level.getBlockState(placeMc))) {
+        if (!sampler.isLoaded(placeMc) || sampler.isHazard(placeMc)) {
             return null;
         }
-        double playerX = companion.getX();
-        double playerY = companion.getY();
-        double playerZ = companion.getZ();
 
         Vec3 best = null;
         boolean bestFullFootprint = false;
@@ -1716,48 +1782,51 @@ public final class PathFollower {
             : List.of(Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST);
         for (Direction face : faces) {
             BlockPos supportMc = placeMc.relative(face.getOpposite());
-            if (!level.hasChunkAt(supportMc)) {
+            if (!sampler.isLoaded(supportMc) || sampler.isHazard(supportMc)) {
                 continue;
             }
-            BlockState supportState = level.getBlockState(supportMc);
-            if (TerrainSnapshot.isHazardBlock(supportState)) {
+            List<net.minecraft.world.phys.AABB> boxes = sampler.getCollisionBoxes(supportMc);
+            if (boxes.isEmpty()) {
                 continue;
             }
-            VoxelShape shape = supportState.getCollisionShape(level, supportMc);
-            if (shape.isEmpty()) {
+            net.minecraft.world.phys.AABB supportBox = TargetReachPolicy.selectSupportBoxForStanding(boxes, supportMc, playerY);
+            if (supportBox == null) {
                 continue;
             }
-            double supportTop = supportMc.getY() + shape.max(Direction.Axis.Y);
-            if (Math.abs(supportTop - playerY) > 0.65) {
-                continue;
-            }
-            BlockPos headA = supportMc.above();
+            double supportTop = supportMc.getY() + supportBox.maxY;
+            int headBaseY = Math.max(supportMc.getY() + 1, Mth.floor(supportTop - 1e-4));
+            BlockPos headA = new BlockPos(supportMc.getX(), headBaseY, supportMc.getZ());
             BlockPos headB = headA.above();
-            if (!level.hasChunkAt(headA) || !level.hasChunkAt(headB)) {
+            if (!sampler.isLoaded(headA) || !sampler.isLoaded(headB)
+                || sampler.isHazard(headA) || sampler.isHazard(headB)
+                || !sampler.getCollisionBoxes(headA).isEmpty()
+                || !sampler.getCollisionBoxes(headB).isEmpty()) {
                 continue;
             }
-            if (!isPassableCellInLevel(level, headA, level.getBlockState(headA))
-                || !isPassableCellInLevel(level, headB, level.getBlockState(headB))) {
-                continue;
-            }
-            double supportCx = supportMc.getX() + 0.5;
-            double supportCz = supportMc.getZ() + 0.5;
+            double supportCx = supportMc.getX() + (supportBox.minX + supportBox.maxX) * 0.5;
+            double supportCz = supportMc.getZ() + (supportBox.minZ + supportBox.maxZ) * 0.5;
             double supportDist = Math.hypot(supportCx - playerX, supportCz - playerZ);
             if (supportDist > 1.6) {
                 continue;
             }
-            boolean supportSafe = companion.hasSafeFootprint(supportCx, supportCz);
-            double edgeX = supportCx + face.getStepX() * 0.70;
-            double edgeZ = supportCz + face.getStepZ() * 0.70;
-            boolean edgeFullSafe = companion.hasSafeFootprint(edgeX, edgeZ);
-            if (!supportSafe && !edgeFullSafe) {
+            boolean supportSafe = CompanionPlayer.AutonomousInputState.hasSafeFootprint(
+                sampler, supportCx, supportTop, supportCz, halfWidth, true
+            );
+            Vec3 lean = TargetReachPolicy.outerEdgeLeanPoint(supportBox, supportMc, playerY, halfWidth, face);
+            boolean edgeSneakSafe = CompanionPlayer.AutonomousInputState.hasSafeFootprint(
+                sampler, lean.x, supportTop, lean.z, halfWidth, true
+            );
+            if (!supportSafe || !edgeSneakSafe) {
                 continue;
             }
+            boolean edgeFullSafe = CompanionPlayer.AutonomousInputState.hasSafeFootprint(
+                sampler, lean.x, supportTop, lean.z, halfWidth, false
+            );
             boolean better = best == null
                 || (supportDist < bestDist - 1e-6)
                 || (Math.abs(supportDist - bestDist) <= 1e-6 && edgeFullSafe && !bestFullFootprint);
             if (better) {
-                best = new Vec3(edgeX, playerY, edgeZ);
+                best = lean;
                 bestFullFootprint = edgeFullSafe;
                 bestDist = supportDist;
             }
