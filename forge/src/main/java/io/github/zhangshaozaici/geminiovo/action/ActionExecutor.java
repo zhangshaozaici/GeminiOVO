@@ -251,6 +251,9 @@ public final class ActionExecutor {
 
     public void applyRescueMovement(CompanionPlayer player, PathFollower.Motion motion) {
         if (motion == null || isStoppedSupplier.getAsBoolean() || !player.isAlive() || player.isRemoved()) return;
+        if (survivalHandler.hasActiveHeldUse()) {
+            survivalHandler.clearHeldUse(player);
+        }
         player.stepFacingToward(motion.yaw(), motion.pitch(), CompanionPlayer.FacingOwner.SELF_RESCUE);
         player.setMovementMotion(motion.vx(), motion.vz(), motion.jump(), false, motion.sneak(), false, false, motion.swimUp());
     }
@@ -414,6 +417,9 @@ public final class ActionExecutor {
         int remainingBreakBudget,
         long currentTick
     ) {
+        if (survivalHandler.hasActiveHeldUse()) {
+            survivalHandler.clearHeldUse(companion);
+        }
         WorldInteractions.BreakTickResult res = tickActiveBreak(level, companion, pos, face, remainingBreakBudget);
         if (res.status() == WorldInteractions.Status.COMPLETED_ACTION) {
             markWorldWrite(currentTick);
@@ -469,6 +475,24 @@ public final class ActionExecutor {
 
     public boolean hasActiveStep() {
         return stepState.activeStep != null;
+    }
+
+    public boolean hasHeldUse() {
+        return survivalHandler.hasHeldUseSession();
+    }
+
+    void invalidateBorrowedScaffoldForHotbarSelection(int hotbarSlot) {
+        BorrowedScaffold borrow = this.borrowedScaffold;
+        if (borrow != null && borrow.targetHotbarSlot() == hotbarSlot) {
+            this.borrowedScaffold = null;
+        }
+    }
+
+    void invalidateBorrowedScaffoldForSlot(int invSlot) {
+        BorrowedScaffold borrow = this.borrowedScaffold;
+        if (borrow != null && (borrow.targetHotbarSlot() == invSlot || borrow.swappedMainSlot() == invSlot)) {
+            this.borrowedScaffold = null;
+        }
     }
 
     public record BorrowedScaffold(
@@ -538,12 +562,22 @@ public final class ActionExecutor {
         if (!alive || !selfMenu || !cursorEmpty) {
             return false;
         }
+        var inv = companion.getInventory();
+        if (companion.isUsingItem() && companion.getUsedItemHand() == InteractionHand.MAIN_HAND
+            && (inv.selected == borrow.targetHotbarSlot() || survivalHandler.isHoldingMainHandSlot(inv.selected))) {
+            return false;
+        }
+        if (this.explicitToolItemId != null
+            && this.explicitToolSlot == borrow.targetHotbarSlot()
+            && this.explicitToolItemId.equals(borrow.scaffoldItemId())) {
+            this.borrowedScaffold = null;
+            return false;
+        }
         this.borrowedScaffold = null;
         if (borrow.targetHotbarSlot() < 0 || borrow.targetHotbarSlot() > 8
             || borrow.prevSelected() < 0 || borrow.prevSelected() > 8) {
             return false;
         }
-        var inv = companion.getInventory();
         String curHotbarId = PacketEvidenceBus.itemIdOf(inv.getItem(borrow.targetHotbarSlot()));
         String curMainId = borrow.swappedMainSlot() >= 0 && borrow.swappedMainSlot() < inv.items.size()
             ? PacketEvidenceBus.itemIdOf(inv.getItem(borrow.swappedMainSlot()))
@@ -935,6 +969,7 @@ public final class ActionExecutor {
         boolean sameJob = Objects.equals(this.lastActiveJobId, jobId);
         abortActiveBreak(companion);
         worldHandler.resetState();
+        survivalHandler.onStartStep(jobId, sameJob, step, companion);
         stepState.reset();
         stepState.activeJobId = jobId;
         stepState.activeStep = step;
@@ -1042,12 +1077,17 @@ public final class ActionExecutor {
         }
         this.pathFollower.setWriteContext(null, false, null, null, false, null, null, null);
         if (companion != null) {
+            if (releaseMovement) {
+                survivalHandler.clearHeldUse(companion);
+            }
             if (stopUse && (companion.isUsingItem() || companion.isSustainedItemUseActive())) {
                 companion.clearSustainedItemUse();
             }
             if (releaseMovement) {
                 companion.releaseAutonomousMovement();
             }
+        } else if (releaseMovement) {
+            survivalHandler.clearHeldUse(null);
         }
     }
 
@@ -1071,6 +1111,9 @@ public final class ActionExecutor {
         PlanStepDto step = stepState.activeStep;
         if (step == null) {
             return new TickOutcome(StepExecutionStatus.IDLE, "");
+        }
+        if (!"use_item".equals(step.type()) && survivalHandler.hasHeldUseSession()) {
+            survivalHandler.observeHeldUseDuringCompatibleStep(level, companion, currentTick);
         }
         return switch (step.type()) {
             case "look_at" -> survivalHandler.executeLookAt(companion, step);
