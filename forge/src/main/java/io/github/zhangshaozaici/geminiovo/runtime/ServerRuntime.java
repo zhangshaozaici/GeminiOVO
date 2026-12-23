@@ -1101,14 +1101,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "owner_confirmed", Map.of("type", "boolean"),
                     "confirmation_source", Map.of("type", "string")
                 ), List.of("owner_confirmed")),
-            toolDef("get_events", "Read or long-poll companion events using a monotonic cursor. Use wait_mode='attention', summary=true, and brief_state=true for compact wakeups (not with full_state).",
+            toolDef("get_events", "Read or long-poll companion events using a monotonic cursor. Use wait_mode='attention', summary=true, and brief_state=true for compact wakeups (not with full_state). Pass job_id to ignore unrelated plan settlements as wake triggers.",
                 Map.of(
                     "after", Map.of("type", "integer"),
                     "wait_s", Map.of("type", "number"),
                     "wait_mode", Map.of("type", "string", "enum", List.of("immediate", "attention")),
                     "summary", Map.of("type", "boolean"),
                     "full_state", Map.of("type", "boolean"),
-                    "brief_state", Map.of("type", "boolean")
+                    "brief_state", Map.of("type", "boolean"),
+                    "job_id", Map.of("type", "string", "description", "Optional job_id scope for attention-mode waits.")
                 ), List.of()),
             toolDef("say", "Send a natural in-game chat message as the companion (with optional TTS emotion/intensity).",
                 Map.of(
@@ -2032,8 +2033,22 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 return error("INVALID_PARAMS", "after must be a non-negative integer cursor");
             }
         }
+        boolean reportCursor = false;
+        JsonElement reportCursorEl = args.get("report_cursor");
+        if (reportCursorEl != null && !reportCursorEl.isJsonNull()) {
+            if (!reportCursorEl.isJsonPrimitive() || !reportCursorEl.getAsJsonPrimitive().isBoolean()) {
+                return error("INVALID_PARAMS", "report_cursor must be a boolean");
+            }
+            reportCursor = reportCursorEl.getAsBoolean();
+        }
         Map<String, Object> accepted = submit.get();
-        if (seconds == 0 || !Boolean.TRUE.equals(accepted.get("ok"))) return accepted;
+        if (!Boolean.TRUE.equals(accepted.get("ok"))) return accepted;
+        if (seconds == 0) {
+            if (!reportCursor) return accepted;
+            Map<String, Object> out = new LinkedHashMap<>(accepted);
+            out.put("submit_cursor", start);
+            return out;
+        }
 
         String jobId = (String) accepted.get("job_id");
         boolean active = switch (String.valueOf(accepted.get("status"))) {
@@ -2466,17 +2481,39 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             && args.get("full_state").getAsBoolean();
         boolean briefState = args != null && args.has("brief_state") && !args.get("brief_state").isJsonNull()
             && args.get("brief_state").getAsBoolean();
+        String jobId = null;
+        if (args != null && args.has("job_id") && !args.get("job_id").isJsonNull()) {
+            JsonElement jobIdEl = args.get("job_id");
+            if (!jobIdEl.isJsonPrimitive() || !jobIdEl.getAsJsonPrimitive().isString()) {
+                return error("INVALID_PARAMS", "job_id must be a non-empty string");
+            }
+            jobId = jobIdEl.getAsString();
+            if (jobId.isBlank()) {
+                return error("INVALID_PARAMS", "job_id must be a non-empty string");
+            }
+        }
 
         if (briefState && fullState) {
             return error("INVALID_PARAMS", "brief_state and full_state cannot both be true");
         }
-        EventCursor.PollResult poll = cursor.poll(after, waitS, waitMode, summary);
-        return formatPollResult(poll, fullState && !poll.longPollBusy(), briefState, fullStateSupplier, briefStateSupplier, jobSummaryLookup);
+        boolean scopedAttention = jobId != null && "attention".equalsIgnoreCase(waitMode);
+        EventCursor.PollResult poll = scopedAttention
+            ? cursor.pollForJob(after, waitS, summary, jobId)
+            : cursor.poll(after, waitS, waitMode, summary);
+        return formatPollResult(
+            poll,
+            fullState && !poll.longPollBusy(),
+            briefState,
+            scopedAttention ? jobId : null,
+            fullStateSupplier,
+            briefStateSupplier,
+            jobSummaryLookup
+        );
     }
 
     private static boolean hasAttentionEvent(List<Map<String, Object>> events) {
         for (Map<String, Object> ev : events) {
-            if (ev.get("type") instanceof String s && EventCursor.isAttentionType(s)) {
+            if (ev.get("type") instanceof String s && EventCursor.isAttentionEvent(s, ev)) {
                 return true;
             }
         }
@@ -2490,7 +2527,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Map<String, Object> ev = events.get(i);
             Object rawJobId = ev.get("job_id");
             if (!(rawJobId instanceof String jobId) || jobId.isBlank()) continue;
-            if (ev.get("type") instanceof String s && EventCursor.isAttentionType(s)) {
+            if (ev.get("type") instanceof String s && EventCursor.isAttentionEvent(s, ev)) {
                 return jobId;
             }
             if (fallback == null) {
@@ -2504,6 +2541,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         EventCursor.PollResult poll,
         boolean includeFullState,
         boolean briefState,
+        @Nullable String scopedJobId,
         java.util.function.Supplier<Map<String, Object>> fullStateSupplier,
         java.util.function.Supplier<Map<String, Object>> briefStateSupplier,
         java.util.function.Function<String, Map<String, Object>> jobSummaryLookup
@@ -2511,9 +2549,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> out = pollFields(poll);
         if (includeFullState) {
             out.put("state", fullStateSupplier.get());
-        } else if (briefState && !poll.longPollBusy() && (poll.resyncRequired() || hasAttentionEvent(poll.events()))) {
+        } else if (briefState && !poll.longPollBusy() && (poll.resyncRequired() || scopedJobId != null || hasAttentionEvent(poll.events()))) {
             Map<String, Object> brief = new LinkedHashMap<>(briefStateSupplier.get());
-            String wokenJobId = findWokenJobId(poll.events());
+            String wokenJobId = scopedJobId != null ? scopedJobId : findWokenJobId(poll.events());
             if (wokenJobId != null) {
                 Map<String, Object> jobSummary = jobSummaryLookup.apply(wokenJobId);
                 if (jobSummary != null) brief.put("job", jobSummary);
