@@ -1,7 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.runtime;
 
 import com.google.gson.Gson;
-import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
@@ -15,6 +14,7 @@ import io.github.zhangshaozaici.geminiovo.control.ActionControl;
 import io.github.zhangshaozaici.geminiovo.control.SelfRescueController;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
+import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
 import io.github.zhangshaozaici.geminiovo.mcp.EventCursor;
 import io.github.zhangshaozaici.geminiovo.mcp.LocalMcpEndpoint;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
@@ -93,7 +93,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private static final Logger LOGGER = LoggerFactory.getLogger("GeminiOVO");
     private static final Gson PRETTY_GSON = new GsonBuilder().setPrettyPrinting().serializeNulls().create();
 
-    public static final String MOD_VERSION = "0.1.0";
+    private final String modVersion;
     public static final String KOTLIN_VERSION = "1.9.25";
 
     private static final Pattern STOP_WORD_PATTERN = Pattern.compile("\\b(stop|halt)\\b", Pattern.CASE_INSENSITIVE);
@@ -247,6 +247,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public ServerRuntime(MinecraftServer server) {
         this.server = server;
+        this.modVersion = net.minecraftforge.fml.ModList.get().getModContainerById(GeminiOVO.MOD_ID)
+            .map(mod -> mod.getModInfo().getVersion().toString()).orElse("unknown");
         this.homePaths = HomePaths.resolve();
         this.companionStore = CompanionStore.getOrCreate(server.overworld());
         this.worldId = companionStore.getWorldId();
@@ -294,7 +296,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
         this.mcpEndpoint = new LocalMcpEndpoint(
             this,
-            MOD_VERSION,
+            modVersion,
             homePaths
         );
         this.companionLifecycle.setSkinSyncCallback(this::broadcastCurrentSkin);
@@ -1225,6 +1227,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("world_ready", running && stateLoaded);
+        out.put("mod_version", modVersion);
         out.put("world_id", worldId);
         out.put("world_name", worldName);
         out.put("instance_id", mcpEndpoint.getInstanceId());
@@ -2604,7 +2607,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         ep.put("world_id", worldId);
         ep.put("world_name", worldName);
         ep.put("started_at", startedAt);
-        ep.put("mod_version", MOD_VERSION);
+        ep.put("mod_version", modVersion);
         ep.put("forge_version", ForgeVersion.getVersion());
         ep.put("kotlin_version", KOTLIN_VERSION);
 
