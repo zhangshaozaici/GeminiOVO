@@ -1121,6 +1121,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("radius", Map.of("type", "integer"));
         observeProps.put("vertical_radius", Map.of("type", "integer"));
         observeProps.put("block_pos", Map.of("type", "object"));
+        observeProps.put("block_positions", Map.of("type", "array", "minItems", 1, "maxItems", MAX_CONTAINER_POSITIONS,
+            "items", Map.of("type", "object"), "description", "container only, returns containers in request order instead of container."));
         observeProps.put("item_filter", Map.of("type", "string"));
         observeProps.put("recipe_id", Map.of("type", "string"));
         observeProps.put("item_tag", Map.of("type", "string"));
@@ -1476,8 +1478,21 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         int radius = args.has("radius") && !args.get("radius").isJsonNull() ? args.get("radius").getAsInt() : 16;
         String itemFilter = args.has("item_filter") && !args.get("item_filter").isJsonNull()
             ? args.get("item_filter").getAsString() : null;
-        BlockPosDto blockPos = args.has("block_pos") && args.get("block_pos").isJsonObject()
-            ? parsePos(args.getAsJsonObject("block_pos")) : null;
+        BlockPosDto blockPos;
+        try {
+            blockPos = args.has("block_pos") && !args.get("block_pos").isJsonNull()
+                ? PositionBatch.position(args.get("block_pos")) : null;
+            if (args.has("block_positions")) {
+                if (!"container".equals(scope) || blockPos != null || !args.get("block_positions").isJsonArray()
+                    || args.getAsJsonArray("block_positions").isEmpty() || args.getAsJsonArray("block_positions").size() > MAX_CONTAINER_POSITIONS) {
+                    return error("INVALID_PARAMS", "Use 1.." + MAX_CONTAINER_POSITIONS + " block_positions for container without block_pos");
+                }
+                // Validate every coordinate before any access checks, memory updates or capability reads.
+                for (JsonElement el : args.getAsJsonArray("block_positions")) PositionBatch.position(el);
+            }
+        } catch (IllegalArgumentException badPosition) {
+            return error("INVALID_PARAMS", badPosition.getMessage());
+        }
 
         CompanionPlayer comp = companionLifecycle.getCompanion();
         String requestedDim = args.has("dimension") && !args.get("dimension").isJsonNull()
@@ -1573,6 +1588,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         String normExactFilter = (itemFilter == null || itemFilter.isBlank()) ? "" : itemFilter;
         return switch (scope) {
             case "container" -> {
+                if (args != null && args.has("block_positions")) {
+                    StringBuilder key = new StringBuilder("positions=");
+                    for (JsonElement el : args.getAsJsonArray("block_positions")) key.append(PositionBatch.position(el).key()).append(';');
+                    yield key + "|item=" + normExactFilter;
+                }
                 BlockPosDto targetPos = blockPos != null ? blockPos : openContainerPos;
                 yield "pos=" + (targetPos == null ? "null" : targetPos.key()) + "|item=" + normExactFilter;
             }
@@ -1767,6 +1787,24 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return h;
     }
 
+    private static final int MAX_CONTAINER_POSITIONS = 16;
+
+    private Map<String, Object> containerView(ServerLevel level, BlockPosDto pos, @Nullable String filter) {
+        var observed = worldObservation.observeContainer(level, pos, filter, serverTickCount);
+        Map<String, Object> view = new LinkedHashMap<>();
+        view.put("pos", posToMap(observed.pos()));
+        view.put("dimension", observed.dimensionId());
+        view.put("block_id", observed.blockId());
+        view.put("state", observed.state());
+        view.put("access", observed.access());
+        view.put("slot_limit", observed.slotLimit());
+        view.put("capability_source", observed.capabilitySource());
+        view.put("dimension_id", observed.dimensionId());
+        view.put("items", observed.items() == null ? null : itemsToMaps(observed.items()));
+        if (observed.fluids() != null) view.put("fluids", observed.fluids());
+        return view;
+    }
+
     private static final Set<String> BLOCK_PROPERTIES = Set.of(
         "type", "half", "waterlogged", "facing", "axis", "open", "powered", "level", "age", "lit", "shape"
     );
@@ -1790,25 +1828,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("observed_at_tick", serverTickCount);
         out.put("snapshot_version", observationStore.currentVersion());
 
-        if ("container".equals(scope) || "all".equals(scope)) {
-            BlockPosDto targetPos = blockPos != null ? blockPos : actionExecutor.getOpenContainerPos();
-            if (targetPos != null) {
-                WorldObservation.ContainerObservation cObs =
-                    worldObservation.observeContainer(targetLevel, targetPos, itemFilter, serverTickCount);
-                Map<String, Object> cMap = new LinkedHashMap<>();
-                cMap.put("pos", posToMap(cObs.pos()));
-                cMap.put("dimension", targetDimId);
-                cMap.put("block_id", cObs.blockId());
-                cMap.put("state", cObs.state());
-                cMap.put("access", cObs.access());
-                cMap.put("slot_limit", cObs.slotLimit());
-                cMap.put("capability_source", cObs.capabilitySource());
-                cMap.put("dimension_id", cObs.dimensionId());
-                cMap.put("items", cObs.items() == null ? null : itemsToMaps(cObs.items()));
-                out.put("container", cMap);
-            } else {
-                out.put("container", null);
+        if (args.has("block_positions")) {
+            List<Map<String, Object>> containers = new ArrayList<>();
+            for (JsonElement el : args.getAsJsonArray("block_positions")) {
+                containers.add(containerView(targetLevel, PositionBatch.position(el), itemFilter));
             }
+            out.put("containers", containers);
+        } else if ("container".equals(scope) || "all".equals(scope)) {
+            BlockPosDto targetPos = blockPos != null ? blockPos : actionExecutor.getOpenContainerPos();
+            out.put("container", targetPos == null ? null : containerView(targetLevel, targetPos, itemFilter));
         }
 
         if ("world".equals(scope) || "all".equals(scope)) {
@@ -3319,6 +3347,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         m.put("damage", it.damage());
         m.put("max_damage", it.maxDamage());
         m.put("nbt_hash", it.nbtHash() == null ? "" : it.nbtHash());
+        if (it.fluids() != null) m.put("fluids", it.fluids());
         return m;
     }
 

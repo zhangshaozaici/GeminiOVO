@@ -4,6 +4,7 @@ import com.mojang.authlib.GameProfile;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ItemView;
+import io.github.zhangshaozaici.geminiovo.perception.StorageViews;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
@@ -332,15 +333,7 @@ public final class CompanionLifecycle {
         for (int i = 0; i < inv.items.size(); i++) {
             ItemStack st = inv.items.get(i);
             if (!st.isEmpty()) {
-                result.add(new ItemView(
-                    i,
-                    PacketEvidenceBus.itemIdOf(st),
-                    st.getCount(),
-                    st.getMaxStackSize(),
-                    st.getDamageValue(),
-                    st.getMaxDamage(),
-                    st.hasTag() ? Integer.toHexString(st.getTag().hashCode()) : ""
-                ));
+                result.add(StorageViews.item(i, st));
             }
         }
         return List.copyOf(result);

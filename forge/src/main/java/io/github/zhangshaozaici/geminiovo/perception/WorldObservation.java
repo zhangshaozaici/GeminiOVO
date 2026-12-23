@@ -8,6 +8,7 @@ import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers;
 import io.github.zhangshaozaici.geminiovo.interaction.RecipeLookup;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ItemView;
+import io.github.zhangshaozaici.geminiovo.model.FluidView;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import io.github.zhangshaozaici.geminiovo.protection.OwnerRegistry;
@@ -126,11 +127,17 @@ public final class WorldObservation {
         @Nullable List<ItemView> items,
         int slotLimit,
         String capabilitySource,
-        String dimensionId
+        String dimensionId,
+        @Nullable FluidView fluids
     ) {
         public ContainerObservation {
             capabilitySource = (capabilitySource == null || capabilitySource.isBlank()) ? "none" : capabilitySource;
             dimensionId = AccessPolicy.normalizeDimension(dimensionId);
+        }
+
+        public ContainerObservation(BlockPosDto pos, String blockId, String state, String access,
+            @Nullable List<ItemView> items, int slotLimit, String capabilitySource, String dimensionId) {
+            this(pos, blockId, state, access, items, slotLimit, capabilitySource, dimensionId, null);
         }
 
         public ContainerObservation(
@@ -733,10 +740,14 @@ public final class WorldObservation {
         }
 
         BlockEntity be = chunk.getBlockEntity(mcPos);
+        FluidView fluids = StorageViews.block(be);
         StorageReadResult read = readStorageReadOnly(level, mcPos, state, be);
         if (read == null) {
             if (environmentMemory != null) {
                 environmentMemory.removeCluster(dimensionId, List.of(pos));
+            }
+            if (fluids != null) {
+                return new ContainerObservation(pos, blockId, "loaded", "allowed", List.of(), 0, "none", dimensionId, fluids);
             }
             return new ContainerObservation(pos, blockId, "not_container", "allowed", List.of(), 0, "none", dimensionId);
         }
@@ -757,7 +768,7 @@ public final class WorldObservation {
             filtered = read.items().stream().filter(it -> itemFilter.equals(it.itemId())).toList();
         }
         return new ContainerObservation(
-            pos, blockId, "loaded", "allowed", filtered, read.slotLimit(), read.capabilitySource(), dimensionId
+            pos, blockId, "loaded", "allowed", filtered, read.slotLimit(), read.capabilitySource(), dimensionId, fluids
         );
     }
 
@@ -941,7 +952,7 @@ public final class WorldObservation {
         AbstractContainerMenu menu = companion.containerMenu;
         boolean menuOpen = menu != companion.inventoryMenu;
         ItemStack carried = menu.getCarried();
-        ItemView carriedView = carried.isEmpty() ? null : toItemView(-1, carried);
+        ItemView carriedView = carried.isEmpty() ? null : StorageViews.item(-1, carried);
         if (!menuOpen) {
             return new MenuObservation(false, menu.containerId, 0L, null, carriedView, List.of(), Map.of(), "unknown", "");
         }
@@ -1057,7 +1068,7 @@ public final class WorldObservation {
                     : "Self inventory menu is unavailable");
             return unavailableSelfView(snap, true, reason);
         }
-        ItemView carriedView = carriedEmpty ? null : toItemView(-1, carried);
+        ItemView carriedView = carriedEmpty ? null : StorageViews.item(-1, carried);
         AbstractContainerMenu invMenu = companion.inventoryMenu;
         List<SelfMenuSlotView> mainSlots = new ArrayList<>(27);
         List<SelfMenuSlotView> hotbarSlots = new ArrayList<>(9);
@@ -1065,7 +1076,7 @@ public final class WorldObservation {
         for (int i = 9; i < Math.min(36, size); i++) {
             Slot slot = invMenu.slots.get(i);
             ItemStack stack = slot.getItem();
-            ItemView itemView = (stack == null || stack.isEmpty()) ? null : toItemView(i, stack);
+            ItemView itemView = (stack == null || stack.isEmpty()) ? null : StorageViews.item(i, stack);
             int maxStack = (stack == null || stack.isEmpty()) ? slot.getMaxStackSize() : slot.getMaxStackSize(stack);
             boolean mayPickup = slot.mayPickup(companion);
             boolean swapAllowed = carriedEmpty && slot.container == companion.getInventory() && mayPickup;
@@ -1076,7 +1087,7 @@ public final class WorldObservation {
         for (int i = 36; i < Math.min(45, size); i++) {
             Slot slot = invMenu.slots.get(i);
             ItemStack stack = slot.getItem();
-            ItemView itemView = (stack == null || stack.isEmpty()) ? null : toItemView(i, stack);
+            ItemView itemView = (stack == null || stack.isEmpty()) ? null : StorageViews.item(i, stack);
             int maxStack = (stack == null || stack.isEmpty()) ? slot.getMaxStackSize() : slot.getMaxStackSize(stack);
             boolean mayPickup = slot.mayPickup(companion);
             boolean swapAllowed = carriedEmpty && slot.container == companion.getInventory() && mayPickup;
@@ -1144,7 +1155,7 @@ public final class WorldObservation {
             Slot slot = menu.slots.get(i);
             String ownerKind = (slot.container == companionInventory) ? "player" : "container";
             ItemStack stack = slot.getItem();
-            ItemView itemView = stack.isEmpty() ? null : toItemView(i, stack);
+            ItemView itemView = stack.isEmpty() ? null : StorageViews.item(i, stack);
             int maxStackSize = stack.isEmpty() ? slot.getMaxStackSize() : slot.getMaxStackSize(stack);
             boolean mayPickup = companion != null && slot.mayPickup(companion);
             // may_place_carried / may_place_held apply strictly to the live carried / main-hand stack.
@@ -3197,7 +3208,7 @@ public final class WorldObservation {
         for (int slot = 0; slot < slots; slot++) {
             ItemStack st = handler.getStackInSlot(slot);
             if (!st.isEmpty()) {
-                items.add(toItemView(slot, st));
+                items.add(StorageViews.item(slot, st));
             }
         }
         return new StorageReadResult(List.copyOf(items), maxLimit, "item_handler");
@@ -3210,7 +3221,7 @@ public final class WorldObservation {
         for (int slot = 0; slot < size; slot++) {
             ItemStack st = container.getItem(slot);
             if (!st.isEmpty()) {
-                items.add(toItemView(slot, st));
+                items.add(StorageViews.item(slot, st));
             }
         }
         return new StorageReadResult(List.copyOf(items), limit, "container");
@@ -3374,18 +3385,6 @@ public final class WorldObservation {
     private static String normalizeTagFilter(@Nullable String tagFilter) {
         String s = normalizeLower(tagFilter);
         return s.startsWith("#") ? s.substring(1) : s;
-    }
-
-    private static ItemView toItemView(int slot, ItemStack st) {
-        return new ItemView(
-            slot,
-            PacketEvidenceBus.itemIdOf(st),
-            st.getCount(),
-            st.getMaxStackSize(),
-            st.getDamageValue(),
-            st.getMaxDamage(),
-            st.hasTag() ? Integer.toHexString(st.getTag().hashCode()) : ""
-        );
     }
 
     public static String blockIdOf(BlockState state) {

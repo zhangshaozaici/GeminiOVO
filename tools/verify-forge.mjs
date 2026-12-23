@@ -103,6 +103,26 @@ async function drive() {
     check(base.mode === "full" && base.blocks.blocks.length === 128 && next.mode === "unchanged" && next.base_id === base.snapshot_id,
       "observe blocks then unchanged", { fullBytes: Buffer.byteLength(JSON.stringify(base)), unchangedBytes: Buffer.byteLength(JSON.stringify(next)) });
   }
+  if (mode === "all" || mode === "observe") {
+    const slab = { x: origin.x - 3, y: origin.y, z: origin.z };
+    const chest = { ...slab, z: slab.z + 2 };
+    child.stdin.write("setblock " + [slab.x, slab.y, slab.z].join(" ") + " minecraft:oak_slab[type=bottom]\n");
+    child.stdin.write("setblock " + [chest.x, chest.y, chest.z].join(" ") + " minecraft:chest\n");
+    child.stdin.write("give @a minecraft:water_bucket 1\n");
+    let bucket;
+    for (let i = 0; i < 40 && !bucket; i++) {
+      await sleep(100);
+      bucket = (await call("observe", { scope: "inventory", item_filter: "minecraft:water_bucket" })).inventory[0];
+    }
+    const tank = bucket?.fluids?.tanks?.[0];
+    check(tank?.fluid_id === "minecraft:water" && tank.amount_mb === 1000, "inventory exposes water and amount", { amountMb: tank?.amount_mb });
+    const scan = await call("observe", { scope: "blocks", block_pos: slab, radius: 1, item_filter: "minecraft:oak_slab", detail: "full" });
+    const state = scan.blocks.blocks[0]?.properties;
+    check(state?.type === "bottom" && state.waterlogged === "false", "block details distinguish bottom dry slab");
+    const pair = await call("observe", { scope: "container", block_positions: [chest, slab] });
+    check(pair.containers.length === 2 && pair.containers[0].block_id === "minecraft:chest" &&
+      pair.containers[0].state === "loaded" && pair.containers[1].state === "not_container", "container order and empty versus unavailable");
+  }
   if (mode === "all" || mode === "plan") {
     const dest = { ...origin, x: origin.x + 3 };
     const result = await call("plan_submit", { request_id: "walk", goal: "walk then turn", wait_s: 12,
