@@ -598,18 +598,10 @@ public final class WorldActionHandler {
         BlockPosDto explicitSupport = face != null
             ? BlockPosDto.from(pos.toBlockPos().relative(face.getOpposite()))
             : null;
-        if (ActionExecutor.shouldAutoApproach(step)) {
-            if (!level.hasChunkAt(pos.toBlockPos())) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Placement chunk is unloaded"));
-            }
-            if (exec.accessPolicy.isBlockProtectedForModify(level, pos)) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
-                    "Placement position " + pos.key() + " is protected"));
-            }
-            TickOutcome approach = exec.maybeRunAtomicApproach(
-                level, companion, step, pos, TargetReachPolicy.ActionKind.PLACE, explicitSupport, face, ClipContext.Fluid.NONE, currentTick
-            );
-            if (approach != null) return approach;
+        int remainingBudget = exec.remainingPlaceBudgetSupplier.getAsInt();
+        WorldInteractions.PrecheckResult denial = WorldInteractions.placementDenial(level, exec.accessPolicy, pos, remainingBudget);
+        if (denial != null) {
+            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(denial.status()), denial.detail()));
         }
         if (Boolean.TRUE.equals(step.autoEquip()) && step.itemId() != null && !step.itemId().isBlank()) {
             String requestedItem = step.itemId().trim();
@@ -628,19 +620,15 @@ public final class WorldActionHandler {
                 ActionExecutor.selectHotbarIfNeeded(companion, eq.targetHotbar());
             }
         }
-        int remainingBudget = exec.remainingPlaceBudgetSupplier.getAsInt();
-        WorldInteractions.PrecheckResult pre = WorldInteractions.checkPlacePreconditions(
-            level, companion, exec.accessPolicy, pos, face, hand, remainingBudget, step.itemId()
-        );
-        if (!pre.allowed()) {
-            if (pre.status() == WorldInteractions.Status.FAILED && ActionExecutor.isReachBudgetExhausted(pre.detail())) {
-                return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Waiting for reach budget on " + pos.key());
-            }
-            if (pre.status() == WorldInteractions.Status.FAILED && ActionExecutor.shouldAutoApproach(step)) {
-                TickOutcome lean = maybeLeanOutForPlace(level, companion, pos, face);
-                if (lean != null) return lean;
-            }
-            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(pre.status()), pre.detail()));
+        denial = WorldInteractions.placementHandDenial(companion.getItemInHand(hand), hand, step.itemId());
+        if (denial != null) {
+            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(denial.status()), denial.detail()));
+        }
+        if (ActionExecutor.shouldAutoApproach(step)) {
+            TickOutcome approach = exec.maybeRunAtomicApproach(
+                level, companion, step, pos, TargetReachPolicy.ActionKind.PLACE, explicitSupport, face, ClipContext.Fluid.NONE, currentTick
+            );
+            if (approach != null) return approach;
         }
         companion.releaseAutonomousMovement();
         var supportFilter = exec.buildPlaceSupportFilter(level, pos);

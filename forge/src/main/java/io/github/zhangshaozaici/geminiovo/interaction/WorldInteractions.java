@@ -662,65 +662,57 @@ public final class WorldInteractions {
         return null;
     }
 
-    public static PrecheckResult checkPlacePreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto placePos,
-        @Nullable Direction face,
-        InteractionHand hand,
-        int remainingPlaceBudget,
-        @Nullable String expectedItemId
+    /** Cheap, non-geometric guards used before moving and again at the actual click. */
+    @Nullable
+    public static PrecheckResult placementDenial(
+        ServerLevel level, AccessPolicy policy, BlockPosDto pos, int budget
     ) {
-        return planPlace(level, companion, accessPolicy, placePos, face, hand, remainingPlaceBudget, expectedItemId).precheck();
+        if (budget <= 0) {
+            return new PrecheckResult(Status.BUDGET_EXHAUSTED, "place_budget exhausted (remaining=" + budget + ")", null, null);
+        }
+        BlockPos mcPos = pos.toBlockPos();
+        if (!level.hasChunkAt(mcPos)) {
+            return new PrecheckResult(Status.FAILED, "Placement chunk is unloaded", null, null);
+        }
+        if (policy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED
+            || policy.isBlockProtectedForModify(level, pos)) {
+            return new PrecheckResult(Status.PROTECTION_DENIED, "Placement position " + pos.key() + " is protected", null, null);
+        }
+        if (!level.getBlockState(mcPos).canBeReplaced()) {
+            return new PrecheckResult(Status.FAILED, "Placement target occupied at " + pos.key()
+                + ". Use a replaceable cell, or use_block to interact with the existing block", null, null);
+        }
+        return null;
+    }
+
+    @Nullable
+    public static PrecheckResult placementHandDenial(ItemStack held, InteractionHand hand, @Nullable String expectedItemId) {
+        if (held.isEmpty() || !(held.getItem() instanceof BlockItem)) {
+            return new PrecheckResult(Status.FAILED, "No BlockItem held in " + hand.name(), null, null);
+        }
+        if (expectedItemId != null && !expectedItemId.isBlank() && !expectedItemId.equals(PacketEvidenceBus.itemIdOf(held))) {
+            return new PrecheckResult(Status.FAILED, "Held item does not match requested " + expectedItemId, null, null);
+        }
+        return null;
     }
 
     private static PlacePlan planPlace(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto placePos,
-        @Nullable Direction face,
-        InteractionHand hand,
-        int remainingPlaceBudget,
-        @Nullable String expectedItemId
+        ServerLevel level, CompanionPlayer companion, AccessPolicy accessPolicy, BlockPosDto placePos,
+        @Nullable Direction face, InteractionHand hand, int remainingPlaceBudget, @Nullable String expectedItemId,
+        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit
     ) {
-        if (remainingPlaceBudget <= 0) {
-            return new PlacePlan(
-                new PrecheckResult(Status.BUDGET_EXHAUSTED, "place_budget exhausted (remaining=" + remainingPlaceBudget + ")", null, null),
-                null
-            );
-        }
+        PrecheckResult denial = placementDenial(level, accessPolicy, placePos, remainingPlaceBudget);
+        if (denial != null) return new PlacePlan(denial, null);
+        ItemStack held = companion.getItemInHand(hand);
+        denial = placementHandDenial(held, hand, expectedItemId);
+        if (denial != null) return new PlacePlan(denial, null);
+        BlockItem blockItem = (BlockItem) held.getItem();
         BlockPos mcPos = placePos.toBlockPos();
         String dimId = AccessPolicy.dimensionIdOf(level);
-        boolean placeChunkLoaded = level.hasChunkAt(mcPos);
-        AccessPolicy.ContainerAccess placeAccess = placeChunkLoaded
-            ? accessPolicy.checkContainerAccess(level, placePos)
-            : AccessPolicy.ContainerAccess.UNLOADED;
-        if (!placeChunkLoaded) {
-            return new PlacePlan(new PrecheckResult(Status.FAILED, "Placement chunk is unloaded", null, null), null);
-        }
-        if (placeAccess != AccessPolicy.ContainerAccess.ALLOWED || accessPolicy.isBlockProtectedForModify(dimId, placePos)) {
-            return new PlacePlan(
-                new PrecheckResult(Status.PROTECTION_DENIED, "Placement position " + placePos.key() + " is protected", null, null),
-                null
-            );
-        }
+        AccessPolicy.ContainerAccess placeAccess = AccessPolicy.ContainerAccess.ALLOWED;
         BlockPosDto explicitSupport = face != null ? BlockPosDto.from(mcPos.relative(face.getOpposite())) : null;
-        if (face != null && explicitSupport != null) {
-            boolean supportChunkLoaded = level.hasChunkAt(explicitSupport.toBlockPos());
-            AccessPolicy.ContainerAccess supportAccess = supportChunkLoaded
-                ? accessPolicy.checkContainerAccess(level, explicitSupport)
-                : AccessPolicy.ContainerAccess.UNLOADED;
-            PrecheckResult protectionDenial = checkPlaceProtection(
-                accessPolicy, dimId, placePos, true, placeAccess, explicitSupport, supportChunkLoaded, supportAccess
-            );
-            if (protectionDenial != null) {
-                return new PlacePlan(protectionDenial, null);
-            }
-        }
         final PrecheckResult[] lastSupportDenial = new PrecheckResult[1];
-        TargetReachPolicy.HitCandidate candidate = TargetReachPolicy.resolveLive(
+        TargetReachPolicy.HitCandidate candidate = verifiedLookHit != null ? verifiedLookHit : TargetReachPolicy.resolveLive(
             level,
             companion,
             TargetReachPolicy.ActionKind.PLACE,
@@ -735,11 +727,11 @@ public final class WorldInteractions {
                 AccessPolicy.ContainerAccess access = loaded
                     ? accessPolicy.checkContainerAccess(level, supportDto)
                     : AccessPolicy.ContainerAccess.UNLOADED;
-                PrecheckResult denial = checkPlaceProtection(
+                PrecheckResult supportDenial = checkPlaceProtection(
                     accessPolicy, dimId, placePos, true, placeAccess, supportDto, loaded, access
                 );
-                if (denial != null) {
-                    lastSupportDenial[0] = denial;
+                if (supportDenial != null) {
+                    lastSupportDenial[0] = supportDenial;
                     return false;
                 }
                 return true;
@@ -763,16 +755,9 @@ public final class WorldInteractions {
         if (finalDenial != null) {
             return new PlacePlan(finalDenial, null);
         }
-        ItemStack held = companion.getItemInHand(hand);
-        if (held.isEmpty() || !(held.getItem() instanceof BlockItem blockItem)) {
-            return new PlacePlan(new PrecheckResult(Status.FAILED, "No BlockItem held in " + hand.name(), null, null), null);
-        }
-        String heldId = PacketEvidenceBus.itemIdOf(held);
-        if (expectedItemId != null && !expectedItemId.isBlank() && !expectedItemId.equals(heldId)) {
-            return new PlacePlan(
-                new PrecheckResult(Status.FAILED, "Held item " + heldId + " does not match requested " + expectedItemId, null, null),
-                null
-            );
+        if (!placePos.equals(BlockPosDto.from(chosenSupport.toBlockPos().relative(candidate.face())))
+            || (face != null && candidate.face() != face)) {
+            return new PlacePlan(new PrecheckResult(Status.FAILED, "Support hit does not match placement target", null, null), null);
         }
         BlockState placeState = level.getBlockState(mcPos);
         String beforeBlockId = blockIdOf(placeState);
@@ -806,51 +791,12 @@ public final class WorldInteractions {
         @Nullable String expectedItemId,
         @Nullable TargetReachPolicy.HitCandidate verifiedLookHit
     ) {
-        PrecheckResult check;
-        TargetReachPolicy.HitCandidate candidate;
-        if (verifiedLookHit != null && verifiedLookHit.reachable()
-            && verifiedLookHit.supportPos() != null && verifiedLookHit.toBlockHitResult() != null) {
-            if (remainingPlaceBudget <= 0) {
-                return new ActionResult(Status.BUDGET_EXHAUSTED, "place_budget exhausted (remaining=" + remainingPlaceBudget + ")", null, null);
-            }
-            BlockPos mcCheck = placePos.toBlockPos();
-            String dimId = AccessPolicy.dimensionIdOf(level);
-            boolean placeLoaded = level.hasChunkAt(mcCheck);
-            AccessPolicy.ContainerAccess placeAccess = placeLoaded
-                ? accessPolicy.checkContainerAccess(level, placePos)
-                : AccessPolicy.ContainerAccess.UNLOADED;
-            BlockPosDto supportDto = verifiedLookHit.supportPos();
-            boolean supportLoaded = level.hasChunkAt(supportDto.toBlockPos());
-            AccessPolicy.ContainerAccess supportAccess = supportLoaded
-                ? accessPolicy.checkContainerAccess(level, supportDto)
-                : AccessPolicy.ContainerAccess.UNLOADED;
-            PrecheckResult denial = checkPlaceProtection(
-                accessPolicy, dimId, placePos, placeLoaded, placeAccess, supportDto, supportLoaded, supportAccess
-            );
-            if (denial != null) {
-                return new ActionResult(denial.status(), denial.detail(), null, null);
-            }
-            ItemStack heldCheck = companion.getItemInHand(hand);
-            if (heldCheck.isEmpty() || !(heldCheck.getItem() instanceof BlockItem blockItem)) {
-                return new ActionResult(Status.FAILED, "No BlockItem held in " + hand.name(), null, null);
-            }
-            String heldId = PacketEvidenceBus.itemIdOf(heldCheck);
-            if (expectedItemId != null && !expectedItemId.isBlank() && !expectedItemId.equals(heldId)) {
-                return new ActionResult(Status.FAILED, "Held item " + heldId + " does not match requested " + expectedItemId, null, null);
-            }
-            BlockState placeState = level.getBlockState(mcCheck);
-            check = new PrecheckResult(Status.OK, "", blockIdOf(placeState),
-                blockIdOf(blockItem.getBlock().defaultBlockState()), placeState.toString());
-            candidate = verifiedLookHit;
-        } else {
-            PlacePlan plan = planPlace(
-                level, companion, accessPolicy, placePos, face, hand, remainingPlaceBudget, expectedItemId
-            );
-            check = plan.precheck();
-            candidate = plan.candidate();
-            if (!check.allowed() || candidate == null) {
-                return new ActionResult(check.status(), check.detail(), null, null);
-            }
+        PlacePlan plan = planPlace(level, companion, accessPolicy, placePos, face, hand,
+            remainingPlaceBudget, expectedItemId, verifiedLookHit);
+        PrecheckResult check = plan.precheck();
+        TargetReachPolicy.HitCandidate candidate = plan.candidate();
+        if (!check.allowed() || candidate == null) {
+            return new ActionResult(check.status(), check.detail(), null, null);
         }
         BlockHitResult hit = candidate.toBlockHitResult();
         if (hit == null) {

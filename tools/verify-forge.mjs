@@ -12,7 +12,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "stop"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "placement", "stop"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 const dir = await mkdtemp(path.join(tmpdir(), "geminiovo-verify-"));
 const home = path.join(dir, "home");
@@ -80,7 +80,11 @@ async function doctor() {
     endpoint.forge_version === proof.forge && endpoint.mod_version === proof.mod, "isolated Forge endpoint and build");
   await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "verify-geminiovo", version: "1" } });
   const tools = (await rpc("tools/list")).tools.map(t => t.name);
-  const status = await call("companion_status");
+  let status = await call("companion_status");
+  for (let i = 0; !status.world_ready && i < 50; i++) {
+    await sleep(100);
+    status = await call("companion_status");
+  }
   check(session && status.world_ready && status.instance_id === endpoint.instance_id &&
     status.owner_bound && !status.companion_present && !status.stopped &&
     ["observe", "plan_submit", "get_events", "stop"].every(t => tools.includes(t)), "authenticated clean world and tools");
@@ -106,6 +110,22 @@ async function drive() {
     const now = await call("companion_status");
     check(result.status === "completed" && query.status === "completed" && query.completed_steps === 2 &&
       now.position.x === dest.x && now.position.z === dest.z, "one plan moves and turns", { completed: query.completed_steps, displacementX: now.position.x - origin.x });
+  }
+  if (mode === "all" || mode === "placement") {
+    const start = (await call("companion_status")).position;
+    const occupied = { ...start, x: start.x + 7, y: start.y - 1 };
+    const observation = { scope: "blocks", block_pos: occupied, item_filter: "minecraft:grass_block", radius: 1, vertical_radius: 1 };
+    const ground = async () => (await call("observe", observation)).blocks.blocks.some(b =>
+      b.pos.x === occupied.x && b.pos.y === occupied.y && b.pos.z === occupied.z);
+    check(await ground(), "solid ground fixture present");
+    await call("plan_submit", { request_id: "occupied", wait_s: 6, goal: "reject occupied target",
+      budget: { max_ticks: 80, max_steps: 1, break_budget: 0, place_budget: 1 },
+      steps: [{ id: "bad", type: "place_block", pos: occupied, auto_approach: true }] });
+    const query = await call("plan_query", { request_id: "occupied", detail: "summary" });
+    const now = await call("companion_status");
+    console.log("Placement status", query.status, "displacement", now.position.x - start.x);
+    check(query.status === "failed" && /occupied/.test(query.detail) && now.position.x === start.x &&
+      now.position.z === start.z && await ground(), "occupied placement fails before movement and preserves block");
   }
   if (mode === "all" || mode === "stop") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });

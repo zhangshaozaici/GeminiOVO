@@ -437,11 +437,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 }
             });
             mcpEndpoint.start();
-            writeRuntimeEndpointFile();
             running = true;
+            publishStatusSnapshot();
+            writeRuntimeEndpointFile();
             LOGGER.info("GeminiOVO MCP endpoint listening at {} (world_id={})",
                 mcpEndpoint.getUrl(), worldId);
         } catch (IOException e) {
+            running = false;
+            mcpEndpoint.stop();
+            publishStatusSnapshot();
             LOGGER.error("Failed to start GeminiOVO MCP endpoint", e);
         }
     }
