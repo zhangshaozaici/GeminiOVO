@@ -695,7 +695,7 @@ public final class ActionControl {
     private int localWatchRecheckIntervalTicks = DEFAULT_LOCAL_WATCH_RECHECK_INTERVAL_TICKS;
     private int localWatchMaxCellsPerTick = DEFAULT_LOCAL_WATCH_MAX_CELLS_PER_TICK;
     private int localWatchMaxEntitiesPerTick = DEFAULT_LOCAL_WATCH_MAX_ENTITIES_PER_TICK;
-    @Nullable private ActiveLocalWatch activeLocalWatch = null;
+    @Nullable private volatile ActiveLocalWatch activeLocalWatch = null;
     private final LocalWatchStats localWatchStats = new LocalWatchStats();
     @Nullable private java.util.function.ToLongBiFunction<String, JobReceiptView> receiptVersionSupplier = null;
     private final Map<String, LocalReceiptVersion> localReceiptVersions = new HashMap<>();
@@ -804,6 +804,10 @@ public final class ActionControl {
 
     public synchronized void setLocalWatchProbeForTest(@Nullable LocalWatchProbe probe) {
         this.localWatchProbeForTest = probe;
+    }
+
+    public boolean hasActiveLocalWatch() {
+        return activeLocalWatch != null;
     }
 
     public synchronized int getActiveLocalWatchCount() {
@@ -2208,7 +2212,7 @@ public final class ActionControl {
             watch.dirtyOverflow = false;
             watch.lastScanTick = currentTick;
 
-            WorldObservation.LocalBlockSnapshot prevForScan = spec.isChangeWatch() ? watch.latestSnapshot : watch.latestSnapshot;
+            WorldObservation.LocalBlockSnapshot prevForScan = watch.latestSnapshot;
             LocalTargetEvalResult res = runLocalWatchProbe(probe, spec, prevForScan, dirtyChunksArg, dirtyPosArg, currentTick);
             if (res.blockSnapshot() != null) {
                 watch.latestSnapshot = res.blockSnapshot();
@@ -2356,10 +2360,11 @@ public final class ActionControl {
             @Override
             public LocalTargetEvalResult evaluateEntity(LocalWatchSpec spec, long tick, int maxEntitiesBudget) {
                 BlockPosDto center = spec.center() != null ? spec.center() : BlockPosDto.from(net.minecraft.core.BlockPos.ZERO);
-                if (!level.getChunkSource().hasChunk(center.x() >> 4, center.z() >> 4)) {
-                    return new LocalTargetEvalResult(WorldObservation.WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, 1, 0, null, null);
-                }
                 int r = Math.max(1, spec.radius());
+                int unloadedChunks = countUnloadedChunks(center, r, level.getChunkSource()::hasChunk);
+                if (unloadedChunks >= totalChunksInRadius(center, r)) {
+                    return new LocalTargetEvalResult(WorldObservation.WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, unloadedChunks, 0, null, null);
+                }
                 AABB box = new AABB(center.x() - r, center.y() - r, center.z() - r, center.x() + r + 1, center.y() + r + 1, center.z() + r + 1);
                 List<Entity> candidates = level.getEntities((Entity) null, box, e -> e.isAlive() && !e.isRemoved());
                 int scanned = 0;
@@ -2380,21 +2385,23 @@ public final class ActionControl {
                     if (uuidMatch && typeMatch) {
                         return new LocalTargetEvalResult(
                             WorldObservation.WatchEvalStatus.MATCHED, null, "entity_matched",
-                            scanned, false, 0, 0, BlockPosDto.from(ent.blockPosition()), typeId
+                            scanned, false, unloadedChunks, 0, BlockPosDto.from(ent.blockPosition()), typeId
                         );
                     }
                 }
-                WorldObservation.WatchEvalStatus st = truncated ? WorldObservation.WatchEvalStatus.UNKNOWN : WorldObservation.WatchEvalStatus.NOT_MATCHED;
-                return new LocalTargetEvalResult(st, null, "entity_" + st.name().toLowerCase(Locale.ROOT), scanned, truncated, 0, 0, null, null);
+                WorldObservation.WatchEvalStatus st = resolveEntitySearchStatus(truncated, unloadedChunks);
+                String detail = !truncated && unloadedChunks > 0 ? "chunk_unloaded" : "entity_" + st.name().toLowerCase(Locale.ROOT);
+                return new LocalTargetEvalResult(st, null, detail, scanned, truncated, unloadedChunks, 0, null, null);
             }
 
             @Override
             public LocalTargetEvalResult evaluateDrop(LocalWatchSpec spec, long tick, int maxEntitiesBudget) {
                 BlockPosDto center = spec.center() != null ? spec.center() : BlockPosDto.from(net.minecraft.core.BlockPos.ZERO);
-                if (!level.getChunkSource().hasChunk(center.x() >> 4, center.z() >> 4)) {
-                    return new LocalTargetEvalResult(WorldObservation.WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, 1, 0, null, null);
-                }
                 int r = Math.max(1, spec.radius());
+                int unloadedChunks = countUnloadedChunks(center, r, level.getChunkSource()::hasChunk);
+                if (unloadedChunks >= totalChunksInRadius(center, r)) {
+                    return new LocalTargetEvalResult(WorldObservation.WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, unloadedChunks, 0, null, null);
+                }
                 AABB box = new AABB(center.x() - r, center.y() - r, center.z() - r, center.x() + r + 1, center.y() + r + 1, center.z() + r + 1);
                 List<ItemEntity> candidates = level.getEntitiesOfClass(ItemEntity.class, box, e -> e.isAlive() && !e.isRemoved());
                 String normTag = spec.itemTag() == null ? null : spec.itemTag().trim().toLowerCase(Locale.ROOT)
@@ -2416,14 +2423,51 @@ public final class ActionControl {
                     if (idMatch && tagMatch) {
                         return new LocalTargetEvalResult(
                             WorldObservation.WatchEvalStatus.MATCHED, null, "drop_matched",
-                            scanned, false, 0, 0, BlockPosDto.from(itemEnt.blockPosition()), itemId
+                            scanned, false, unloadedChunks, 0, BlockPosDto.from(itemEnt.blockPosition()), itemId
                         );
                     }
                 }
-                WorldObservation.WatchEvalStatus st = truncated ? WorldObservation.WatchEvalStatus.UNKNOWN : WorldObservation.WatchEvalStatus.NOT_MATCHED;
-                return new LocalTargetEvalResult(st, null, "drop_" + st.name().toLowerCase(Locale.ROOT), scanned, truncated, 0, 0, null, null);
+                WorldObservation.WatchEvalStatus st = resolveEntitySearchStatus(truncated, unloadedChunks);
+                String detail = !truncated && unloadedChunks > 0 ? "chunk_unloaded" : "drop_" + st.name().toLowerCase(Locale.ROOT);
+                return new LocalTargetEvalResult(st, null, detail, scanned, truncated, unloadedChunks, 0, null, null);
             }
         };
+    }
+
+    public static int countUnloadedChunks(
+        BlockPosDto center,
+        int radius,
+        java.util.function.BiPredicate<Integer, Integer> isChunkLoaded
+    ) {
+        int r = Math.max(1, radius);
+        int minCx = (center.x() - r) >> 4;
+        int maxCx = (center.x() + r) >> 4;
+        int minCz = (center.z() - r) >> 4;
+        int maxCz = (center.z() + r) >> 4;
+        int unloaded = 0;
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                if (!isChunkLoaded.test(cx, cz)) {
+                    unloaded++;
+                }
+            }
+        }
+        return unloaded;
+    }
+
+    public static int totalChunksInRadius(BlockPosDto center, int radius) {
+        int r = Math.max(1, radius);
+        int minCx = (center.x() - r) >> 4;
+        int maxCx = (center.x() + r) >> 4;
+        int minCz = (center.z() - r) >> 4;
+        int maxCz = (center.z() + r) >> 4;
+        return (maxCx - minCx + 1) * (maxCz - minCz + 1);
+    }
+
+    public static WorldObservation.WatchEvalStatus resolveEntitySearchStatus(boolean truncated, int unloadedChunks) {
+        return (truncated || unloadedChunks > 0)
+            ? WorldObservation.WatchEvalStatus.UNKNOWN
+            : WorldObservation.WatchEvalStatus.NOT_MATCHED;
     }
 
     private static boolean stepWantsMenuWake(@Nullable PlanStepDto step) {

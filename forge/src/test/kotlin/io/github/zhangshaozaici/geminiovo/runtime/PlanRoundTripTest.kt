@@ -264,4 +264,70 @@ class PlanRoundTripTest {
         val rejected = mapOf<String, Any>("ok" to false, "error_code" to "STOP_LOCKED")
         assertSame(rejected, call("""{"wait_s":0,"report_cursor":true}""") { rejected })
     }
+
+    @Test
+    fun `split wait continuation avoids double-counting wakeups and roundtrips while keeping direct HTTP compatibility`() {
+        val c = EventCursor(1)
+        c.publish("plan_completed", 1L, mapOf("job_id" to "job-A"))
+
+        val contArgs = JsonParser.parseString(
+            """{"after":0,"wait_s":0,"wait_mode":"attention","job_id":"job-A","continuation":true}"""
+        ).asJsonObject
+        val directArgs = JsonParser.parseString(
+            """{"after":0,"wait_s":0,"wait_mode":"attention","job_id":"job-A"}"""
+        ).asJsonObject
+
+        assertTrue(ServerRuntime.isSplitWaitContinuationCall("get_events", contArgs, false))
+        assertFalse(ServerRuntime.isSplitWaitContinuationCall("get_events", contArgs, true))
+        assertFalse(ServerRuntime.isSplitWaitContinuationCall("get_events", directArgs, false))
+        assertFalse(ServerRuntime.isSplitWaitContinuationCall("plan_submit", contArgs, false))
+
+        val contRes = events(c, contArgs.toString())
+        assertEquals(true, contRes["ok"])
+        assertFalse(ServerRuntime.shouldIncrementModelWakeupForGetEvents(contArgs, contRes))
+        val directRes = events(c, directArgs.toString())
+        assertEquals(true, directRes["ok"])
+        assertTrue(ServerRuntime.shouldIncrementModelWakeupForGetEvents(directArgs, directRes))
+
+        // Invalid continuation shapes must not bypass roundtrip counting or dispatch validation.
+        for (bad in listOf(
+            """{"wait_mode":"attention","job_id":"job-A","continuation":"yes"}""",
+            """{"wait_mode":"attention","continuation":true}""",
+            """{"wait_mode":"immediate","job_id":"job-A","continuation":true}"""
+        )) {
+            val badObj = JsonParser.parseString(bad).asJsonObject
+            assertFalse(ServerRuntime.isSplitWaitContinuationCall("get_events", badObj, false), bad)
+            assertEquals("INVALID_PARAMS", events(c, bad)["error_code"], bad)
+        }
+
+        val metrics = ServerRuntime.buildMetricsMap(
+            1.0, 2.0, 3.0, 0.0, 0L, 64.0, 8,
+            1L, 4L, 2L, 1L, 100L, "plan", 10L, mapOf<String, Any>()
+        )
+        assertEquals(1L, metrics["model_wakeups"])
+        assertEquals(4L, metrics["mcp_roundtrips"])
+        assertEquals(1L, metrics["split_wait_http_calls"])
+        assertEquals(5L, metrics["controller_http_requests"])
+        assertEquals(6L, metrics["total_mcp_calls"])
+    }
+
+    @Test
+    fun `mid-job partial delivery does not spuriously attach brief_state on non-attention polls`() {
+        val c = EventCursor(1)
+        c.publish("delivery_updated", 1L, mapOf("job_id" to "job-A", "received" to 1, "remaining" to 3))
+        assertFalse(c.isWakeEvent("delivery_updated", mapOf("job_id" to "job-A", "received" to 1, "remaining" to 3)))
+        val partialPoll = events(c, """{"after":0,"wait_mode":"immediate","brief_state":true}""")
+        assertFalse(partialPoll.containsKey("brief_state"), "mid-job partial delivery must not trigger brief_state")
+
+        // When combined with another job's settlement, brief_state selects the actual woken job, not job-A.
+        c.publish("plan_completed", 2L, mapOf("job_id" to "job-B"))
+        val combined = events(c, """{"after":0,"wait_mode":"immediate","brief_state":true}""")
+        assertEquals("job-B", ((combined["brief_state"] as Map<*, *>)["job"] as Map<*, *>)["job_id"])
+
+        // Once job-A settles, a late partial delivery for job-A IS a wake event and attaches brief_state.
+        c.publish("plan_completed", 3L, mapOf("job_id" to "job-A"))
+        c.publish("delivery_updated", 4L, mapOf("job_id" to "job-A", "received" to 2, "remaining" to 2))
+        val settled = events(c, """{"after":3,"wait_mode":"immediate","brief_state":true}""")
+        assertEquals("job-A", ((settled["brief_state"] as Map<*, *>)["job"] as Map<*, *>)["job_id"])
+    }
 }

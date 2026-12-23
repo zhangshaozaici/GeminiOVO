@@ -35,6 +35,7 @@ import io.github.zhangshaozaici.geminiovo.protection.OwnerRegistry;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import io.github.zhangshaozaici.geminiovo.storage.HomePaths;
 import net.minecraft.ChatFormatting;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.resources.ResourceKey;
@@ -226,6 +227,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final LazyMetricsCache lazyMetrics = new LazyMetricsCache();
     private volatile int cachedLoadedChunksCount = 0;
     private final AtomicLong totalMcpRoundtrips = new AtomicLong(0);
+    private final AtomicLong totalSplitWaitHttpCalls = new AtomicLong(0);
     private final AtomicLong totalRecorderMcpCalls = new AtomicLong(0);
     private final AtomicLong totalModelWakeups = new AtomicLong(0);
     private volatile boolean running = false;
@@ -860,10 +862,49 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public void handleEntityRemoved(ItemEntity itemEntity) {
         observationStore.invalidateSameTickReads();
+        if (itemEntity != null && itemEntity.level() instanceof ServerLevel sl) {
+            onLocalEntityChanged(sl, itemEntity.blockPosition());
+        }
     }
 
     public void onExternalBlockMutated() {
         observationStore.invalidateSameTickReads();
+    }
+
+    public void onExternalBlockMutated(@Nullable ServerLevel level, @Nullable BlockPos pos) {
+        observationStore.invalidateSameTickReads();
+        onLocalBlockChanged(level, pos);
+    }
+
+    public void onLocalBlockChanged(@Nullable ServerLevel level, @Nullable BlockPos pos) {
+        if (level == null || pos == null || !actionControl.hasActiveLocalWatch()) {
+            return;
+        }
+        actionControl.notifyLocalBlockChanged(AccessPolicy.dimensionIdOf(level), BlockPosDto.from(pos));
+    }
+
+    public void onLocalChunkDirty(@Nullable ServerLevel level, int cx, int cz) {
+        if (level == null || !actionControl.hasActiveLocalWatch()) {
+            return;
+        }
+        actionControl.notifyLocalChunkDirty(AccessPolicy.dimensionIdOf(level), cx, cz);
+    }
+
+    public void onLocalChunkUnloaded(@Nullable ServerLevel level, int cx, int cz) {
+        if (level == null || !actionControl.hasActiveLocalWatch()) {
+            return;
+        }
+        actionControl.notifyLocalChunkUnloaded(AccessPolicy.dimensionIdOf(level), cx, cz);
+    }
+
+    public void onLocalEntityChanged(@Nullable ServerLevel level, @Nullable BlockPos pos) {
+        if (level == null || !actionControl.hasActiveLocalWatch()) {
+            return;
+        }
+        actionControl.notifyLocalEntityChanged(
+            AccessPolicy.dimensionIdOf(level),
+            pos == null ? null : BlockPosDto.from(pos)
+        );
     }
 
     public void onCommandStateChanged(boolean invalidateSameTickReads) {
@@ -1110,7 +1151,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "summary", Map.of("type", "boolean"),
                     "full_state", Map.of("type", "boolean"),
                     "brief_state", Map.of("type", "boolean"),
-                    "job_id", Map.of("type", "string", "description", "Optional job_id scope for attention-mode waits.")
+                    "job_id", Map.of("type", "string", "description", "Optional job_id scope for attention-mode waits."),
+                    "continuation", Map.of("type", "boolean", "description", "Internal bridge marker for a paired split plan_submit wait continuation.")
                 ), List.of()),
             toolDef("say", "Send a natural in-game chat message as the companion (with optional TTS emotion/intensity).",
                 Map.of(
@@ -1148,8 +1190,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     @Override
     public Map<String, Object> callTool(String toolName, JsonObject args, boolean observerSession) {
+        boolean splitWaitContinuation = isSplitWaitContinuationCall(toolName, args, observerSession);
         if (observerSession) {
             totalRecorderMcpCalls.incrementAndGet();
+        } else if (splitWaitContinuation) {
+            totalSplitWaitHttpCalls.incrementAndGet();
         } else {
             totalMcpRoundtrips.incrementAndGet();
         }
@@ -2465,6 +2510,44 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return buildPlanQuerySummary(snap, receiptVersionTracker.versionFor(snap.jobId(), snap.receipt()));
     }
 
+    static boolean isValidSplitWaitContinuation(@Nullable JsonObject args) {
+        if (args == null || !args.has("continuation") || args.get("continuation").isJsonNull()) {
+            return false;
+        }
+        JsonElement contEl = args.get("continuation");
+        if (!contEl.isJsonPrimitive() || !contEl.getAsJsonPrimitive().isBoolean() || !contEl.getAsBoolean()) {
+            return false;
+        }
+        String waitMode = args.has("wait_mode") && !args.get("wait_mode").isJsonNull()
+            && args.get("wait_mode").isJsonPrimitive() && args.get("wait_mode").getAsJsonPrimitive().isString()
+            ? args.get("wait_mode").getAsString() : "immediate";
+        if (!"attention".equalsIgnoreCase(waitMode)) {
+            return false;
+        }
+        if (!args.has("job_id") || args.get("job_id").isJsonNull()) {
+            return false;
+        }
+        JsonElement jobIdEl = args.get("job_id");
+        return jobIdEl.isJsonPrimitive() && jobIdEl.getAsJsonPrimitive().isString()
+            && !jobIdEl.getAsString().isBlank();
+    }
+
+    static boolean isSplitWaitContinuationCall(String toolName, @Nullable JsonObject args, boolean observerSession) {
+        return !observerSession && "get_events".equals(toolName) && isValidSplitWaitContinuation(args);
+    }
+
+    static boolean shouldIncrementModelWakeupForGetEvents(@Nullable JsonObject args, Map<String, Object> res) {
+        if (isValidSplitWaitContinuation(args)) {
+            return false;
+        }
+        String waitMode = (args != null && args.has("wait_mode") && !args.get("wait_mode").isJsonNull()
+            && args.get("wait_mode").isJsonPrimitive() && args.get("wait_mode").getAsJsonPrimitive().isString())
+            ? args.get("wait_mode").getAsString() : "immediate";
+        return Boolean.TRUE.equals(res.get("ok"))
+            && "attention".equalsIgnoreCase(waitMode)
+            && res.get("events") instanceof List<?> evs && !evs.isEmpty();
+    }
+
     private Map<String, Object> handleGetEvents(JsonObject args) {
         Map<String, Object> res = dispatchGetEvents(
             eventCursor,
@@ -2473,11 +2556,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             () -> cachedBriefStateSnapshot,
             this::publishedJobSummary
         );
-        String waitMode = (args != null && args.has("wait_mode") && !args.get("wait_mode").isJsonNull())
-            ? args.get("wait_mode").getAsString() : "immediate";
-        if (Boolean.TRUE.equals(res.get("ok"))
-            && "attention".equalsIgnoreCase(waitMode)
-            && res.get("events") instanceof List<?> evs && !evs.isEmpty()) {
+        if (shouldIncrementModelWakeupForGetEvents(args, res)) {
             totalModelWakeups.incrementAndGet();
         }
         return res;
@@ -2511,6 +2590,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 return error("INVALID_PARAMS", "job_id must be a non-empty string");
             }
         }
+        boolean continuation = false;
+        if (args != null && args.has("continuation") && !args.get("continuation").isJsonNull()) {
+            JsonElement contEl = args.get("continuation");
+            if (!contEl.isJsonPrimitive() || !contEl.getAsJsonPrimitive().isBoolean()) {
+                return error("INVALID_PARAMS", "continuation must be a boolean");
+            }
+            continuation = contEl.getAsBoolean();
+        }
+        if (continuation && (jobId == null || !"attention".equalsIgnoreCase(waitMode))) {
+            return error("INVALID_PARAMS", "continuation requires wait_mode='attention' and a non-empty job_id");
+        }
 
         if (briefState && fullState) {
             return error("INVALID_PARAMS", "brief_state and full_state cannot both be true");
@@ -2520,7 +2610,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ? cursor.pollForJob(after, waitS, summary, jobId)
             : cursor.poll(after, waitS, waitMode, summary);
         return formatPollResult(
+            cursor,
             poll,
+            "attention".equalsIgnoreCase(waitMode),
             fullState && !poll.longPollBusy(),
             briefState,
             scopedAttention ? jobId : null,
@@ -2530,9 +2622,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         );
     }
 
-    private static boolean hasAttentionEvent(List<Map<String, Object>> events) {
+    private static boolean hasAttentionEvent(EventCursor cursor, List<Map<String, Object>> events, boolean attentionMode) {
         for (Map<String, Object> ev : events) {
-            if (ev.get("type") instanceof String s && EventCursor.isAttentionEvent(s, ev)) {
+            if (!(ev.get("type") instanceof String s)) continue;
+            // Preserve EventCursor.isAttentionEvent on attention-mode polls to keep existing McpAndObservationTest contract intact.
+            if (attentionMode ? EventCursor.isAttentionEvent(s, ev) : cursor.isWakeEvent(s, ev)) {
                 return true;
             }
         }
@@ -2540,13 +2634,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     @Nullable
-    private static String findWokenJobId(List<Map<String, Object>> events) {
+    private static String findWokenJobId(EventCursor cursor, List<Map<String, Object>> events) {
         String fallback = null;
         for (int i = events.size() - 1; i >= 0; i--) {
             Map<String, Object> ev = events.get(i);
             Object rawJobId = ev.get("job_id");
             if (!(rawJobId instanceof String jobId) || jobId.isBlank()) continue;
-            if (ev.get("type") instanceof String s && EventCursor.isAttentionEvent(s, ev)) {
+            if (ev.get("type") instanceof String s && cursor.isWakeEvent(s, ev)) {
                 return jobId;
             }
             if (fallback == null) {
@@ -2557,7 +2651,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private static Map<String, Object> formatPollResult(
+        EventCursor cursor,
         EventCursor.PollResult poll,
+        boolean attentionMode,
         boolean includeFullState,
         boolean briefState,
         @Nullable String scopedJobId,
@@ -2568,9 +2664,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> out = pollFields(poll);
         if (includeFullState) {
             out.put("state", fullStateSupplier.get());
-        } else if (briefState && !poll.longPollBusy() && (poll.resyncRequired() || scopedJobId != null || hasAttentionEvent(poll.events()))) {
+        } else if (briefState && !poll.longPollBusy() && (poll.resyncRequired() || scopedJobId != null || hasAttentionEvent(cursor, poll.events(), attentionMode))) {
             Map<String, Object> brief = new LinkedHashMap<>(briefStateSupplier.get());
-            String wokenJobId = scopedJobId != null ? scopedJobId : findWokenJobId(poll.events());
+            String wokenJobId = scopedJobId != null ? scopedJobId : findWokenJobId(cursor, poll.events());
             if (wokenJobId != null) {
                 Map<String, Object> jobSummary = jobSummaryLookup.apply(wokenJobId);
                 if (jobSummary != null) brief.put("job", jobSummary);
@@ -2759,6 +2855,42 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         long physicsAdvanceCount,
         Map<String, ?> lookahead
     ) {
+        return buildMetricsMap(
+            tickMedianMs,
+            tickP95Ms,
+            maxMainThreadStallMs,
+            rawLastStopLatencyMs,
+            rawLastStopLatencyTicks,
+            memUsedMb,
+            loadedChunksCount,
+            modelWakeups,
+            agentMcpRoundtrips,
+            recorderMcpCalls,
+            0L,
+            taskDurationMs,
+            lastTickIntentOwner,
+            physicsAdvanceCount,
+            lookahead
+        );
+    }
+
+    static Map<String, Object> buildMetricsMap(
+        @Nullable Double tickMedianMs,
+        @Nullable Double tickP95Ms,
+        @Nullable Double maxMainThreadStallMs,
+        double rawLastStopLatencyMs,
+        long rawLastStopLatencyTicks,
+        double memUsedMb,
+        int loadedChunksCount,
+        long modelWakeups,
+        long agentMcpRoundtrips,
+        long recorderMcpCalls,
+        long splitWaitHttpCalls,
+        long taskDurationMs,
+        String lastTickIntentOwner,
+        long physicsAdvanceCount,
+        Map<String, ?> lookahead
+    ) {
         boolean hasStopLatency = Double.isFinite(rawLastStopLatencyMs) && rawLastStopLatencyMs > 0.0;
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("tick_median_ms", tickMedianMs == null ? null : round3(tickMedianMs));
@@ -2770,6 +2902,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         m.put("loaded_chunks_count", loadedChunksCount);
         m.put("model_wakeups", modelWakeups);
         m.put("mcp_roundtrips", agentMcpRoundtrips);
+        m.put("split_wait_http_calls", splitWaitHttpCalls);
+        m.put("controller_http_requests", agentMcpRoundtrips + splitWaitHttpCalls);
         m.put("recorder_mcp_calls", recorderMcpCalls);
         m.put("total_mcp_calls", agentMcpRoundtrips + recorderMcpCalls);
         m.put("task_duration_ms", taskDurationMs);
@@ -2811,6 +2945,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             totalModelWakeups.get(),
             totalMcpRoundtrips.get(),
             totalRecorderMcpCalls.get(),
+            totalSplitWaitHttpCalls.get(),
             actionControl.getLastOrActiveTaskDurationMs(),
             lastTickIntentOwner.name().toLowerCase(Locale.ROOT),
             physicsAdvanceCount.get(),

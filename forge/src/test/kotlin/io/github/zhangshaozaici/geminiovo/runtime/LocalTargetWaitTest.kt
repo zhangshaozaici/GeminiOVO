@@ -171,16 +171,21 @@ class LocalTargetWaitTest {
 
         override fun evaluateEntity(spec: LocalWatchSpec, tick: Long, maxEntitiesBudget: Int): LocalTargetEvalResult {
             val center = spec.center() ?: BlockPosDto(0, 64, 0)
-            if (LocalWatchScope.packChunkKey(center.x() shr 4, center.z() shr 4) in unloadedChunks) {
-                return LocalTargetEvalResult(WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, 1, 0, null, null)
+            val r = maxOf(1, spec.radius())
+            val unloadedCount = ActionControl.countUnloadedChunks(center, r) { cx, cz ->
+                LocalWatchScope.packChunkKey(cx, cz) !in unloadedChunks
+            }
+            if (unloadedCount >= ActionControl.totalChunksInRadius(center, r)) {
+                return LocalTargetEvalResult(WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, unloadedCount, 0, null, null)
             }
             var scanned = 0
             var truncated = false
             for (e in entities) {
                 if (e.dimension != spec.dimensionId()) continue
-                if (kotlin.math.abs(e.pos.x() - center.x()) > spec.radius()
-                    || kotlin.math.abs(e.pos.y() - center.y()) > spec.radius()
-                    || kotlin.math.abs(e.pos.z() - center.z()) > spec.radius()
+                if (LocalWatchScope.packChunkKey(e.pos.x() shr 4, e.pos.z() shr 4) in unloadedChunks) continue
+                if (kotlin.math.abs(e.pos.x() - center.x()) > r
+                    || kotlin.math.abs(e.pos.y() - center.y()) > r
+                    || kotlin.math.abs(e.pos.z() - center.z()) > r
                 ) continue
                 if (scanned >= maxEntitiesBudget) {
                     truncated = true
@@ -190,25 +195,31 @@ class LocalTargetWaitTest {
                 val uuidMatch = spec.entityUuid() == null || spec.entityUuid().equals(e.uuid, ignoreCase = true)
                 val typeMatch = spec.entityType() == null || spec.entityType().equals(e.type, ignoreCase = true)
                 if (uuidMatch && typeMatch) {
-                    return LocalTargetEvalResult(WatchEvalStatus.MATCHED, null, "entity_matched", scanned, false, 0, 0, e.pos, e.type)
+                    return LocalTargetEvalResult(WatchEvalStatus.MATCHED, null, "entity_matched", scanned, false, unloadedCount, 0, e.pos, e.type)
                 }
             }
-            val status = if (truncated) WatchEvalStatus.UNKNOWN else WatchEvalStatus.NOT_MATCHED
-            return LocalTargetEvalResult(status, null, "entity_${status.name.lowercase()}", scanned, truncated, 0, 0, null, null)
+            val status = ActionControl.resolveEntitySearchStatus(truncated, unloadedCount)
+            val detail = if (!truncated && unloadedCount > 0) "chunk_unloaded" else "entity_${status.name.lowercase()}"
+            return LocalTargetEvalResult(status, null, detail, scanned, truncated, unloadedCount, 0, null, null)
         }
 
         override fun evaluateDrop(spec: LocalWatchSpec, tick: Long, maxEntitiesBudget: Int): LocalTargetEvalResult {
             val center = spec.center() ?: BlockPosDto(0, 64, 0)
-            if (LocalWatchScope.packChunkKey(center.x() shr 4, center.z() shr 4) in unloadedChunks) {
-                return LocalTargetEvalResult(WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, 1, 0, null, null)
+            val r = maxOf(1, spec.radius())
+            val unloadedCount = ActionControl.countUnloadedChunks(center, r) { cx, cz ->
+                LocalWatchScope.packChunkKey(cx, cz) !in unloadedChunks
+            }
+            if (unloadedCount >= ActionControl.totalChunksInRadius(center, r)) {
+                return LocalTargetEvalResult(WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, unloadedCount, 0, null, null)
             }
             var scanned = 0
             var truncated = false
             for (d in drops) {
                 if (d.dimension != spec.dimensionId()) continue
-                if (kotlin.math.abs(d.pos.x() - center.x()) > spec.radius()
-                    || kotlin.math.abs(d.pos.y() - center.y()) > spec.radius()
-                    || kotlin.math.abs(d.pos.z() - center.z()) > spec.radius()
+                if (LocalWatchScope.packChunkKey(d.pos.x() shr 4, d.pos.z() shr 4) in unloadedChunks) continue
+                if (kotlin.math.abs(d.pos.x() - center.x()) > r
+                    || kotlin.math.abs(d.pos.y() - center.y()) > r
+                    || kotlin.math.abs(d.pos.z() - center.z()) > r
                 ) continue
                 if (scanned >= maxEntitiesBudget) {
                     truncated = true
@@ -219,11 +230,12 @@ class LocalTargetWaitTest {
                 val normTag = spec.itemTag()?.removePrefix("#")?.removePrefix("tag:")
                 val tagOk = normTag == null || normTag in d.tags
                 if (idOk && tagOk) {
-                    return LocalTargetEvalResult(WatchEvalStatus.MATCHED, null, "drop_matched", scanned, false, 0, 0, d.pos, d.itemId)
+                    return LocalTargetEvalResult(WatchEvalStatus.MATCHED, null, "drop_matched", scanned, false, unloadedCount, 0, d.pos, d.itemId)
                 }
             }
-            val status = if (truncated) WatchEvalStatus.UNKNOWN else WatchEvalStatus.NOT_MATCHED
-            return LocalTargetEvalResult(status, null, "drop_${status.name.lowercase()}", scanned, truncated, 0, 0, null, null)
+            val status = ActionControl.resolveEntitySearchStatus(truncated, unloadedCount)
+            val detail = if (!truncated && unloadedCount > 0) "chunk_unloaded" else "drop_${status.name.lowercase()}"
+            return LocalTargetEvalResult(status, null, detail, scanned, truncated, unloadedCount, 0, null, null)
         }
     }
 
@@ -657,5 +669,69 @@ class LocalTargetWaitTest {
         )
         assertTrue(modActive.ok, modActive.message)
         assertEquals(0, hModActive.control.activeLocalWatchCount)
+        assertEquals(false, hModActive.control.hasActiveLocalWatch())
+    }
+
+    @Test
+    fun `entity and drop watches treat unloaded neighbor chunk as UNKNOWN when unmatched and MATCHED when found`() {
+        // Direct multi-chunk coverage helper check across chunk boundary x=15 -> x=16 (chunks 0 and 1).
+        val loadedOnlyCenter = { cx: Int, cz: Int -> cx == 0 && cz == 0 }
+        assertEquals(2, ActionControl.totalChunksInRadius(BlockPosDto(15, 64, 8), 2))
+        assertEquals(1, ActionControl.countUnloadedChunks(BlockPosDto(15, 64, 8), 2, loadedOnlyCenter))
+        assertEquals(WatchEvalStatus.UNKNOWN, ActionControl.resolveEntitySearchStatus(false, 1))
+        assertEquals(WatchEvalStatus.NOT_MATCHED, ActionControl.resolveEntitySearchStatus(false, 0))
+        assertEquals(WatchEvalStatus.UNKNOWN, ActionControl.resolveEntitySearchStatus(true, 0))
+
+        // entity_present: neighbor chunk (1, 0) unloaded, no entity in loaded chunk (0, 0) -> UNKNOWN_EFFECTS
+        val hEntUnknown = Harness(dir.resolve("ent_neighbor_unknown"))
+        hEntUnknown.world.setChunkLoaded(1, 0, false)
+        assertEquals(false, hEntUnknown.control.hasActiveLocalWatch())
+        val sEntUnknown = hEntUnknown.submit(
+            "r-ent-unknown",
+            """{"id":"w","type":"wait","wake_on":"entity_present","entity_type":"minecraft:villager","pos":{"x":15,"y":64,"z":8},"radius":2,"ticks":3}"""
+        )
+        hEntUnknown.tick(10L)
+        assertEquals(true, hEntUnknown.control.hasActiveLocalWatch())
+        for (t in 11L..14L) hEntUnknown.tick(t)
+        val qEntUnknown = hEntUnknown.control.queryJob(sEntUnknown.jobId, null)!!
+        assertEquals(JobStatus.PAUSED, qEntUnknown.status())
+        assertEquals(PauseReason.UNKNOWN_EFFECTS, qEntUnknown.pauseReason())
+        assertTrue(qEntUnknown.detail().contains("unloaded", ignoreCase = true), qEntUnknown.detail())
+        assertEquals(false, hEntUnknown.control.hasActiveLocalWatch())
+
+        // entity_present: neighbor chunk (1, 0) unloaded, matching entity IS in loaded chunk (0, 0) -> MATCHED
+        val hEntMatch = Harness(dir.resolve("ent_neighbor_match"))
+        hEntMatch.world.setChunkLoaded(1, 0, false)
+        hEntMatch.world.addEntity("v-1", "minecraft:villager", BlockPosDto(14, 64, 8))
+        val sEntMatch = hEntMatch.submit(
+            "r-ent-match",
+            """{"id":"w","type":"wait","wake_on":"entity_present","entity_type":"minecraft:villager","pos":{"x":15,"y":64,"z":8},"radius":2,"ticks":3}"""
+        )
+        hEntMatch.tick(10L)
+        assertEquals(JobStatus.COMPLETED, hEntMatch.control.queryJob(sEntMatch.jobId, null)!!.status())
+
+        // drop_present: neighbor chunk (1, 0) unloaded, no drop in loaded chunk (0, 0) -> UNKNOWN_EFFECTS
+        val hDropUnknown = Harness(dir.resolve("drop_neighbor_unknown"))
+        hDropUnknown.world.setChunkLoaded(1, 0, false)
+        val sDropUnknown = hDropUnknown.submit(
+            "r-drop-unknown",
+            """{"id":"w","type":"wait","wake_on":"drop_present","item_id":"minecraft:diamond","pos":{"x":15,"y":64,"z":8},"radius":2,"ticks":3}"""
+        )
+        for (t in 10L..14L) hDropUnknown.tick(t)
+        val qDropUnknown = hDropUnknown.control.queryJob(sDropUnknown.jobId, null)!!
+        assertEquals(JobStatus.PAUSED, qDropUnknown.status())
+        assertEquals(PauseReason.UNKNOWN_EFFECTS, qDropUnknown.pauseReason())
+        assertTrue(qDropUnknown.detail().contains("unloaded", ignoreCase = true), qDropUnknown.detail())
+
+        // drop_present: neighbor chunk (1, 0) unloaded, matching drop IS in loaded chunk (0, 0) -> MATCHED
+        val hDropMatch = Harness(dir.resolve("drop_neighbor_match"))
+        hDropMatch.world.setChunkLoaded(1, 0, false)
+        hDropMatch.world.addDrop("d-1", "minecraft:diamond", emptySet(), BlockPosDto(15, 64, 8))
+        val sDropMatch = hDropMatch.submit(
+            "r-drop-match",
+            """{"id":"w","type":"wait","wake_on":"drop_present","item_id":"minecraft:diamond","pos":{"x":15,"y":64,"z":8},"radius":2,"ticks":3}"""
+        )
+        hDropMatch.tick(10L)
+        assertEquals(JobStatus.COMPLETED, hDropMatch.control.queryJob(sDropMatch.jobId, null)!!.status())
     }
 }
