@@ -43,7 +43,18 @@ minecraft {
         }
         server {
             args '--nogui'
+            if (System.getenv('GEMINI_OVO_VERIFY_DIR')) {
+                workingDirectory file(System.getenv('GEMINI_OVO_VERIFY_DIR'))
+                property 'geminiovo.mcp.port', '0'
+                property 'geminiovo.home', new File(System.getenv('GEMINI_OVO_VERIFY_DIR'), 'home').absolutePath
+            }
         }
+    }
+}
+
+tasks.withType(JavaExec).configureEach {
+    if (name == 'runServer' && System.getenv('GEMINI_OVO_VERIFY_DIR')) {
+        standardInput = System.in
     }
 }
 
@@ -59,6 +70,8 @@ repositories {
 dependencies {
     minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
 
+    // ForgeGradle's development server has a separate module layer. Annotations are already provided.
+    minecraftLibrary("org.jetbrains.kotlin:kotlin-stdlib:${kotlin_version}") { transitive = false }
     shade "org.jetbrains.kotlin:kotlin-stdlib:${kotlin_version}"
     shade "org.jetbrains:annotations:24.0.1"
 

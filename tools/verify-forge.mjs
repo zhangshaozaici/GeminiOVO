@@ -1,0 +1,142 @@
+#!/usr/bin/env node
+// One run owns one disposable server, home, writer and lifecycle. No user endpoint fallback.
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
+
+const root = fileURLToPath(new URL("../forge/", import.meta.url));
+const props = await readFile(path.join(root, "gradle.properties"), "utf8");
+const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
+const mode = process.argv[2] ?? "all";
+if (!["all", "doctor", "observe", "plan", "stop"].includes(mode)) throw Error("Unknown feature");
+if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
+const dir = await mkdtemp(path.join(tmpdir(), "geminiovo-verify-"));
+const home = path.join(dir, "home");
+const evidence = path.join(root, "build", "verification", path.basename(dir) + ".json");
+const proof = { feature: mode, forge: version("forge_version"), mod: version("mod_version"), checks: [] };
+let child, ended, exit, closed = false, lastError = "", endpoint, session, seq = 0;
+const endpointFile = path.join(home, "runtime-endpoint.json");
+function check(value, label, data = {}) {
+  if (!value) throw Error(label);
+  proof.checks.push({ label, ...data });
+  console.log("PASS", label);
+}
+async function rpc(method, params = {}) {
+  const reply = await fetch(endpoint.url, {
+    method: "POST", signal: AbortSignal.timeout(25000),
+    headers: { Authorization: "Bearer " + endpoint.token, "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream", ...(session && { "MCP-Session-Id": session }) },
+    body: JSON.stringify({ jsonrpc: "2.0", id: ++seq, method, params }),
+  });
+  if (!reply.ok) throw Error("MCP " + method + " HTTP " + reply.status);
+  if (method === "initialize") session = reply.headers.get("mcp-session-id");
+  const { result, error } = await reply.json();
+  if (error || !result) throw Error("MCP " + method + " failed");
+  return result;
+}
+async function call(name, args = {}) {
+  const result = await rpc("tools/call", { name, arguments: args });
+  const body = result.structuredContent ?? JSON.parse(result.content[0].text);
+  if (!body.ok) throw Error(name + " rejected " + String(body.error_code).replace(/[^A-Z_]/g, ""));
+  return body;
+}
+async function launch() {
+  await mkdir(home);
+  await writeFile(path.join(dir, "eula.txt"), "eula=true\n");
+  await writeFile(path.join(dir, "server.properties"),
+    "server-ip=127.0.0.1\nserver-port=0\nlevel-type=minecraft\\:flat\nlevel-seed=1234\ndifficulty=peaceful\nspawn-protection=0\nview-distance=3\nsimulation-distance=3\nenable-rcon=false\n");
+  await writeFile(path.join(home, "binding.json"), JSON.stringify({ owner_uuid: randomUUID(), owner_name: "TestHost" }));
+  const win = process.platform === "win32";
+  const flags = ["--console=plain", "--no-daemon", "-x", "downloadAssets", ...(process.argv.includes("--offline") ? ["--offline"] : []), "runServer"];
+  child = spawn(win ? "cmd.exe" : "./gradlew", win ? ["/d", "/c", "gradlew.bat", ...flags] : flags, {
+    cwd: root, windowsHide: true, env: { ...process.env, GEMINI_OVO_VERIFY_DIR: dir, GEMINI_OVO_FORGE_HOME: home },
+  });
+  child.stdin.on("error", () => {});
+  ended = new Promise(resolve => {
+    child.on("error", () => { lastError = "Gradle launch failed"; });
+    child.on("close", code => { closed = true; exit = code; resolve(); });
+  });
+  for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => {
+    for (const line of chunk.toString().split(/\r?\n/)) {
+      const cause = line.match(/(?:Caused by: |Exception in thread "\w+" )?([\w.]+(?:Exception|Error))\b/);
+      if (cause) lastError = cause[1] + (line.match(/(?:NoClassDefFoundError|ClassNotFoundException): ([\w./]+)/)?.[1] ?? "");
+      if (/^> Task :[\w]+ FAILED/.test(line)) lastError = line.trim();
+    }
+  });
+  const deadline = Date.now() + 240000;
+  while (Date.now() < deadline && !closed) {
+    try { endpoint = JSON.parse(await readFile(endpointFile, "utf8")); break; }
+    catch (err) { if (err.code !== "ENOENT") throw err; }
+    await sleep(250);
+  }
+  if (!endpoint) throw Error("Forge did not start " + (exit ?? "timeout") + " " + lastError);
+}
+async function doctor() {
+  check(!closed && endpoint.url === "http://127.0.0.1:" + endpoint.port + "/mcp" &&
+    endpoint.forge_version === proof.forge && endpoint.mod_version === proof.mod, "isolated Forge endpoint and build");
+  await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "verify-geminiovo", version: "1" } });
+  const tools = (await rpc("tools/list")).tools.map(t => t.name);
+  const status = await call("companion_status");
+  check(session && status.world_ready && status.instance_id === endpoint.instance_id &&
+    status.owner_bound && !status.companion_present && !status.stopped &&
+    ["observe", "plan_submit", "get_events", "stop"].every(t => tools.includes(t)), "authenticated clean world and tools");
+}
+async function drive() {
+  await call("companion_join");
+  const status = await call("companion_status");
+  check(status.companion_present && status.alive && status.position, "join visible in companion_status");
+  const origin = status.position;
+  if (mode === "all" || mode === "observe") {
+    const request = { scope: "blocks", block_pos: origin, radius: 4, vertical_radius: 2, limit: 64, want_delta: true };
+    const base = await call("observe", request);
+    const next = await call("observe", { ...request, base_id: base.snapshot_id });
+    check(base.mode === "full" && base.blocks.blocks.length > 0 && next.mode === "unchanged" && next.base_id === base.snapshot_id,
+      "observe blocks then unchanged", { fullBytes: Buffer.byteLength(JSON.stringify(base)), unchangedBytes: Buffer.byteLength(JSON.stringify(next)) });
+  }
+  if (mode === "all" || mode === "plan") {
+    const dest = { ...origin, x: origin.x + 3 };
+    const result = await call("plan_submit", { request_id: "walk", goal: "walk then turn", wait_s: 12,
+      budget: { max_ticks: 200, max_steps: 2, break_budget: 0, place_budget: 0 },
+      steps: [{ id: "go", type: "move_to", pos: dest, range: 0.6 }, { id: "turn", type: "look_at", pos: origin }] });
+    const query = await call("plan_query", { request_id: "walk", detail: "summary" });
+    const now = await call("companion_status");
+    check(result.status === "completed" && query.status === "completed" && query.completed_steps === 2 &&
+      now.position.x === dest.x && now.position.z === dest.z, "one plan moves and turns", { completed: query.completed_steps, displacementX: now.position.x - origin.x });
+  }
+  if (mode === "all" || mode === "stop") {
+    const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });
+    await call("stop");
+    const state = await call("companion_status");
+    const query = await call("plan_query", { job_id: plan.job_id, detail: "summary" });
+    check(state.stopped && query.status === "stopped", "stop locks running plan");
+  }
+}
+async function cleanup() {
+  if (child && !closed) {
+    child.stdin.write("stop\n");
+    await Promise.race([ended, sleep(40000, undefined, { ref: false })]);
+    if (!closed) throw Error("Forge shutdown not confirmed");
+  }
+  if (path.dirname(dir) !== tmpdir() || !path.basename(dir).startsWith("geminiovo-verify-")) throw Error("Unexpected scratch directory");
+  await rm(dir, { recursive: true, force: true, maxRetries: 4 });
+  if (endpoint) {
+    const alive = await fetch(endpoint.url, { signal: AbortSignal.timeout(1000) }).then(() => true, () => false);
+    check(!alive && exit === 0, "server stopped and scratch removed");
+  }
+}
+try {
+  await launch();
+  await doctor();
+  if (mode !== "doctor") await drive();
+} finally {
+  await cleanup();
+}
+await mkdir(path.dirname(evidence), { recursive: true });
+await writeFile(evidence, JSON.stringify(proof, null, 2) + "\n");
+check(JSON.parse(await readFile(evidence, "utf8")).checks.length > 0, "proof survives cleanup");
+console.log(path.relative(root, evidence));
+
