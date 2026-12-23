@@ -123,7 +123,7 @@ object PlanEngine {
 
     /**
      * Modifies unstarted tail steps with optimistic concurrency check on expectedRev.
-     * Never clears stop lock or alters already-completed steps.
+     * Never alters already-completed steps or reactivates a stopped job.
      */
     @JvmStatic
     fun modifyTail(
@@ -227,7 +227,7 @@ object PlanEngine {
             )
         }
 
-        // 2. Owner stop lock always takes highest priority
+        // 2. Owner cancellation takes priority over dispatch
         if (input.stopped) {
             val next = state.recordDecision(
                 newStatus = JobStatus.STOPPED,

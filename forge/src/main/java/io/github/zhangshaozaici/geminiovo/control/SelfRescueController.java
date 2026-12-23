@@ -31,7 +31,7 @@ import java.util.Map;
  * A2 defensive-only self-rescue tick controller (ready for Phase 3 ServerRuntime.onTickEnd wiring).
  *
  * Hard invariants:
- * - Immediately yields to owner stop lock (cancelling rescue movement and rescue eating).
+ * - Immediately yields to owner stop (cancelling rescue movement and rescue eating).
  * - Defensive ONLY: eats inventory food when hungry/low HP, swims up when drowning,
  *   retreats from fire/lava/nearby hostile damage.
  * - NEVER breaks blocks to escape and NEVER auto-attacks any entity.
@@ -351,7 +351,7 @@ public final class SelfRescueController {
         boolean inCombat
     ) {
         if (snap.stopped()) {
-            return new RescueDecision(RescueKind.YIELDED_STOPPED, true, "Yielded immediately to owner stop lock");
+            return new RescueDecision(RescueKind.YIELDED_STOPPED, true, "Yielded immediately to owner stop");
         }
         if (!snap.alive()) {
             return new RescueDecision(RescueKind.NONE, true, "Companion not alive");
@@ -532,7 +532,7 @@ public final class SelfRescueController {
             this.trappedHazardNeedsDecision = false;
             cancelActiveRescue(companion);
             this.activeKind = RescueKind.YIELDED_STOPPED;
-            return new RescueResult(RescueKind.YIELDED_STOPPED, false, "Yielded immediately to owner stop lock", null);
+            return new RescueResult(RescueKind.YIELDED_STOPPED, false, "Yielded immediately to owner stop", null);
         }
         if (companion == null || !companion.isAlive() || companion.isRemoved()) {
             this.consecutiveInWallTicks = 0;

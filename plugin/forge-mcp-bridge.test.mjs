@@ -338,10 +338,10 @@ test("immediate settlement, rejection and invalid wait options keep plan_submit 
     assert.equal(res.payload.brief_state.job.status, "completed");
     assert.equal(mock.count("get_events", (x) => x.wait_s === 0 && x.job_id === "job-1"), 1);
   });
-  const hooks = { plan_submit: (args) => (args.request_id === "locked" ? { ok: false, error_code: "STOP_LOCKED" } : undefined) };
+  const hooks = { plan_submit: (args) => (args.request_id === "unavailable" ? { ok: false, error_code: "WORLD_NOT_READY" } : undefined) };
   await withBridge({ hooks }, {}, async (bridge, mock) => {
-    const rejected = await bridge.tool("locked", "plan_submit", { request_id: "locked", steps, wait_s: 10 });
-    assert.deepEqual(rejected.payload, { ok: false, error_code: "STOP_LOCKED" });
+    const rejected = await bridge.tool("unavailable", "plan_submit", { request_id: "unavailable", steps, wait_s: 10 });
+    assert.deepEqual(rejected.payload, { ok: false, error_code: "WORLD_NOT_READY" });
     const invalid = await bridge.tool("invalid", "plan_submit", submit({ wait_s: "45" }));
     assert.equal(invalid.payload.error_code, "INVALID_PARAMS");
     assert.equal(mock.count("plan_submit", (x) => x.wait_s === "45"), 1, "invalid options reach the server unchanged");
@@ -473,5 +473,21 @@ test("compact split waits preserve the requested projection and emit one JSON co
     assert.equal(payload.status, "completed");
     assert.equal(payload.brief_state.job.job_id, payload.job_id);
     assert.equal(mock.count("plan_submit"), 1);
+  });
+});
+
+test("a new instruction cannot race ahead of a slow stop even when no unlock is required", async () => {
+  let cancelFinished = false;
+  const hooks = {
+    stop: async () => { await sleep(150); cancelFinished = true; },
+    plan_submit: () => cancelFinished ? undefined : { ok: false, error_code: "OVERTOOK_STOP" },
+  };
+  await withBridge({ hooks }, {}, async (bridge, mock) => {
+    const stopped = bridge.tool("stop", "stop");
+    const next = bridge.tool("fresh", "plan_submit", submit({ wait_s: 2 }));
+    assert.equal((await stopped).payload.stopped, true);
+    assert.equal((await next).payload.status, "completed");
+    assert.equal(mock.count("plan_submit"), 1);
+    assert.equal(mock.count("resume"), 0);
   });
 });

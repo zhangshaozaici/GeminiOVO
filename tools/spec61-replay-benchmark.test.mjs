@@ -138,8 +138,8 @@ test("spec61 replay chains all capabilities with alternating cold/warm controls 
   assert.equal(chain.stop_answered_during_wait, true);
   assert.equal(chain.late_delivery_updated_same_job, true);
   assert.equal(chain.late_delivery_received, 3);
-  assert.equal(chain.restart_kept_stop_lock, true);
-  assert.equal(chain.restart_rejected_plan_submit, true);
+  assert.equal(chain.restart_only_has_new_job, true);
+  assert.equal(chain.restart_accepted_plan_submit, true);
   assert.equal(chain.recorder_mcp_source, "server_separated");
   assert.equal(chain.recorder_host_tokens_unmeasured, true);
   assert.equal(chain.aligned_usage_tokens_unmeasured, true);

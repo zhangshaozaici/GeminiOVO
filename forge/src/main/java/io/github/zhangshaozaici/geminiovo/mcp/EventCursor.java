@@ -34,7 +34,6 @@ public final class EventCursor {
         "late_evidence",
         "protection_changed",
         "owner_nearby",
-        "stop_unlocked",
         "delivery_updated"
     );
 

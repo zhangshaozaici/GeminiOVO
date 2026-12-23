@@ -77,9 +77,7 @@ public final class CompanionStore extends SavedData {
     private String companionName;
     private boolean companionEverSpawned;
     private boolean companionWasPresentOnShutdown;
-    private boolean stopped = false;
     private long stopGeneration = 0L;
-    private String stopReason = "";
     private final Set<AccessPolicy.DimensionPos> privateChests = new LinkedHashSet<>();
     private final List<AccessPolicy.ProtectionZone> zones = new ArrayList<>();
     private final List<StoppedTodoRecord> stoppedTodos = new ArrayList<>();
@@ -128,9 +126,7 @@ public final class CompanionStore extends SavedData {
         }
         store.companionEverSpawned = tag.getBoolean("companionEverSpawned");
         store.companionWasPresentOnShutdown = tag.getBoolean("companionWasPresentOnShutdown");
-        store.stopped = tag.getBoolean("stopped");
         store.stopGeneration = tag.getLong("stopGeneration");
-        store.stopReason = tag.contains("stopReason", Tag.TAG_STRING) ? tag.getString("stopReason") : "";
 
         if (tag.contains("privateChests", Tag.TAG_LIST)) {
             ListTag chestList = tag.getList("privateChests", Tag.TAG_COMPOUND);
@@ -264,9 +260,10 @@ public final class CompanionStore extends SavedData {
         tag.putString("companionName", companionName);
         tag.putBoolean("companionEverSpawned", companionEverSpawned);
         tag.putBoolean("companionWasPresentOnShutdown", companionWasPresentOnShutdown);
-        tag.putBoolean("stopped", stopped);
+        // Discard legacy v5 latches, including when the caller reuses its input tag.
+        tag.remove("stopped");
+        tag.remove("stopReason");
         tag.putLong("stopGeneration", stopGeneration);
-        tag.putString("stopReason", stopReason != null ? stopReason : "");
 
         ListTag chestList = new ListTag();
         for (AccessPolicy.DimensionPos dp : privateChests) {
@@ -341,9 +338,7 @@ public final class CompanionStore extends SavedData {
 
     public int getLoadedSchemaVersion() { return loadedSchemaVersion; }
     public boolean isWriteBlockedByUnknownSchema() { return writeBlockedByUnknownSchema; }
-    public boolean isStopped() { return stopped; }
     public long getStopGeneration() { return stopGeneration; }
-    public String getStopReason() { return stopReason; }
     public List<StoppedTodoRecord> listStoppedTodos() { return List.copyOf(stoppedTodos); }
     public String getWorldId() { return worldId; }
     public UUID getCompanionUuid() { return companionUuid; }
@@ -352,19 +347,11 @@ public final class CompanionStore extends SavedData {
     public boolean wasCompanionPresentOnShutdown() { return companionWasPresentOnShutdown; }
     public List<EnvironmentMemoryRecord> listEnvironmentMemories() { return List.copyOf(environmentMemories); }
 
-    public boolean setStopState(boolean stopped, long stopGeneration, @Nullable String stopReason, List<StoppedTodoRecord> todos) {
+    public boolean setStopHistory(long stopGeneration, List<StoppedTodoRecord> todos) {
         if (writeBlockedByUnknownSchema) return false;
-        String nextReason = stopReason != null ? stopReason : "";
         List<StoppedTodoRecord> nextTodos = todos == null ? List.of() : List.copyOf(todos);
-        if (this.stopped == stopped
-            && this.stopGeneration == stopGeneration
-            && this.stopReason.equals(nextReason)
-            && this.stoppedTodos.equals(nextTodos)) {
-            return false;
-        }
-        this.stopped = stopped;
+        if (this.stopGeneration == stopGeneration && this.stoppedTodos.equals(nextTodos)) return false;
         this.stopGeneration = stopGeneration;
-        this.stopReason = nextReason;
         this.stoppedTodos.clear();
         this.stoppedTodos.addAll(nextTodos);
         setDirty();

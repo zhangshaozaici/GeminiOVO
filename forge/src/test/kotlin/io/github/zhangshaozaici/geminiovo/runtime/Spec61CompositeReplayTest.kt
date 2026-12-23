@@ -609,7 +609,7 @@ class Spec61CompositeReplayTest {
         rpc.getAsJsonObject("result").getAsJsonObject("structuredContent")
 
     @Test
-    fun `full Spec 61 chained replay covers #62 through #69 with live bridge, recorder, delivery, stop, and restart lock`() {
+    fun `full Spec 61 chained replay covers #62 through #69 with live bridge, recorder, delivery, stop, and unlocked restart`() {
         val canaryOwner = "CanaryOwnerReplay70"
         val canaryChat = "canary replay private chat 70"
         val ownerUuid = UUID.randomUUID()
@@ -1243,27 +1243,27 @@ class Spec61CompositeReplayTest {
             assertFalse(combinedRecText.contains(canaryOwner))
             assertFalse(combinedRecText.contains(canaryChat))
 
-            // Restart simulation via real CompanionStore NBT round-trip preserving stop-lock
+            // A legacy lock is ignored, but stopped history and pending receipts survive the NBT round trip.
             val savedStore = CompanionStore()
-            savedStore.setStopState(mcpControl.isStopped, mcpControl.stopGeneration, mcpControl.stopReason, mcpControl.exportStoppedTodos())
-            val tag = savedStore.save(CompoundTag())
+            savedStore.setStopHistory(mcpControl.stopGeneration, mcpControl.exportStoppedTodos())
+            val tag = savedStore.save(CompoundTag()).apply { putBoolean("stopped", true) }
             val reloadedStore = CompanionStore.load(tag)
-            assertTrue(ServerRuntime.shouldKeepStoppedOnStartup(reloadedStore.isStopped))
+            assertFalse(reloadedStore.save(CompoundTag()).contains("stopped"))
             val restartedControl = ActionControl(
                 OwnerRegistry(HomePaths(homeDir)), policy, OperationJournal(), ActionExecutor(policy, OperationJournal())
             ) { _, _ -> }
-            restartedControl.restorePersistedState(
-                reloadedStore.isStopped, reloadedStore.stopGeneration, reloadedStore.stopReason, reloadedStore.listStoppedTodos()
+            restartedControl.restoreHistory(reloadedStore.stopGeneration, reloadedStore.listStoppedTodos())
+            assertFalse(restartedControl.isStopped)
+            assertNull(restartedControl.activeJobId)
+            assertEquals(mcpControl.exportStoppedTodos(), restartedControl.exportStoppedTodos())
+            val fresh = restartedControl.submitPlan(
+                "w-replay", "req-after-restart", "new", PlanBudgetDto.defaults(),
+                parseSteps("""{"id":"x","type":"say","text":"new"}"""), true
             )
-            assertTrue(restartedControl.isStopped)
-            val rejectedAfterRestart = restartedControl.submitPlan(
-                "w-replay", "req-after-restart", "nope", PlanBudgetDto.defaults(),
-                parseSteps("""{"id":"x","type":"say","text":"blocked"}"""), true
-            )
-            assertFalse(rejectedAfterRestart.ok())
-            // Non-owner cannot unlock; bound owner in game can unlock
-            assertFalse(restartedControl.unlockByBoundOwnerInGame(UUID.randomUUID(), "chat", currentTick).ok())
-            assertTrue(restartedControl.unlockByBoundOwnerInGame(ownerUuid, "command", currentTick).ok())
+            assertTrue(fresh.ok(), fresh.errorCode())
+            assertEquals(fresh.jobId(), restartedControl.activeJobId)
+            assertNull(restartedControl.triggerStopByOwner(UUID.randomUUID(), "chat", currentTick, null))
+            assertNotNull(restartedControl.triggerStopByOwner(ownerUuid, "command", currentTick, null))
             assertFalse(restartedControl.isStopped)
 
             println(

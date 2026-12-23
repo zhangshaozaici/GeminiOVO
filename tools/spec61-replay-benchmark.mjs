@@ -52,7 +52,6 @@ class MockForgeMcp {
     this.instanceId = opts.instanceId || "inst-spec61";
     this.worldId = opts.worldId || "world-spec61";
     this.completeAfterMs = Number.isFinite(opts.completeAfterMs) ? opts.completeAfterMs : 320;
-    this.stoppedLock = Boolean(opts.stoppedLock);
     this.ownerName = opts.ownerName || "offline_owner";
     this.chatText = opts.chatText || "offline_chat";
 
@@ -141,7 +140,7 @@ class MockForgeMcp {
     return {
       world_id: this.worldId,
       tick: this.tick,
-      stopped: this.stoppedLock,
+      stopped: false,
       owner_name: this.ownerName,
       recent_chat: this.chatText,
       plan_rev: job?.plan_rev ?? 0,
@@ -277,9 +276,6 @@ class MockForgeMcp {
 
     switch (name) {
       case "plan_submit": {
-        if (this.stoppedLock) {
-          return { ok: false, error_code: "STOP_LOCKED", message: "Stop lock active across restart" };
-        }
         const waitS = args.wait_s;
         if (waitS !== undefined && (typeof waitS !== "number" || !Number.isFinite(waitS) || waitS < 0 || waitS > 45)) {
           return { ok: false, error_code: "INVALID_PARAMS", message: "wait_s must be a number from 0 to 45" };
@@ -368,13 +364,12 @@ class MockForgeMcp {
           ok: true,
           owner_bound: true,
           companion_present: true,
-          stopped: this.stoppedLock,
+          stopped: false,
           active_job_id: [...this.jobs.entries()].find(([, j]) => j.status === "running")?.[0] ?? null,
           metrics: this.buildMetrics(),
         };
       case "stop": {
         const t0 = performance.now();
-        this.stoppedLock = true;
         for (const [id, job] of this.jobs) {
           if (job.status === "running") {
             job.status = "stopped";
@@ -462,23 +457,56 @@ class MockForgeMcp {
   }
 }
 
+async function waitForExit(child) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise((resolve, reject) => {
+    let timedOut = false;
+    const timeout = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, 15000);
+    child.once("exit", () => {
+      clearTimeout(timeout);
+      if (timedOut) reject(new Error("child_shutdown_timeout"));
+      else resolve();
+    });
+  });
+}
+
 async function startBridge(homeDir, env = {}) {
   const child = spawn(process.execPath, [bridgePath], {
     env: { ...process.env, GEMINI_OVO_FORGE_HOME: homeDir, GEMINI_OVO_BRIDGE_INLINE_WAIT: "", ...env },
     stdio: ["pipe", "pipe", "pipe"],
   });
   const pending = new Map();
+  const failPending = () => {
+    for (const waiter of pending.values()) waiter.reject(new Error("bridge_exited_before_reply"));
+    pending.clear();
+  };
+  child.once("exit", failPending);
+  child.once("error", failPending);
+  child.stdin.on("error", failPending);
+  child.stderr.resume();
   readline.createInterface({ input: child.stdout }).on("line", (line) => {
     const msg = JSON.parse(line);
-    pending.get(msg.id)?.(msg);
+    pending.get(msg.id)?.resolve(msg);
   });
-  const request = (id, method, params) => new Promise((resolve) => {
+  const request = (id, method, params) => new Promise((resolve, reject) => {
+    if (child.exitCode !== null || child.signalCode !== null) return reject(new Error("bridge_already_exited"));
     const sentAt = performance.now();
-    pending.set(id, (rpc) => resolve({
-      rpc,
-      payload: rpc.result?.structuredContent,
-      ms: Number((performance.now() - sentAt).toFixed(3)),
-    }));
+    const timeout = setTimeout(() => {
+      pending.delete(id);
+      child.kill("SIGKILL");
+      reject(new Error("bridge_response_timeout_" + id));
+    }, 15000);
+    pending.set(id, {
+      reject(error) { clearTimeout(timeout); reject(error); },
+      resolve(rpc) {
+        clearTimeout(timeout);
+        pending.delete(id);
+        resolve({ rpc, payload: rpc.result?.structuredContent, ms: Number((performance.now() - sentAt).toFixed(3)) });
+      },
+    });
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
   });
   await request("init", "initialize", {
@@ -491,7 +519,7 @@ async function startBridge(homeDir, env = {}) {
     tool: (id, name, args = {}) => request(id, "tools/call", { name, arguments: args }),
     async close() {
       child.stdin.end();
-      await new Promise((r) => (child.exitCode !== null ? r() : child.once("exit", r)));
+      await waitForExit(child);
     },
   };
 }
@@ -657,7 +685,7 @@ async function runSingleVariant(variant, opts) {
       const qDeadline = Date.now() + 2500;
       while (Date.now() < qDeadline && mock.planQueryCount < 1) await sleep(40);
       fs.rmSync(path.join(homeDir, "runtime-endpoint.json"), { force: true });
-      await new Promise((r) => (recorder.exitCode !== null ? r() : recorder.once("exit", r)));
+      await waitForExit(recorder);
       const summaryFile = await waitForFile(outDir, ".summary.json");
       recorderSummary = JSON.parse(fs.readFileSync(summaryFile, "utf8"));
       recorder = null;
@@ -683,7 +711,10 @@ async function runSingleVariant(variant, opts) {
       recorder_summary: recorderSummary,
     };
   } finally {
-    if (recorder && recorder.exitCode === null) recorder.kill("SIGKILL");
+    if (recorder && recorder.exitCode === null) {
+      recorder.kill("SIGKILL");
+      await waitForExit(recorder);
+    }
     if (bridge) await bridge.close();
     await mock.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -756,7 +787,7 @@ async function runCombinedChainVerification(opts) {
     // Allow recorder to capture late delivery & stop receipts
     await sleep(900);
     fs.rmSync(path.join(homeDir, "runtime-endpoint.json"), { force: true });
-    await new Promise((r) => (recorder.exitCode !== null ? r() : recorder.once("exit", r)));
+    await waitForExit(recorder);
     const summaryPath = await waitForFile(outDir, ".summary.json");
     const summary = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
     const ndjsonRaw = fs.readFileSync(path.join(outDir, summary.ndjson_file), "utf8");
@@ -777,8 +808,8 @@ async function runCombinedChainVerification(opts) {
       && !combinedRecText.includes(opts.canaryOwner)
       && !combinedRecText.includes(opts.canaryChat);
 
-    // 5. Restart preserving stop-lock rejects plan_submit with STOP_LOCKED
-    restarted = new MockForgeMcp({ token: opts.canaryToken, stoppedLock: true });
+    // 5. A fresh instance admits a new request without recovering previous jobs
+    restarted = new MockForgeMcp({ token: opts.canaryToken });
     await restarted.start();
     const restartedRes = await fetch(restarted.url, {
       method: "POST",
@@ -791,7 +822,7 @@ async function runCombinedChainVerification(opts) {
       }),
     });
     const sid = restartedRes.headers.get("mcp-session-id");
-    const lockedSubmit = await fetch(restarted.url, {
+    const freshSubmit = await fetch(restarted.url, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${opts.canaryToken}`, "MCP-Session-Id": sid },
       body: JSON.stringify({
@@ -801,8 +832,8 @@ async function runCombinedChainVerification(opts) {
         params: { name: "plan_submit", arguments: { request_id: "after-restart", steps: [{ id: "s1", type: "say", text: "nope" }] } },
       }),
     });
-    const lockedBody = await lockedSubmit.json();
-    const lockedPayload = lockedBody?.result?.structuredContent;
+    const freshBody = await freshSubmit.json();
+    const freshPayload = freshBody?.result?.structuredContent;
 
     return {
       observer_write_blocked_403: observerWriteBlocked,
@@ -810,8 +841,8 @@ async function runCombinedChainVerification(opts) {
       stop_answered_during_wait: stopDuringWaitOk,
       late_delivery_updated_same_job: summary.total_delivered === deliveredAfterLate && deliveredAfterLate === 3,
       late_delivery_received: summary.total_delivered,
-      restart_kept_stop_lock: restarted.stoppedLock === true,
-      restart_rejected_plan_submit: lockedPayload?.ok === false && lockedPayload?.error_code === "STOP_LOCKED",
+      restart_only_has_new_job: restarted.jobs.size === 1 && restarted.jobs.has(freshPayload?.job_id),
+      restart_accepted_plan_submit: freshPayload?.ok === true && restarted.planSubmitCount === 1,
       recorder_mcp_source: summary.mcp_roundtrip_source,
       recorder_host_tokens_unmeasured: summary.token_input === "unmeasured"
         && summary.token_output === "unmeasured"
@@ -822,7 +853,10 @@ async function runCombinedChainVerification(opts) {
       last_summary_for_alignment: summary,
     };
   } finally {
-    if (recorder && recorder.exitCode === null) recorder.kill("SIGKILL");
+    if (recorder && recorder.exitCode === null) {
+      recorder.kill("SIGKILL");
+      await waitForExit(recorder);
+    }
     if (bridge) await bridge.close();
     await mock.close();
     if (restarted) await restarted.close();

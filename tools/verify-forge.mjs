@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // One run owns one disposable server, home, writer and lifecycle. No user endpoint fallback.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -45,16 +45,23 @@ async function call(name, args = {}) {
   if (!body.ok) throw Error(name + " rejected " + String(body.error_code).replace(/[^A-Z_]/g, ""));
   return body;
 }
-async function launch() {
+async function seed() {
   await mkdir(home);
   await writeFile(path.join(dir, "eula.txt"), "eula=true\n");
   await writeFile(path.join(dir, "server.properties"),
     "server-ip=127.0.0.1\nserver-port=0\nlevel-type=minecraft\\:flat\nlevel-seed=1234\ndifficulty=peaceful\nspawn-protection=0\nview-distance=3\nsimulation-distance=3\nenable-rcon=false\n");
   await writeFile(path.join(home, "binding.json"), JSON.stringify({ owner_uuid: randomUUID(), owner_name: "TestHost" }));
+}
+
+async function launch() {
+  endpoint = session = undefined;
+  closed = false;
+  exit = undefined;
+  lastError = "";
   const win = process.platform === "win32";
   const flags = ["--console=plain", "--no-daemon", "-x", "downloadAssets", ...(process.argv.includes("--offline") ? ["--offline"] : []), "runServer"];
   child = spawn(win ? "cmd.exe" : "./gradlew", win ? ["/d", "/c", "gradlew.bat", ...flags] : flags, {
-    cwd: root, windowsHide: true, env: { ...process.env, GEMINI_OVO_VERIFY_DIR: dir, GEMINI_OVO_FORGE_HOME: home },
+    cwd: root, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_VERIFY_DIR: dir, GEMINI_OVO_FORGE_HOME: home },
   });
   child.stdin.on("error", () => {});
   ended = new Promise(resolve => {
@@ -76,7 +83,7 @@ async function launch() {
   }
   if (!endpoint) throw Error("Forge did not start " + (exit ?? "timeout") + " " + lastError);
 }
-async function doctor() {
+async function doctor(restarted = false) {
   check(!closed && endpoint.url === "http://127.0.0.1:" + endpoint.port + "/mcp" &&
     endpoint.forge_version === proof.forge && endpoint.mod_version === proof.mod, "isolated Forge endpoint and build");
   await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "verify-geminiovo", version: "1" } });
@@ -87,8 +94,8 @@ async function doctor() {
     status = await call("companion_status");
   }
   check(session && status.world_ready && status.instance_id === endpoint.instance_id &&
-    status.owner_bound && !status.companion_present && !status.stopped &&
-    ["observe", "plan_submit", "get_events", "stop"].every(t => tools.includes(t)), "authenticated clean world and tools");
+    status.owner_bound && !status.stopped && !status.active_job_id && (restarted || !status.companion_present) &&
+    ["observe", "plan_submit", "get_events", "stop"].every(t => tools.includes(t)), restarted ? "restart has no active task or stop lock" : "authenticated clean world and tools");
 }
 async function drive() {
   await call("companion_join");
@@ -170,6 +177,7 @@ async function drive() {
       steps: [{ id: "row", for_each_pos: { start: first, stride, count }, body_steps: [
         { type: "break_block" }, { type: "place_block", item_id: "minecraft:cobblestone", auto_equip: true }
       ] }] };
+    const before = (await call("companion_status", { include_metrics: true })).metrics.lookahead;
     const result = await call("plan_submit", args);
     const query = await call("plan_query", { request_id: args.request_id, detail: "summary" });
     console.log("Batch status", query.status, query.completed_steps, query.pause_reason ?? "");
@@ -179,6 +187,10 @@ async function drive() {
       (await scan("minecraft:cobblestone")) === count && await inventory() === 0,
       "one submission replaces three cells and consumes three blocks", { completed: query.completed_steps, requestBytes: Buffer.byteLength(JSON.stringify(args)),
         responseBytes: Buffer.byteLength(JSON.stringify(result)) });
+    const after = (await call("companion_status", { include_metrics: true })).metrics.lookahead;
+    check(after.wasted_path_expansions === before.wasted_path_expansions,
+      "no discarded speculative routes during replacement", { attempts: after.attempts - before.attempts,
+        hits: after.hits - before.hits, invalidations: after.invalidations - before.invalidations });
     const duplicate = await call("plan_submit", { ...args, wait_s: 0 });
     check(duplicate.deduplicated && duplicate.job_id === result.job_id && await scan("minecraft:cobblestone") === count,
       "same request returns original job without replay");
@@ -188,31 +200,73 @@ async function drive() {
     await call("stop");
     const state = await call("companion_status");
     const query = await call("plan_query", { job_id: plan.job_id, detail: "summary" });
-    check(state.stopped && query.status === "stopped", "stop locks running plan");
+    check(!state.stopped && !state.active_job_id && query.status === "stopped", "stop cancels work without locking");
+    const nextPlan = async id => call("plan_submit", { request_id: id, wait_s: 5,
+      steps: [{ id: "fresh", type: "look_at", pos: origin }] });
+    const fresh = await nextPlan("next");
+    check(fresh.status === "completed" && (await call("plan_query", { job_id: plan.job_id, detail: "summary" })).status === "stopped",
+      "new request completes immediately and old task stays stopped");
+    await call("stop");
+    const instance = endpoint.instance_id;
+    const world = endpoint.world_id;
+    await shutdown();
+    await rm(endpointFile, { force: true });
+    await launch();
+    await doctor(true);
+    check(instance !== endpoint.instance_id && world === endpoint.world_id, "same saved world in a new server process");
+    await call("companion_join");
+    check((await nextPlan("after-restart")).status === "completed", "fresh work runs after restart without resume");
   }
 }
-async function cleanup() {
+async function shutdown() {
+  let forced = false;
   if (child && !closed) {
     child.stdin.write("stop\n");
     await Promise.race([ended, sleep(40000, undefined, { ref: false })]);
+    if (!closed && child.pid) {
+      forced = true;
+      // This run exclusively owns the single-use Gradle process tree.
+      if (process.platform === "win32") {
+        spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+      } else {
+        process.kill(-child.pid, "SIGKILL");
+      }
+      await Promise.race([ended, sleep(10000, undefined, { ref: false })]);
+    }
     if (!closed) throw Error("Forge shutdown not confirmed");
   }
-  if (path.dirname(dir) !== tmpdir() || !path.basename(dir).startsWith("geminiovo-verify-")) throw Error("Unexpected scratch directory");
-  await rm(dir, { recursive: true, force: true, maxRetries: 4 });
   if (endpoint) {
     const alive = await fetch(endpoint.url, { signal: AbortSignal.timeout(1000) }).then(() => true, () => false);
-    check(!alive && exit === 0, "server stopped and scratch removed");
+    check(!alive && exit === 0 && !forced, "server stopped and MCP port released");
+  }
+}
+async function cleanup() {
+  try {
+    await shutdown();
+  } finally {
+    if (path.dirname(dir) !== tmpdir() || !path.basename(dir).startsWith("geminiovo-verify-")) throw Error("Unexpected scratch directory");
+    if (closed || !child) await rm(dir, { recursive: true, force: true, maxRetries: 4 });
   }
 }
 try {
+  await seed();
   await launch();
   await doctor();
   if (mode !== "doctor") await drive();
+  proof.passed = true;
+} catch (error) {
+  proof.passed = false;
+  throw error;
 } finally {
-  await cleanup();
+  try {
+    await cleanup();
+  } catch (error) {
+    proof.passed = false;
+    throw error;
+  } finally {
+    await mkdir(path.dirname(evidence), { recursive: true });
+    await writeFile(evidence, JSON.stringify(proof, null, 2) + "\n");
+    console.log(path.relative(root, evidence));
+  }
 }
-await mkdir(path.dirname(evidence), { recursive: true });
-await writeFile(evidence, JSON.stringify(proof, null, 2) + "\n");
-check(JSON.parse(await readFile(evidence, "utf8")).checks.length > 0, "proof survives cleanup");
-console.log(path.relative(root, evidence));
-
+check(JSON.parse(await readFile(evidence, "utf8")).passed === true, "proof survives cleanup");

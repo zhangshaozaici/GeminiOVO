@@ -261,7 +261,7 @@ class PlanRoundTripTest {
         assertEquals(1L, result["submit_cursor"])
         assertEquals("queued", result["status"])
         assertEquals(7L, call("""{"wait_s":0,"after":7,"report_cursor":true}""")["submit_cursor"])
-        val rejected = mapOf<String, Any>("ok" to false, "error_code" to "STOP_LOCKED")
+        val rejected = mapOf<String, Any>("ok" to false, "error_code" to "WORLD_NOT_READY")
         assertSame(rejected, call("""{"wait_s":0,"report_cursor":true}""") { rejected })
     }
 

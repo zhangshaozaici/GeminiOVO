@@ -60,7 +60,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Single authoritative execution controller bridging Kotlin PlanEngine and Java ActionExecutor.
- * Provides FIFO queueing, priority preemption, owner stop/resume lock, crash-safe stopped-todo
+ * Provides FIFO queueing, priority preemption, one-shot cancellation, crash-safe stopped-todo
  * persistence, per-job break/place budgets, request dedup, and lock-free off-thread job queries.
  */
 public final class ActionControl {
@@ -285,7 +285,6 @@ public final class ActionControl {
         public final String requestId;
         public final String payloadHash;
         public final long submittedAtMs;
-        public final long submittedStopGeneration;
         public final Map<String, Map<String, String>> confirmedStepOutputs = new LinkedHashMap<>();
         public long settledAtMs = -1L;
         public long stoppedAtTick = -1L;
@@ -307,22 +306,10 @@ public final class ActionControl {
         }
 
         public JobEntry(String jobId, String requestId, String payloadHash, long submittedAtMs, PlanState state) {
-            this(jobId, requestId, payloadHash, submittedAtMs, state, 0L);
-        }
-
-        public JobEntry(
-            String jobId,
-            String requestId,
-            String payloadHash,
-            long submittedAtMs,
-            PlanState state,
-            long submittedStopGeneration
-        ) {
             this.jobId = jobId;
             this.requestId = requestId;
             this.payloadHash = payloadHash;
             this.submittedAtMs = submittedAtMs;
-            this.submittedStopGeneration = submittedStopGeneration;
             this.state = state;
         }
     }
@@ -382,7 +369,6 @@ public final class ActionControl {
         List<String> inFlightOperations
     ) {}
 
-    public record ResumeOutcome(boolean ok, String errorCode, String message, boolean stopped) {}
 
     public record ModifyOutcome(
         boolean ok,
@@ -698,9 +684,9 @@ public final class ActionControl {
     @Nullable private String activeJobId = null;
 
     private record LocalReceiptVersion(JobReceiptView lastRef, long version) {}
-    private boolean stopped = false;
+    // Only true while unwinding the active input stack. This is never an admission or restart condition.
+    private boolean cancelling;
     private long stopGeneration = 0L;
-    private String stopReason = "";
     private long lastStopTick = -1L;
     private double lastStopLatencyMs = 0.0;
     private long lastStopLatencyTicks = 0L;
@@ -1038,9 +1024,8 @@ public final class ActionControl {
         publishJobSnapshot(entry);
     }
 
-    public synchronized boolean isStopped() { return stopped; }
+    public synchronized boolean isStopped() { return cancelling; }
     public synchronized long getStopGeneration() { return stopGeneration; }
-    public synchronized String getStopReason() { return stopReason; }
     public synchronized double getLastStopLatencyMs() { return lastStopLatencyMs; }
     public synchronized long getLastStopLatencyTicks() { return lastStopLatencyTicks; }
 
@@ -1119,16 +1104,12 @@ public final class ActionControl {
     public synchronized List<String> listQueuedJobIds() { return List.copyOf(queuedJobIds); }
     public synchronized List<String> listStoppedTodoJobIds() { return List.copyOf(stoppedTodoJobIds); }
 
-    public void restorePersistedState(
-        boolean stopped,
+    public void restoreHistory(
         long stopGeneration,
-        @Nullable String stopReason,
         List<CompanionStore.StoppedTodoRecord> todos
     ) {
         synchronized (this) {
-            this.stopped = stopped;
             this.stopGeneration = Math.max(0L, stopGeneration);
-            this.stopReason = stopReason == null ? "" : stopReason;
             this.activeJobId = null;
             this.queuedJobIds.clear();
             this.preemptedJobIds.clear();
@@ -1304,11 +1285,6 @@ public final class ActionControl {
                     dup.jobId(), requestId, true, dup.lastPlanRev(), dup.lastStatus());
             }
 
-            if (stopped) {
-                return new SubmitOutcome(false, "STOP_LOCKED",
-                    "Companion is stop-locked; bound owner must explicitly unlock in game first",
-                    null, requestId, false, 0, null);
-            }
             if (!companionPresent) {
                 return new SubmitOutcome(false, "WORLD_NOT_READY",
                     "Companion must be present and alive",
@@ -1322,7 +1298,7 @@ public final class ActionControl {
 
             String jobId = "job-" + sessionToken + "-" + jobSeq.getAndIncrement();
             PlanState initial = PlanState.createInitial(jobId, requestId, worldId, effectiveGoal, effectiveBudget, canonicalSteps);
-            JobEntry entry = new JobEntry(jobId, requestId, payloadHash, System.currentTimeMillis(), initial, this.stopGeneration);
+            JobEntry entry = new JobEntry(jobId, requestId, payloadHash, System.currentTimeMillis(), initial);
             jobsById.put(jobId, entry);
             jobsByRequestId.put(requestId, entry);
             dedupIndex.record(requestId, jobId, payloadHash, initial.getPlanRev(), initial.getStatus());
@@ -1450,10 +1426,6 @@ public final class ActionControl {
             if (entry == null) {
                 return new ModifyOutcome(false, "JOB_NOT_FOUND", "Unknown job_id: " + jobId, jobId, 0, 0);
             }
-            if (stopped) {
-                return new ModifyOutcome(false, "STOP_LOCKED", "Companion is stop-locked; cannot modify plan",
-                    jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
-            }
             entry.mcpRoundtrips++;
             if (entry.state.getPlanRev() != expectedRev) {
                 return new ModifyOutcome(false, "REV_CONFLICT", "Plan revision conflict",
@@ -1515,7 +1487,7 @@ public final class ActionControl {
             if (speakerUuid == null || !ownerRegistry.isBoundOwner(speakerUuid)) {
                 return null;
             }
-            outcome = triggerStopLocked(reason, currentTick, companion);
+            outcome = cancelPlans(reason, currentTick, companion);
         }
         notifyStateChanged();
         return outcome;
@@ -1524,53 +1496,56 @@ public final class ActionControl {
     public StopOutcome triggerStop(String reason, long currentTick, @Nullable CompanionPlayer companion) {
         StopOutcome outcome;
         synchronized (this) {
-            outcome = triggerStopLocked(reason, currentTick, companion);
+            outcome = cancelPlans(reason, currentTick, companion);
         }
         notifyStateChanged();
         return outcome;
     }
 
-    private StopOutcome triggerStopLocked(String reason, long currentTick, @Nullable CompanionPlayer companion) {
+    private StopOutcome cancelPlans(String reason, long currentTick, @Nullable CompanionPlayer companion) {
         long startNs = System.nanoTime();
         String stopText = reason != null && !reason.isBlank() ? reason : "Stopped by owner";
         this.lastServerTick = Math.max(this.lastServerTick, currentTick);
-        this.stopped = true;
         this.stopGeneration++;
-        this.stopReason = stopText;
         this.lastStopTick = currentTick;
         this.lastStopLatencyTicks = 0L;
 
-        cleanupStepTransition(TransitionKind.CANCEL_OR_INVALIDATE, companion);
         String invalidatedId = null;
+        cancelling = true;
+        try {
+            cleanupStepTransition(TransitionKind.CANCEL_OR_INVALIDATE, companion);
 
-        if (activeJobId != null) {
-            JobEntry entry = jobsById.get(activeJobId);
-            if (entry != null && !entry.state.getStatus().isTerminal()) {
-                invalidatedId = entry.jobId;
-                entry.state = entry.state.recordDecision(
-                    JobStatus.STOPPED, PauseReason.OWNER_STOPPED, stopText,
-                    entry.state.getStepIndex(), entry.state.getCompletedSteps(),
-                    entry.state.getExecutedActionCount(), entry.state.getTicksElapsed(),
-                    false, -1L, entry.state.getSteps(), entry.state.getLoopIterations(),
-                    "immediate_local_stop"
-                );
-                syncDedup(entry);
-                entry.settledAtMs = System.currentTimeMillis();
-                entry.stoppedAtTick = currentTick;
-                lastCompletedTaskDurationMs = Math.max(1L, entry.settledAtMs - entry.submittedAtMs);
-                if (!stoppedTodoJobIds.contains(entry.jobId)) {
-                    stoppedTodoJobIds.add(entry.jobId);
+            if (activeJobId != null) {
+                JobEntry entry = jobsById.get(activeJobId);
+                if (entry != null && !entry.state.getStatus().isTerminal()) {
+                    invalidatedId = entry.jobId;
+                    entry.state = entry.state.recordDecision(
+                        JobStatus.STOPPED, PauseReason.OWNER_STOPPED, stopText,
+                        entry.state.getStepIndex(), entry.state.getCompletedSteps(),
+                        entry.state.getExecutedActionCount(), entry.state.getTicksElapsed(),
+                        false, -1L, entry.state.getSteps(), entry.state.getLoopIterations(),
+                        "immediate_local_stop"
+                    );
+                    syncDedup(entry);
+                    entry.settledAtMs = System.currentTimeMillis();
+                    entry.stoppedAtTick = currentTick;
+                    lastCompletedTaskDurationMs = Math.max(1L, entry.settledAtMs - entry.submittedAtMs);
+                    if (!stoppedTodoJobIds.contains(entry.jobId)) {
+                        stoppedTodoJobIds.add(entry.jobId);
+                    }
+                    clearJobVolatileState(entry);
                 }
-                clearJobVolatileState(entry);
+                activeJobId = null;
             }
-            activeJobId = null;
+
+            drainQueueToStatus(preemptedJobIds, JobStatus.STOPPED, PauseReason.OWNER_STOPPED, stopText, currentTick, true);
+            drainQueueToStatus(queuedJobIds, JobStatus.STOPPED, PauseReason.OWNER_STOPPED, stopText, currentTick, true);
+
+            clearLastExecStatus();
+            clearLocalWatch();
+        } finally {
+            cancelling = false;
         }
-
-        drainQueueToStatus(preemptedJobIds, JobStatus.STOPPED, PauseReason.OWNER_STOPPED, stopText, currentTick, true);
-        drainQueueToStatus(queuedJobIds, JobStatus.STOPPED, PauseReason.OWNER_STOPPED, stopText, currentTick, true);
-
-        clearLastExecStatus();
-        clearLocalWatch();
         this.lastStopLatencyMs = Math.max(0.01, (System.nanoTime() - startNs) / 1_000_000.0);
 
         Map<String, Object> fields = new LinkedHashMap<>();
@@ -1583,39 +1558,6 @@ public final class ActionControl {
         eventPublisher.publish("plan_stopped", fields);
         evictTerminalJobsIfNeeded();
         return new StopOutcome(true, stopGeneration, currentTick, lastStopLatencyMs, invalidatedId, List.of());
-    }
-
-    public ResumeOutcome unlockByBoundOwnerInGame(@Nullable UUID speakerUuid, String source, long currentTick) {
-        ResumeOutcome outcome;
-        synchronized (this) {
-            if (speakerUuid == null || !ownerRegistry.isBoundOwner(speakerUuid)) {
-                return new ResumeOutcome(false, "UNAUTHORIZED",
-                    "Only the current bound owner in game can unlock stop", stopped);
-            }
-            this.stopped = false;
-            this.stopReason = "";
-            Map<String, Object> fields = new LinkedHashMap<>();
-            fields.put("source", source == null ? "owner_in_game" : source);
-            fields.put("stop_generation", stopGeneration);
-            fields.put("unlocked_at_tick", currentTick);
-            eventPublisher.publish("stop_unlocked", fields);
-            outcome = new ResumeOutcome(true, null, "unlocked_by_bound_owner_in_game", false);
-        }
-        notifyStateChanged();
-        return outcome;
-    }
-
-    public synchronized ResumeOutcome triggerResume(boolean ownerConfirmed, @Nullable String confirmationSource) {
-        if (!ownerConfirmed) {
-            return new ResumeOutcome(false, "UNAUTHORIZED",
-                "Stop lock can only be unlocked by the current bound owner in game ('继续' or /geminiovo resume)", stopped);
-        }
-        if (stopped) {
-            return new ResumeOutcome(false, "UNAUTHORIZED",
-                "MCP self-attested confirmation cannot unlock stop; current bound owner must confirm in game ('继续' or /geminiovo resume) after this stop",
-                true);
-        }
-        return new ResumeOutcome(true, null, "already_unlocked", false);
     }
 
     public void onCompanionDied(long currentTick, @Nullable CompanionPlayer companion) {
@@ -1722,7 +1664,7 @@ public final class ActionControl {
     }
 
     private boolean yieldIfRequested(JobEntry entry, @Nullable CompanionPlayer companion) {
-        if (stopped || preemptedJobIds.isEmpty()) return false;
+        if (cancelling || preemptedJobIds.isEmpty()) return false;
         JobEntry next = jobsById.get(preemptedJobIds.getFirst());
         if (next == null || !QUEUED_REASON_DEFERRED_PREEMPT.equals(next.queuedReason) || !canYield(companion)) return false;
         preemptedJobIds.removeFirst();
@@ -1731,7 +1673,7 @@ public final class ActionControl {
     }
 
     private boolean promoteNextEligibleJob() {
-        if (stopped || activeJobId != null) return false;
+        if (cancelling || activeJobId != null) return false;
         return promoteFirstFrom(preemptedJobIds) || promoteFirstFrom(queuedJobIds);
     }
 
@@ -1804,7 +1746,7 @@ public final class ActionControl {
             }
             boolean driverMode = companion == null && stepDriverForTest != null;
             if (activeJobId == null) {
-                if (!stopped && ((companion != null && companion.isAlive()) || driverMode)) {
+                if (!cancelling && ((companion != null && companion.isAlive()) || driverMode)) {
                     promoteNextEligibleJob();
                 }
                 if (activeJobId == null) {
@@ -1819,7 +1761,7 @@ public final class ActionControl {
                 return;
             }
 
-            if (!stopped && executor.hasActiveStep() && ((companion != null && companion.isAlive()) || driverMode)) {
+            if (!cancelling && executor.hasActiveStep() && ((companion != null && companion.isAlive()) || driverMode)) {
                 ActionExecutor.TickOutcome out = driverMode
                     ? stepDriverForTest.tick(entry.jobId, entry.state.getPlanRev(), activeStepOrNull(), currentTick)
                     : executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
@@ -1893,7 +1835,7 @@ public final class ActionControl {
                 PlanTickInput input = new PlanTickInput(
                     worldId,
                     currentTick,
-                    stopped,
+                    cancelling,
                     (companion != null && companion.isAlive()) || driverMode,
                     (companion != null && !companion.isRemoved()) || driverMode,
                     companion != null ? BlockPosDto.from(companion.blockPosition()) : null,
@@ -1939,7 +1881,7 @@ public final class ActionControl {
                 }
 
                 if (decision instanceof PlanDecision.IssueAction issue) {
-                    if ((companion != null || driverMode) && !stopped) {
+                    if ((companion != null || driverMode) && !cancelling) {
                         PlanStepDto nextStep = issue.getStep();
                         executor.startStep(entry.jobId, entry.state.getPlanRev(), nextStep, level, companion, currentTick);
                         ActionExecutor.TickOutcome firstTick = driverMode
@@ -1956,7 +1898,7 @@ public final class ActionControl {
                         nonBlockingStepsIssued++;
                         if (lastExecStatus == StepExecutionStatus.SUCCEEDED
                             && nonBlockingStepsIssued < maxNonBlockingSteps
-                            && !stopped) {
+                            && !cancelling) {
                             continue;
                         }
                     }
@@ -1975,7 +1917,7 @@ public final class ActionControl {
                             companion.releaseMountedSteering();
                         }
                     }
-                    if ("step_in_progress".equals(wt.getReason()) && (companion != null || driverMode) && !stopped && entry.state.getStepStarted()) {
+                    if ("step_in_progress".equals(wt.getReason()) && (companion != null || driverMode) && !cancelling && entry.state.getStepStarted()) {
                         int lookaheadIndex = entry.state.getStepIndex() + 1;
                         List<PlanStepDto> curSteps = entry.state.getSteps();
                         if (lookaheadIndex >= 0 && lookaheadIndex < curSteps.size()) {
@@ -1993,7 +1935,7 @@ public final class ActionControl {
                         }
                     }
                     if (PlanEngine.isChainableWait(wt)
-                        && !stopped
+                        && !cancelling
                         && !writeCompletedThisTick
                         && !executor.shouldDeferWorldWrite(currentTick)
                         && nonBlockingStepsIssued < maxNonBlockingSteps) {
@@ -2033,7 +1975,7 @@ public final class ActionControl {
                     publishJobSnapshot(entry);
                     eventPublisher.publish(eventType, ev);
 
-                    if (!stopped && !(decision instanceof PlanDecision.Stop) && !(decision instanceof PlanDecision.Invalidate)) {
+                    if (!cancelling && !(decision instanceof PlanDecision.Stop) && !(decision instanceof PlanDecision.Invalidate)) {
                         promoteNextEligibleJob();
                     }
                     evictTerminalJobsIfNeeded();

@@ -103,10 +103,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private static final List<String> NEGATED_STOP_PHRASES = List.of(
         "别停", "不停", "不要停", "不用停", "先别停", "别住手", "don't stop", "dont stop", "do not stop", "never stop"
     );
-    private static final Set<String> RESUME_PHRASES = Set.of(
-        "继续", "恢复", "继续吧", "resume", "continue"
-    );
-
     public static boolean isOwnerStopPhrase(@Nullable String text) {
         if (text == null) return false;
         String t = text.trim().toLowerCase(Locale.ROOT);
@@ -122,22 +118,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return false;
     }
 
-    public static boolean isOwnerResumePhrase(@Nullable String text) {
-        if (text == null) return false;
-        return RESUME_PHRASES.contains(text.trim().toLowerCase(Locale.ROOT));
-    }
-
-    public static boolean shouldKeepStoppedOnStartup(boolean persistedStopped) {
-        return persistedStopped;
-    }
-
-    public static boolean shouldFlushSynchronously(
-        boolean prevStopped,
-        long prevStopGen,
-        boolean curStopped,
-        long curStopGen
-    ) {
-        return prevStopped != curStopped || prevStopGen != curStopGen;
+    public static boolean shouldFlushSynchronously(long previousGeneration, long generation) {
+        return previousGeneration != generation;
     }
 
     private final MinecraftServer server;
@@ -233,7 +215,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private volatile boolean stateLoaded = false;
     private volatile Map<String, Object> cachedStatusSnapshot = Map.of();
     private volatile Map<String, Object> cachedBriefStateSnapshot = Map.of();
-    private boolean lastPersistedStopped = false;
     private long lastPersistedStopGen = 0L;
 
     private static final double IDLE_PICKUP_RADIUS = 3.0;
@@ -284,19 +265,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             actionExecutor,
             this::publishControlEvent
         );
-        boolean effectiveStopped = shouldKeepStoppedOnStartup(this.companionStore.isStopped());
-        long persistedStopGen = this.companionStore.getStopGeneration();
-        String effectiveStopReason = effectiveStopped ? this.companionStore.getStopReason() : "";
-        var persistedTodos = this.companionStore.listStoppedTodos();
-
-        this.actionControl.restorePersistedState(
-            effectiveStopped,
-            persistedStopGen,
-            effectiveStopReason,
-            persistedTodos
-        );
-        this.lastPersistedStopped = effectiveStopped;
-        this.lastPersistedStopGen = persistedStopGen;
+        this.lastPersistedStopGen = companionStore.getStopGeneration();
+        this.actionControl.restoreHistory(lastPersistedStopGen, companionStore.listStoppedTodos());
         this.actionControl.setEvidenceBus(this.evidenceBus);
         this.actionControl.setReceiptVersionSupplier(this.receiptVersionTracker::versionFor);
         this.actionControl.addStateChangeListener(this::persistDurableState);
@@ -370,21 +340,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 return;
             }
             persistTotalCalls++;
-            boolean curStopped = actionControl.isStopped();
             long curStopGen = actionControl.getStopGeneration();
-            boolean forceSyncFlush = shouldFlushSynchronously(
-                lastPersistedStopped, lastPersistedStopGen, curStopped, curStopGen
-            );
-
-            boolean anyChanged = companionStore.setStopState(
-                curStopped,
-                curStopGen,
-                actionControl.getStopReason(),
-                actionControl.exportStoppedTodos()
-            );
+            boolean forceSyncFlush = shouldFlushSynchronously(lastPersistedStopGen, curStopGen);
+            boolean anyChanged = companionStore.setStopHistory(curStopGen, actionControl.exportStoppedTodos());
             anyChanged |= companionStore.setEnvironmentMemories(environmentMemory.exportRecords());
 
-            lastPersistedStopped = curStopped;
             lastPersistedStopGen = curStopGen;
 
             if (!anyChanged && !companionStore.isDirty()) {
@@ -460,12 +420,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             companionLifecycle.onServerStopping();
             if (!companionStore.isWriteBlockedByUnknownSchema()) {
                 companionStore.syncProtectionsFrom(accessPolicy);
-                companionStore.setStopState(
-                    actionControl.isStopped(),
-                    actionControl.getStopGeneration(),
-                    actionControl.getStopReason(),
-                    actionControl.exportStoppedTodos()
-                );
+                companionStore.setStopHistory(actionControl.getStopGeneration(), actionControl.exportStoppedTodos());
                 companionStore.setEnvironmentMemories(environmentMemory.exportRecords());
                 companionStore.setDirty();
             }
@@ -845,7 +800,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (text == null) return;
         boolean trustedOwner = ownerRegistry.isBoundOwner(senderUuid);
 
-        // Bound owner stop/resume commands take effect immediately in Mod without waiting for model (ADR 0012)!
+        // Cancel active inputs before forwarding the bound owner’s stop message to the controller.
         if (trustedOwner && isOwnerStopPhrase(text)) {
             invokeStopSpeechCallback();
             CompanionPlayer comp = companionLifecycle.getCompanion();
@@ -854,10 +809,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 selfRescueController.tick(comp.serverLevel(), comp, accessPolicy, true, serverTickCount);
                 lastRescueKind = SelfRescueController.RescueKind.YIELDED_STOPPED;
             }
-            observationStore.invalidateSameTickReads();
-            publishStatusSnapshot();
-        } else if (trustedOwner && isOwnerResumePhrase(text)) {
-            actionControl.unlockByBoundOwnerInGame(senderUuid, "owner_chat", serverTickCount);
             observationStore.invalidateSameTickReads();
             publishStatusSnapshot();
         }
@@ -1075,7 +1026,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         );
     }
 
-    // --- LocalMcpEndpoint.ToolDispatcher (exact 12 generic tools from contract.json) ---
+    // --- LocalMcpEndpoint.ToolDispatcher ---
 
     @Override
     public List<Map<String, Object>> listToolDefinitions() {
@@ -1141,7 +1092,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("request_id", Map.of("type", "string")), List.of()),
             toolDef("companion_leave", "Save and disconnect the companion cleanly, releasing its chunk loading.",
                 Map.of("request_id", Map.of("type", "string")), List.of()),
-            toolDef("companion_status", "Read current companion survival state, binding, stop lock, Kotlin engine, and optional runtime metrics.",
+            toolDef("companion_status", "Read current companion survival state, binding, active jobs, Kotlin engine, and optional runtime metrics.",
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
             toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id.",
                 observeProps, List.of("scope")),
@@ -1168,13 +1119,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "expected_rev", Map.of("type", "integer"),
                     "tail_steps", stepArraySchema
                 ), List.of("job_id", "expected_rev", "tail_steps")),
-            toolDef("stop", "Immediately halt companion execution locally and release all autonomous inputs.",
+            toolDef("stop", "Cancel current and queued work and release inputs. Fresh plans can start immediately.",
                 Map.of("reason", Map.of("type", "string")), List.of()),
-            toolDef("resume", "Unlock stop lock only with explicit bound-owner confirmation; never resurrects invalidated plans.",
-                Map.of(
-                    "owner_confirmed", Map.of("type", "boolean"),
-                    "confirmation_source", Map.of("type", "string")
-                ), List.of("owner_confirmed")),
             toolDef("get_events", "Read or long-poll companion events using a monotonic cursor. Use wait_mode='attention', summary=true, and brief_state=true for compact wakeups (not with full_state). Pass job_id to ignore unrelated plan settlements as wake triggers.",
                 Map.of(
                     "after", Map.of("type", "integer"),
@@ -1287,7 +1233,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     || "companion_join".equals(toolName)
                     || "companion_leave".equals(toolName)
                     || "say".equals(toolName)
-                    || "resume".equals(toolName)
                     || isProtectionWrite;
                 boolean isSchemaBlockedMutating = "plan_submit".equals(toolName)
                     || "plan_modify".equals(toolName)
@@ -1313,7 +1258,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     case "plan_query" -> handlePlanQuery(args);
                     case "plan_modify" -> handlePlanModify(args);
                     case "stop" -> handleStop(args);
-                    case "resume" -> handleResume(args);
                     case "say" -> handleSay(args);
                     case "protection" -> handleProtection(args);
                     default -> error("INVALID_PARAMS", "Unknown MCP tool: " + toolName);
@@ -1347,13 +1291,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("position", posToMap(res.position()));
         out.put("world_id", worldId);
         out.put("inventory_summary", itemsToMaps(res.inventorySummary()));
-        boolean isStopped = actionControl.isStopped();
-        out.put("stopped", isStopped);
-        if (isStopped) {
-            out.put("stop_reason", actionControl.getStopReason());
-            out.put("stop_warning", "Companion is currently stop-locked (" + actionControl.getStopReason()
-                + "). Bound owner must say '继续' or run /geminiovo resume in game to unlock.");
-        }
+        out.put("stopped", actionControl.isStopped());
         publishStatusSnapshot();
         return out;
     }
@@ -2466,7 +2404,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private static String deriveSummaryNextAction(ActionControl.JobQuerySnapshot snap, boolean hasUnresolved) {
         return switch (snap.status()) {
-            case STOPPED -> "await_owner_resume";
+            case STOPPED -> "submit_new_plan";
             case COMPLETED -> "report_result";
             case FAILED, INVALIDATED -> "inspect_error";
             case BLOCKED -> "resolve_blocker";
@@ -2577,19 +2515,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("invalidated_job_id", res.invalidatedJobId());
         out.put("in_flight_operations", res.inFlightOperations());
         return out;
-    }
-
-    private Map<String, Object> handleResume(JsonObject args) {
-        boolean ownerConfirmed = args.has("owner_confirmed") && !args.get("owner_confirmed").isJsonNull()
-            && args.get("owner_confirmed").getAsBoolean();
-        String source = args.has("confirmation_source") && !args.get("confirmation_source").isJsonNull()
-            ? args.get("confirmation_source").getAsString() : "";
-        ActionControl.ResumeOutcome res = actionControl.triggerResume(ownerConfirmed, source);
-        if (!res.ok()) {
-            return error(res.errorCode(), res.message());
-        }
-        publishStatusSnapshot();
-        return Map.of("ok", true, "stopped", res.stopped());
     }
 
     @Nullable

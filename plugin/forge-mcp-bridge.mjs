@@ -433,6 +433,9 @@ rl.on("line", (raw) => {
   if (stop) {
     const p = run();
     latestStopPromise = p;
+    // Stop bypasses earlier writes. Later writes wait for its acknowledgement so a delayed
+    // cancellation cannot wipe out a fresh plan. Read-only queries and long polls stay independent.
+    serial = Promise.all([serial, p]).then(() => {});
     for (const waiter of activePlanWaits) waiter.notifyStop(p);
   } else if (poll || readOnly) {
     void initialized.then(run);
