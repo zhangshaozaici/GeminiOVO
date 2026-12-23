@@ -58,7 +58,8 @@ jobs:
         run: |
           node --check tools/telemetry-recorder.mjs
           node --check tools/host-usage-align.mjs
-          node --test tools/telemetry-recorder.test.mjs tools/host-usage-align.test.mjs
+          node --check tools/spec61-replay-benchmark.mjs
+          node --test tools/telemetry-recorder.test.mjs tools/host-usage-align.test.mjs tools/spec61-replay-benchmark.test.mjs
       - name: Run all core checks
         working-directory: forge
         run: ./gradlew --no-daemon --continue reviewGate check
