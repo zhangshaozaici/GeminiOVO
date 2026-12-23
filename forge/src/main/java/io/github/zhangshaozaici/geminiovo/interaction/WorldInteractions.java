@@ -977,7 +977,9 @@ public final class WorldInteractions {
         }
 
         if (changes.isEmpty() && !canFallbackToItemUse && result.consumesAction()) {
-            changes.add("consumed");
+            // Vanilla accepted the input. No observed change can be credited to a repeat loop.
+            return new ActionResult(Status.OK, "use_block accepted without a visible change at " + pos.key(),
+                check.beforeBlockId(), null);
         }
 
         boolean placedAtAdjacent = adjBefore != null && level.hasChunkAt(adjPos)

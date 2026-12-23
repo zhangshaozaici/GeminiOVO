@@ -21,6 +21,7 @@
 | 观测按请求范围读取，简版、完整菜单、动作说明及不同配方页不能共用错误缓存。 | `ServerRuntime.normalizeObserveQueryKey`、`ObservationCostTest` |
 | 提交后等待仅占用 HTTP 工作线程。拒收立即返回，超时保留原任务状态，其他任务收尾不抢醒本次等待。 | `ServerRuntime.dispatchPlanSubmit`、`EventCursor.pollForJob`、`PlanRoundTripTest` |
 | 走位、瞄准和两次写入之间可让出控制。已发出的操作先结算，恢复时沿用原步骤和已确认进度，提升任务不重发入队事件。 | `ActionExecutor.suspendForPreemption`、`ActionControl`、`PreemptionContinuityTest` |
+| 背包未变时，新确认的方块操作也算循环进展。仅接收按键、未知效果和同一条回执不能延长循环。 | `WorldInteractions.useBlockWithHit`、`PlanEngine.progressFingerprint`、`LoopContinuityTest` |
 | 连续采集跨刻保留扫描进度和瞄准目标。一次扫描必须能走到换位，换目标后不可沿用旧准星或计入已破坏。 | `HarvestSession.selectNextTarget`、`WorldInteractions.breakBlockTick`、`HarvestContinuityTest` |
 | 合成、熔炼与容器菜单优先走结构化槽位识别（兼容模组工作台与两阶段延迟结果如 FastWorkbench，以及无燃料槽的电力/FE 熔炉 `fuelSlot = -1`）。 | `CraftingAndSmelting`、`MenuTransfers`、`RecipeLookup` |
 | 所有容器打开必须走 4 参 `MenuTransfers.openContainer(level, companion, pos, menuTracker)`；外部菜单读写须校验当前窗口、代次与菜单对象。 | `ForgeArchitectureGuardTest`、`PacketEvidenceBus.matchesOpenMenu`、`McpAndObservationTest` |

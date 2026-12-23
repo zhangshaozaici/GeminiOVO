@@ -565,7 +565,9 @@ final class WorldActionHandler {
         }
         if (res.ok()) {
             exec.markWorldWrite(currentTick);
-            String opId = exec.recordOp("use_block", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
+            boolean changed = res.status() == WorldInteractions.Status.COMPLETED_ACTION;
+            String opId = exec.recordOp("use_block", changed ? EffectsState.CONFIRMED : EffectsState.NONE,
+                1, changed ? 1 : 0, res.detail(), currentTick);
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
         }
         String opId = exec.recordOp("use_block", EffectsState.NONE, 1, 0, res.detail(), currentTick);
