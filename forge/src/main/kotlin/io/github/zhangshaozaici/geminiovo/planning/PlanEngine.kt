@@ -516,7 +516,7 @@ object PlanEngine {
                 val canSkip = step.onFail == "skip"
                     && !input.stopped
                     && !input.companionInHazard
-                    && step.type !in setOf("branch", "loop", "wait")
+                    && ActionRegistry.isSkippableOnFail(step.type)
                 if (!canSkip) {
                     return failInFlightStep(state, step, nextTicks, input)
                 }

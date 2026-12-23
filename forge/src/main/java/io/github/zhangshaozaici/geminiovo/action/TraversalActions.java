@@ -3,6 +3,7 @@ package io.github.zhangshaozaici.geminiovo.action;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
+import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
 import net.minecraft.world.InteractionHand;
@@ -10,15 +11,85 @@ import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.*;
 
+import javax.annotation.Nullable;
+import java.util.HashMap;
+import java.util.Map;
+
 /** Only an active, authorized plan can turn a waypoint into a world or inventory write. */
-final class TraversalActions implements PathFollower.Output {
+public final class TraversalActions implements PathFollower.Output {
     private final ActionExecutor owner;
     private final boolean idle;
     private long lastScaffoldTick = Long.MIN_VALUE;
+    private String unknownStepKey = "";
+    private final Map<String, WorldInteractions.ActionResult> unknownTargets = new HashMap<>();
 
-    TraversalActions(ActionExecutor owner, boolean idle) {
+    public TraversalActions(ActionExecutor owner, boolean idle) {
         this.owner = owner;
         this.idle = idle;
+    }
+
+    private String currentStepKey() {
+        String jobId = owner.stepState.activeJobId != null ? owner.stepState.activeJobId : "";
+        String stepId = owner.stepState.activeStep != null ? owner.stepState.activeStep.id() : "";
+        return jobId + "|" + stepId + "|" + owner.stepState.stepDispatchedTick;
+    }
+
+    private void syncUnknownStepKey() {
+        String key = currentStepKey();
+        if (!key.equals(this.unknownStepKey)) {
+            this.unknownTargets.clear();
+            this.unknownStepKey = key;
+        }
+    }
+
+    private static String targetKey(PathFollower.Change kind, BlockPosDto pos) {
+        return kind.name() + "|" + pos.key();
+    }
+
+    @Nullable
+    public WorldInteractions.ActionResult getCachedUnknownResult(PathFollower.Change kind, BlockPosDto pos) {
+        syncUnknownStepKey();
+        return unknownTargets.get(targetKey(kind, pos));
+    }
+
+    public WorldInteractions.ActionResult recordTraversalOutcome(
+        PathFollower.Change kind,
+        BlockPosDto pos,
+        WorldInteractions.ActionResult res,
+        long tick
+    ) {
+        syncUnknownStepKey();
+        String key = targetKey(kind, pos);
+        WorldInteractions.ActionResult existing = unknownTargets.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        String opKind = switch (kind) {
+            case CLEAR -> "path_clear";
+            case SCAFFOLD -> "path_scaffold";
+            case DOOR -> "path_door";
+        };
+        WorldInteractions.EffectClassification eff = WorldInteractions.classifyActionEffect(res);
+        switch (eff.outcome()) {
+            case CONFIRMED_CHANGE, ACCEPTED_ONLY -> {
+                owner.markWorldWrite(tick);
+                owner.stepState.traversalMutatedThisStep = true;
+                owner.recordOp(opKind, eff.effectsState(), 1, eff.confirmedCount(), res.detail(), tick);
+            }
+            case UNKNOWN_EFFECT -> {
+                owner.markWorldWrite(tick);
+                owner.stepState.traversalMutatedThisStep = true;
+                if (kind == PathFollower.Change.CLEAR) {
+                    owner.recordBreakUsed(1);
+                } else if (kind == PathFollower.Change.SCAFFOLD) {
+                    owner.recordPlaceUsed(1);
+                }
+                owner.recordOp(opKind, eff.effectsState(), 1, eff.confirmedCount(), res.detail(), tick);
+                unknownTargets.put(key, res);
+            }
+            default -> { }
+        }
+        return res;
     }
 
     private boolean allowed(CompanionPlayer player) {
@@ -65,6 +136,10 @@ final class TraversalActions implements PathFollower.Output {
         var level = player.serverLevel();
         var pos = request.pos();
         var face = request.face();
+        WorldInteractions.ActionResult cachedUnknown = getCachedUnknownResult(request.kind(), pos);
+        if (cachedUnknown != null) {
+            return cachedUnknown;
+        }
         return switch (request.kind()) {
             case CLEAR -> {
                 int budget = Math.min(request.budget(), owner.remainingBreakBudgetSupplier.getAsInt());
@@ -73,13 +148,8 @@ final class TraversalActions implements PathFollower.Output {
                     yield denied("Path clearing not authorized");
                 }
                 WorldInteractions.BreakTickResult tickRes = owner.tickActiveBreak(level, player, pos, face, budget);
-                if (tickRes.status() == WorldInteractions.Status.COMPLETED_ACTION) {
-                    long tick = owner.getLastServerTick();
-                    owner.markWorldWrite(tick);
-                    owner.stepState.traversalMutatedThisStep = true;
-                    owner.recordOp("path_clear", EffectsState.CONFIRMED, 1, 1, tickRes.detail(), tick);
-                }
-                yield new WorldInteractions.ActionResult(tickRes.status(), tickRes.detail(), null, null);
+                WorldInteractions.ActionResult res = new WorldInteractions.ActionResult(tickRes.status(), tickRes.detail(), null, null);
+                yield recordTraversalOutcome(PathFollower.Change.CLEAR, pos, res, owner.getLastServerTick());
             }
             case SCAFFOLD -> {
                 int budget = Math.min(request.budget(), owner.remainingPlaceBudgetSupplier.getAsInt());
@@ -88,25 +158,13 @@ final class TraversalActions implements PathFollower.Output {
                 this.lastScaffoldTick = owner.getLastServerTick();
                 WorldInteractions.ActionResult res = WorldInteractions.placeBlock(level, player, owner.accessPolicy, pos, face, InteractionHand.MAIN_HAND,
                     budget, PacketEvidenceBus.itemIdOf(player.getMainHandItem()));
-                if (res.ok()) {
-                    long tick = owner.getLastServerTick();
-                    owner.markWorldWrite(tick);
-                    owner.stepState.traversalMutatedThisStep = true;
-                    owner.recordOp("path_scaffold", EffectsState.CONFIRMED, 1, 1, res.detail(), tick);
-                }
-                yield res;
+                yield recordTraversalOutcome(PathFollower.Change.SCAFFOLD, pos, res, owner.getLastServerTick());
             }
             case DOOR -> {
                 InteractionHand hand = WorldInteractions.mayPlaceOrModifyAdjacent(player.getMainHandItem())
                     ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
                 WorldInteractions.ActionResult res = WorldInteractions.useBlock(level, player, owner.accessPolicy, pos, face, hand, 0);
-                if (res.ok()) {
-                    long tick = owner.getLastServerTick();
-                    owner.markWorldWrite(tick);
-                    owner.stepState.traversalMutatedThisStep = true;
-                    owner.recordOp("path_door", EffectsState.CONFIRMED, 1, 1, res.detail(), tick);
-                }
-                yield res;
+                yield recordTraversalOutcome(PathFollower.Change.DOOR, pos, res, owner.getLastServerTick());
             }
         };
     }

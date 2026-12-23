@@ -50,6 +50,7 @@ public final class HarvestLoopPlanner {
     public static final String STOP_BLOCK_DISAPPEARED = "block_disappeared";
     public static final String STOP_MAX_RELOCATES = "max_relocates_per_target";
     public static final String STOP_MAX_NO_PROGRESS = "max_consecutive_no_progress";
+    public static final String STOP_UNKNOWN_EFFECT = "unknown_effect";
 
     private static final double SPEED_EPSILON = 1e-9;
 

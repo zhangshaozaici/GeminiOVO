@@ -95,4 +95,64 @@ class HarvestContinuityTest {
         assertEquals(LiveBlockDecision.STOP_BLOCK_DISAPPEARED,
             HarvestLoopPlanner.classifyLiveBlock(first.blockId(), "minecraft:air", false))
     }
+
+    @Test
+    fun `zero-yield partial completion unreachable tail and in-flight unknown preserve exact accounting`() {
+        // 1. Zero-yield: 0 matching blocks
+        val empty = HarvestSession.create(origin, 5, setOf("minecraft:stone"), "nearest", 4, emptyList())
+        val emptySum = empty.summary()
+        assertEquals(0, emptySum.matched())
+        assertEquals(0, emptySum.attempted())
+        assertEquals(0, emptySum.confirmed())
+        assertEquals(0, emptySum.remaining())
+        assertEquals(0, emptySum.breakBudgetOccupied())
+        assertNull(emptySum.stopReason())
+
+        // 2. Partial completion with unreachable tail (confirmed=1, failed=1, stopReason=max_relocates_per_target)
+        val t1 = BlockPosDto(1, 64, 0)
+        val t2 = BlockPosDto(2, 64, 0)
+        val partial = HarvestSession.create(
+            origin, 5, setOf("minecraft:stone"), "nearest", 4,
+            listOf(ScannedTarget(t1, "minecraft:stone"), ScannedTarget(t2, "minecraft:stone"))
+        )
+        assertTrue(partial.beginBreakAttempt(t1, "op-1", 3))
+        assertTrue(partial.recordOpConfirmed("op-1"))
+        partial.recordRelocationFailure(t2, "path_blocked")
+        partial.recordRelocationFailure(t2, "path_blocked")
+        val partialSum = partial.summary()
+        assertEquals(2, partialSum.matched())
+        assertEquals(1, partialSum.attempted())
+        assertEquals(1, partialSum.confirmed())
+        assertEquals(1, partialSum.failed())
+        assertEquals(0, partialSum.unresolved())
+        assertEquals(0, partialSum.remaining())
+        assertEquals(1, partialSum.breakBudgetOccupied())
+        assertEquals(HarvestLoopPlanner.STOP_MAX_RELOCATES, partialSum.stopReason())
+        assertEquals(2, 3 - partialSum.breakBudgetOccupied(), "Remaining break budget must be exact without double-charging")
+
+        // 3. In-flight unknown keeps budget occupied, records unresolved, and stops remaining targets cleanly
+        val t3 = BlockPosDto(3, 64, 0)
+        val unk = HarvestSession.create(
+            origin, 5, setOf("minecraft:stone"), "nearest", 4,
+            listOf(ScannedTarget(t1, "minecraft:stone"), ScannedTarget(t2, "minecraft:stone"), ScannedTarget(t3, "minecraft:stone"))
+        )
+        assertTrue(unk.beginBreakAttempt(t1, "u-1", 3))
+        assertTrue(unk.recordOpConfirmed("u-1"))
+        assertTrue(unk.beginBreakAttempt(t2, "u-2", 2))
+        assertTrue(unk.markOpUnresolved("u-2"))
+        // Duplicate unresolved/failed transition must not double-charge or drop unresolved
+        assertFalse(unk.markOpUnresolved("u-2"))
+        unk.markStopped(HarvestLoopPlanner.STOP_UNKNOWN_EFFECT)
+        val unkSum = unk.summary()
+        assertEquals(3, unkSum.matched())
+        assertEquals(2, unkSum.attempted())
+        assertEquals(1, unkSum.confirmed())
+        assertEquals(1, unkSum.unresolved())
+        assertEquals(1, unkSum.remaining())
+        assertEquals(0, unkSum.failed())
+        assertEquals(2, unkSum.breakBudgetOccupied())
+        assertEquals(HarvestLoopPlanner.STOP_UNKNOWN_EFFECT, unkSum.stopReason())
+        assertEquals(unkSum.matched(), unkSum.confirmed() + unkSum.skipped() + unkSum.unresolved() + unkSum.remaining() + unkSum.failed())
+        assertEquals(1, 3 - unkSum.breakBudgetOccupied(), "Remaining break budget must keep both confirmed and unresolved occupied")
+    }
 }

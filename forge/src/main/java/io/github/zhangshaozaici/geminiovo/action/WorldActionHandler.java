@@ -42,7 +42,7 @@ import java.util.UUID;
  * Handles synchronous world-interaction actions: break_block, place_block, use_block,
  * harvest_blocks, and collect_drops.
  */
-final class WorldActionHandler {
+public final class WorldActionHandler {
 
     private static final int MAX_AIM_WAIT_TICKS = 24;
 
@@ -238,12 +238,217 @@ final class WorldActionHandler {
         return StepExecutionStatus.IN_PROGRESS;
     }
 
-    static boolean canEmitCleanSkippableMiss(
+    public static boolean canEmitCleanSkippableMiss(
         boolean actionIssued,
         boolean traversalMutatedThisStep,
         boolean stopped
     ) {
         return !actionIssued && !traversalMutatedThisStep && !stopped;
+    }
+
+    public static boolean canEmitCleanSkippableMiss(
+        boolean actionIssued,
+        boolean traversalMutatedThisStep,
+        boolean stopped,
+        int remainingBreakBudget
+    ) {
+        return canEmitCleanSkippableMiss(actionIssued, traversalMutatedThisStep, stopped)
+            && remainingBreakBudget > 0;
+    }
+
+    public static TickOutcome settleBreakResult(
+        ActionExecutor exec,
+        @Nullable CompanionPlayer companion,
+        WorldInteractions.BreakTickResult res,
+        long currentTick
+    ) {
+        WorldInteractions.EffectClassification eff = WorldInteractions.classifyActionEffect(res);
+        return switch (eff.outcome()) {
+            case CONFIRMED_CHANGE -> {
+                exec.markWorldWrite(currentTick);
+                if (companion != null) {
+                    companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                }
+                exec.recordBreakUsed(1);
+                String opId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
+            }
+            case UNKNOWN_EFFECT -> {
+                exec.markWorldWrite(currentTick);
+                if (companion != null) {
+                    companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                }
+                exec.recordBreakUsed(1);
+                String opId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId));
+            }
+            case ACCEPTED_ONLY -> {
+                exec.markWorldWrite(currentTick);
+                if (companion != null) {
+                    companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                }
+                String opId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId));
+            }
+            default -> {
+                String opId = exec.recordOp("break_block", eff.effectsState(), 1, 0, res.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId));
+            }
+        };
+    }
+
+    public static TickOutcome settlePlaceResult(
+        ActionExecutor exec,
+        @Nullable CompanionPlayer companion,
+        WorldInteractions.ActionResult res,
+        long currentTick
+    ) {
+        WorldInteractions.EffectClassification eff = WorldInteractions.classifyActionEffect(res);
+        return switch (eff.outcome()) {
+            case CONFIRMED_CHANGE -> {
+                exec.markWorldWrite(currentTick);
+                if (companion != null) {
+                    companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                }
+                exec.recordPlaceUsed(1);
+                String opId = exec.recordOp("place_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
+            }
+            case UNKNOWN_EFFECT -> {
+                exec.markWorldWrite(currentTick);
+                if (companion != null) {
+                    companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                }
+                exec.recordPlaceUsed(1);
+                String opId = exec.recordOp("place_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId));
+            }
+            case ACCEPTED_ONLY -> {
+                exec.markWorldWrite(currentTick);
+                if (companion != null) {
+                    companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                }
+                String opId = exec.recordOp("place_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId));
+            }
+            default -> {
+                String opId = exec.recordOp("place_block", eff.effectsState(), 1, 0, res.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId));
+            }
+        };
+    }
+
+    public static TickOutcome settleUseBlockResult(
+        ActionExecutor exec,
+        @Nullable CompanionPlayer companion,
+        WorldInteractions.ActionResult res,
+        long currentTick
+    ) {
+        WorldInteractions.EffectClassification eff = WorldInteractions.classifyActionEffect(res);
+        return switch (eff.outcome()) {
+            case CONFIRMED_CHANGE, ACCEPTED_ONLY -> {
+                exec.markWorldWrite(currentTick);
+                if (companion != null) {
+                    companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                }
+                String opId = exec.recordOp("use_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
+            }
+            case UNKNOWN_EFFECT -> {
+                exec.markWorldWrite(currentTick);
+                if (companion != null) {
+                    companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                }
+                String opId = exec.recordOp("use_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId));
+            }
+            default -> {
+                String opId = exec.recordOp("use_block", eff.effectsState(), 1, 0, res.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId));
+            }
+        };
+    }
+
+    public static TickOutcome settleHarvestBreakResult(
+        ActionExecutor exec,
+        @Nullable CompanionPlayer companion,
+        HarvestLoopPlanner.HarvestSession session,
+        WorldInteractions.BreakTickResult res,
+        String trackingOpId,
+        long currentTick
+    ) {
+        WorldInteractions.EffectClassification eff = WorldInteractions.classifyActionEffect(res);
+        return switch (eff.outcome()) {
+            case CONFIRMED_CHANGE -> {
+                exec.markWorldWrite(currentTick);
+                if (companion != null) {
+                    companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                }
+                exec.recordBreakUsed(1);
+                String recordedOpId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                session.recordOpConfirmed(trackingOpId);
+                exec.lastHarvestSummary = session.summary();
+                yield new TickOutcome(StepExecutionStatus.IN_PROGRESS,
+                    ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary), recordedOpId);
+            }
+            case UNKNOWN_EFFECT -> {
+                exec.markWorldWrite(currentTick);
+                if (companion != null) {
+                    companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                }
+                exec.recordBreakUsed(1);
+                String recordedOpId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                session.markOpUnresolved(trackingOpId);
+                session.markStopped(HarvestLoopPlanner.STOP_UNKNOWN_EFFECT);
+                exec.lastHarvestSummary = session.summary();
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                    ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary), recordedOpId));
+            }
+            case ACCEPTED_ONLY -> {
+                exec.markWorldWrite(currentTick);
+                if (companion != null) {
+                    companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                }
+                String recordedOpId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                session.markOpFailed(trackingOpId, false);
+                exec.lastHarvestSummary = session.summary();
+                if (session.isStopped()) {
+                    yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                        ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary), recordedOpId));
+                }
+                yield new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), recordedOpId);
+            }
+            default -> {
+                String recordedOpId = exec.recordOp("break_block", eff.effectsState(), 1, 0, res.detail(), currentTick);
+                if (res.status() == WorldInteractions.Status.BUDGET_EXHAUSTED) {
+                    session.abortUnissuedOp(trackingOpId);
+                    exec.lastHarvestSummary = session.summary();
+                    yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.BUDGET_EXHAUSTED,
+                        ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary), recordedOpId));
+                }
+                if (res.status() == WorldInteractions.Status.PROTECTION_DENIED) {
+                    session.markOpFailed(trackingOpId, false);
+                    session.markStopped("protection_denied");
+                    exec.lastHarvestSummary = session.summary();
+                    yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
+                        ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary), recordedOpId));
+                }
+                if (res.status() == WorldInteractions.Status.ABORTED) {
+                    session.markOpFailed(trackingOpId, false);
+                    session.markStopped();
+                    exec.lastHarvestSummary = session.summary();
+                    yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                        ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary), recordedOpId));
+                }
+                session.markOpFailed(trackingOpId, false);
+                exec.lastHarvestSummary = session.summary();
+                if (session.isStopped()) {
+                    yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                        ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary), recordedOpId));
+                }
+                yield new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), recordedOpId);
+            }
+        };
     }
 
     TickOutcome executeBreakBlock(
@@ -296,8 +501,15 @@ final class WorldActionHandler {
                     if (eq != null) return eq;
                 }
             }
-            if (!skipIfAir && "skip".equals(step.onFail()) && level.getBlockState(pos.toBlockPos()).isAir()) {
-                if (canEmitCleanSkippableMiss(st.actionIssued, st.traversalMutatedThisStep, exec.isStoppedSupplier.getAsBoolean())) {
+            if (!skipIfAir && "skip".equals(step.onFail()) && ActionRegistry.isSkippableOnFail(step.type())
+                && level.getBlockState(pos.toBlockPos()).isAir()) {
+                int remainingBeforeSkip = exec.remainingBreakBudgetSupplier.getAsInt();
+                if (remainingBeforeSkip <= 0) {
+                    return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.BUDGET_EXHAUSTED,
+                        "break_budget exhausted before skipping missing target at " + pos.key()));
+                }
+                if (canEmitCleanSkippableMiss(st.actionIssued, st.traversalMutatedThisStep,
+                    exec.isStoppedSupplier.getAsBoolean(), remainingBeforeSkip)) {
                     return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SKIPPABLE_TARGET_MISS,
                         "Target block at " + pos.key() + " disappeared before break"));
                 }
@@ -356,15 +568,7 @@ final class WorldActionHandler {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail());
         }
         aimWaitTicks = 0;
-        if (res.status() != WorldInteractions.Status.COMPLETED_ACTION) {
-            exec.recordOp("break_block", EffectsState.NONE, 1, 0, res.detail(), currentTick);
-            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail()));
-        }
-        exec.markWorldWrite(currentTick);
-        companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
-        exec.recordBreakUsed(1);
-        String opId = exec.recordOp("break_block", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
-        return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
+        return settleBreakResult(exec, companion, res, currentTick);
     }
 
     TickOutcome executePlaceBlock(
@@ -476,15 +680,7 @@ final class WorldActionHandler {
         WorldInteractions.ActionResult res = WorldInteractions.placeBlockWithHit(
             level, companion, exec.accessPolicy, pos, face, hand, remainingBudget, step.itemId(), liveLook
         );
-        if (res.ok()) {
-            exec.markWorldWrite(currentTick);
-            companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
-            exec.recordPlaceUsed(1);
-            String opId = exec.recordOp("place_block", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
-        }
-        String opId = exec.recordOp("place_block", EffectsState.NONE, 1, 0, res.detail(), currentTick);
-        return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId));
+        return settlePlaceResult(exec, companion, res, currentTick);
     }
 
     TickOutcome executeUseBlock(
@@ -585,16 +781,7 @@ final class WorldActionHandler {
         if (res.placedSideEffect()) {
             exec.recordPlaceUsed(1);
         }
-        if (res.ok()) {
-            exec.markWorldWrite(currentTick);
-            companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
-            boolean changed = res.status() == WorldInteractions.Status.COMPLETED_ACTION;
-            String opId = exec.recordOp("use_block", changed ? EffectsState.CONFIRMED : EffectsState.NONE,
-                1, changed ? 1 : 0, res.detail(), currentTick);
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
-        }
-        String opId = exec.recordOp("use_block", EffectsState.NONE, 1, 0, res.detail(), currentTick);
-        return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId));
+        return settleUseBlockResult(exec, companion, res, currentTick);
     }
 
     TickOutcome executeHarvestBlocks(
@@ -682,14 +869,15 @@ final class WorldActionHandler {
             boolean sessionStopped = this.harvestSession.isStopped();
             int sessionMaxBlocks = this.harvestSession.maxBlocks();
             exec.lastHarvestSummary = curSummary;
-            if (!sessionStopped && (curSummary.confirmed() >= sessionMaxBlocks || curSummary.remaining() == 0)) {
+            if (!sessionStopped && curSummary.unresolved() == 0
+                && (curSummary.confirmed() >= sessionMaxBlocks || curSummary.remaining() == 0)) {
                 TickOutcome sweep = maybeStartHarvestDropSweep(level, companion, origin, step.radius(), currentTick);
                 if (sweep != null) return sweep;
             }
             String msg = ActionExecutor.formatHarvestSummary(curSummary);
-            StepExecutionStatus status = sessionStopped ? StepExecutionStatus.FAILED
+            StepExecutionStatus status = (sessionStopped || curSummary.unresolved() > 0) ? StepExecutionStatus.FAILED
                 : (curSummary.confirmed() >= sessionMaxBlocks || curSummary.remaining() == 0)
-                    ? StepExecutionStatus.SUCCEEDED
+                    ? ((curSummary.confirmed() == 0 && curSummary.failed() > 0) ? StepExecutionStatus.FAILED : StepExecutionStatus.SUCCEEDED)
                     : (remainingBreak <= 0 ? StepExecutionStatus.BUDGET_EXHAUSTED : StepExecutionStatus.SUCCEEDED);
             return exec.finishStep(companion, new TickOutcome(status, msg));
         }
@@ -708,11 +896,16 @@ final class WorldActionHandler {
         }
 
         if (selection.kind() == HarvestLoopPlanner.SelectionKind.DONE) {
+            HarvestLoopPlanner.HarvestSummary doneSummary = this.harvestSession.summary();
+            exec.lastHarvestSummary = doneSummary;
+            if (doneSummary.unresolved() > 0 || (doneSummary.confirmed() == 0 && doneSummary.failed() > 0)) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                    ActionExecutor.formatHarvestSummary(doneSummary)));
+            }
             TickOutcome sweep = maybeStartHarvestDropSweep(level, companion, origin, step.radius(), currentTick);
             if (sweep != null) return sweep;
-            exec.lastHarvestSummary = this.harvestSession.summary();
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED,
-                ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary)));
+                ActionExecutor.formatHarvestSummary(doneSummary)));
         }
         if (selection.kind() == HarvestLoopPlanner.SelectionKind.STOPPED) {
             exec.lastHarvestSummary = this.harvestSession.summary();
@@ -759,7 +952,12 @@ final class WorldActionHandler {
                 exec.lastHarvestSummary = this.harvestSession.summary();
                 if (this.harvestSession.isStopped()) {
                     var summary = exec.lastHarvestSummary;
-                    boolean zeroWriteMiss = summary.attempted() == 0 && summary.unresolved() == 0
+                    boolean zeroWriteMiss = canEmitCleanSkippableMiss(
+                            summary.attempted() > 0,
+                            st.traversalMutatedThisStep,
+                            exec.isStoppedSupplier.getAsBoolean(),
+                            exec.remainingBreakBudgetSupplier.getAsInt())
+                        && summary.unresolved() == 0
                         && HarvestLoopPlanner.STOP_MAX_NO_PROGRESS.equals(summary.stopReason());
                     return exec.finishStep(companion, new TickOutcome(
                         zeroWriteMiss ? StepExecutionStatus.SKIPPABLE_TARGET_MISS : StepExecutionStatus.FAILED,
@@ -1044,15 +1242,12 @@ final class WorldActionHandler {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), trackingOpId);
         }
         aimWaitTicks = 0;
-        if (res.status() == WorldInteractions.Status.COMPLETED_ACTION) {
-            exec.markWorldWrite(currentTick);
-            companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
-            exec.recordBreakUsed(1);
-            String recordedOpId = exec.recordOp("break_block", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
-            this.harvestSession.recordOpConfirmed(trackingOpId);
+        WorldInteractions.EffectClassification eff = WorldInteractions.classifyActionEffect(res);
+        TickOutcome settled = settleHarvestBreakResult(exec, companion, this.harvestSession, res, trackingOpId, currentTick);
+        clearHarvestInFlightBreakState();
+        if (eff.outcome() == WorldInteractions.EffectOutcome.CONFIRMED_CHANGE) {
             this.harvestPassMadeProgress = true;
             this.harvestPassVisited.clear();
-            clearHarvestInFlightBreakState();
             HarvestLoopPlanner.ScannedTarget next = this.harvestSession.peekNextPendingTarget(targetPos);
             if (next != null && level.hasChunkAt(next.pos().toBlockPos())) {
                 TargetReachPolicy.TickBudget budget = exec.tickBudget(currentTick);
@@ -1066,37 +1261,10 @@ final class WorldActionHandler {
                     }
                 }
             }
-            exec.lastHarvestSummary = this.harvestSession.summary();
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
-                "Broke " + targetPos.key() + "; " + ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary),
-                recordedOpId);
+                "Broke " + targetPos.key() + "; " + settled.detail(), settled.opId());
         }
-        exec.recordOp("break_block", EffectsState.NONE, 1, 0, res.detail(), currentTick);
-        if (res.status() == WorldInteractions.Status.BUDGET_EXHAUSTED) {
-            this.harvestSession.abortUnissuedOp(trackingOpId);
-            clearHarvestInFlightBreakState();
-            exec.lastHarvestSummary = this.harvestSession.summary();
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.BUDGET_EXHAUSTED,
-                ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary), trackingOpId));
-        }
-        if (res.status() == WorldInteractions.Status.PROTECTION_DENIED) {
-            this.harvestSession.markOpFailed(trackingOpId, false);
-            clearHarvestInFlightBreakState();
-            return stopHarvest(companion, "protection_denied", StepExecutionStatus.PROTECTION_DENIED, trackingOpId);
-        }
-        if (res.status() == WorldInteractions.Status.ABORTED) {
-            this.harvestSession.markOpFailed(trackingOpId, false);
-            clearHarvestInFlightBreakState();
-            return stopHarvest(companion, null, StepExecutionStatus.FAILED, trackingOpId);
-        }
-        this.harvestSession.markOpFailed(trackingOpId, false);
-        clearHarvestInFlightBreakState();
-        exec.lastHarvestSummary = this.harvestSession.summary();
-        if (this.harvestSession.isStopped()) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary), trackingOpId));
-        }
-        return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), trackingOpId);
+        return settled;
     }
 
     @Nullable
