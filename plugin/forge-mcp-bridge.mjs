@@ -329,7 +329,10 @@ async function waitForSplitPlan(ctx) {
         summary: true,
         brief_state: true,
       };
-      if (ctx.jobId) getEventsArgs.job_id = ctx.jobId;
+      if (ctx.jobId) {
+        getEventsArgs.job_id = ctx.jobId;
+        getEventsArgs.continuation = true;
+      }
       const pollMsg = {
         jsonrpc: "2.0",
         id: `bridge-wait-${++syntheticId}`,

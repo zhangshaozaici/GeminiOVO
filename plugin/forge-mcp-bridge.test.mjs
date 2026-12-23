@@ -242,6 +242,7 @@ test("prototype comparison: serialized wait vs separate wait vs split wait on a 
       const acc = await bridge.tool("submit", "plan_submit", submit({ wait_s: 0, after: 0 }));
       return bridge.tool("wait", "get_events", { after: 0, wait_s: 5, wait_mode: "attention", summary: true, brief_state: true, job_id: acc.payload.job_id });
     });
+    assert.equal(mock.count("get_events", (x) => x.continuation === true), 0, "user-initiated get_events must not set continuation");
     rows.push({ scenario: "B plan_submit(0) + get_events(wait_s)", order: bridge.order.join(">"), client_tool_calls: 5, http_tool_calls: mock.calls.length, round_trips_to_outcome: 2, say_ms: r.say.ms, modify_ms: r.modify.ms, observe_ms: r.observe.ms });
     return r;
   });
@@ -253,7 +254,7 @@ test("prototype comparison: serialized wait vs separate wait vs split wait on a 
     rows.push({ scenario: "C split wait inside bridge", order: bridge.order.join(">"), client_tool_calls: 4, http_tool_calls: mock.calls.length, round_trips_to_outcome: 1, say_ms: r.say.ms, modify_ms: r.modify.ms, observe_ms: r.observe.ms });
     assert.equal(mock.count("plan_submit"), 1);
     assert.equal(mock.count("plan_submit", (x) => x.wait_s === 0 && x.report_cursor === true), 1);
-    assert.equal(mock.count("get_events", (x) => x.job_id === "job-1" && x.wait_mode === "attention" && x.after === 0), 1);
+    assert.equal(mock.count("get_events", (x) => x.job_id === "job-1" && x.wait_mode === "attention" && x.after === 0 && x.continuation === true), 1);
     assert.equal(bridge.order.at(-1), "submit", "the merged submit result arrives after the interleaved calls");
     return r;
   });
@@ -361,6 +362,7 @@ test("a busy long poll is retried and resync_required is passed through", async 
     assert.equal(res.payload.status, "completed");
     assert.equal(res.payload.long_poll_busy, undefined);
     assert.equal(mock.count("get_events"), 2);
+    assert.equal(mock.count("get_events", (x) => x.continuation === true && x.job_id === "job-1"), 2);
   });
   const resync = {
     get_events: (args, req, mock) => ({ ok: true, cursor: mock.seq, events: [], resync_required: true, earliest_seq: 9, brief_state: mock.brief(args.job_id) }),

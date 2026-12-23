@@ -2,6 +2,7 @@ node_modules/
 .DS_Store
 *.log
 /logs/telemetry/
+/logs/*.log.gz
 .env
 .env.local
 /profiles.json

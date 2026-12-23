@@ -165,18 +165,28 @@ public final class EventCursor {
         return item;
     }
 
-    private boolean isWakeEventLocked(EventItem item) {
-        if (!isAttentionEvent(item)) {
+    public synchronized boolean isWakeEvent(@Nullable Map<String, Object> event) {
+        if (event == null || !(event.get("type") instanceof String type)) {
             return false;
         }
-        if ("delivery_updated".equals(item.type())) {
-            return !isMidJobPartialDeliveryLocked(item);
+        return isWakeEvent(type, event);
+    }
+
+    public synchronized boolean isWakeEvent(@Nullable String type, @Nullable Map<String, Object> fields) {
+        if (!isAttentionEvent(type, fields)) {
+            return false;
+        }
+        if ("delivery_updated".equals(type)) {
+            return !isMidJobPartialDeliveryLocked(fields);
         }
         return true;
     }
 
-    private boolean isMidJobPartialDeliveryLocked(EventItem item) {
-        Map<String, Object> fields = item.fields();
+    private boolean isWakeEventLocked(EventItem item) {
+        return isWakeEvent(item.type(), item.fields());
+    }
+
+    private boolean isMidJobPartialDeliveryLocked(@Nullable Map<String, Object> fields) {
         if (fields == null || fields.isEmpty()) {
             return false;
         }

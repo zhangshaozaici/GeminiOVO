@@ -105,6 +105,20 @@ test("spec61 replay chains all capabilities with alternating cold/warm controls 
   assert.equal(sepWarm.round_trips_to_outcome.median, 2);
   assert.equal(combWarm.round_trips_to_outcome.median, 1);
   assert.equal(combWarm.server_controller_http_calls.median, noRecWarm.server_controller_http_calls.median);
+  assert.equal(baseWarm.model_wakeups.median, 1);
+  assert.equal(sepWarm.model_wakeups.median, 2, "separate user get_events counts as a second wakeup on ServerRuntime");
+  assert.equal(noRecWarm.model_wakeups.median, 1, "split wait continuation matches inline plan_submit wakeup count");
+  assert.equal(combWarm.model_wakeups.median, 1);
+  assert.equal(baseWarm.server_split_wait_http_calls.median, 0);
+  assert.equal(sepWarm.server_split_wait_http_calls.median, 0);
+  assert.ok(noRecWarm.server_split_wait_http_calls.median >= 1);
+  assert.ok(combWarm.server_split_wait_http_calls.median >= 1);
+  assert.equal(baseWarm.server_controller_http_calls.median, 5);
+  assert.equal(sepWarm.server_controller_http_calls.median, 6);
+  assert.equal(noRecWarm.server_controller_http_calls.median, 5);
+  assert.equal(combWarm.server_controller_http_calls.median, 5);
+  assert.equal(combWarm.server_controller_http_requests.median,
+    combWarm.server_controller_http_calls.median + combWarm.server_split_wait_http_calls.median);
 
   assert.ok(combWarm.say_latency_ms.median < 180, `combined say must stay responsive (${combWarm.say_latency_ms.median}ms)`);
   assert.ok(combWarm.modify_latency_ms.median < 180, `combined modify must stay responsive (${combWarm.modify_latency_ms.median}ms)`);

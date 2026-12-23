@@ -63,6 +63,7 @@ class MockForgeMcp {
     this.timers = new Set();
     this.observerSessions = new Set();
     this.agentToolCalls = 0;
+    this.splitWaitContinuations = 0;
     this.recorderToolCalls = 0;
     this.observerWriteRejects = 0;
     this.modelWakeups = 0;
@@ -161,6 +162,8 @@ class MockForgeMcp {
       physics_advance_count: this.tick,
       model_wakeups: this.modelWakeups,
       mcp_roundtrips: this.agentToolCalls,
+      split_wait_http_calls: this.splitWaitContinuations,
+      controller_http_requests: this.agentToolCalls + this.splitWaitContinuations,
       recorder_mcp_calls: this.recorderToolCalls,
       total_mcp_calls: this.agentToolCalls + this.recorderToolCalls,
       last_tick_intent_owner: "plan",
@@ -256,7 +259,20 @@ class MockForgeMcp {
   }
 
   async dispatchTool(name, args, isObserver) {
+    let isContinuation = false;
+    if (name === "get_events" && args.continuation !== undefined && args.continuation !== null) {
+      if (typeof args.continuation !== "boolean") {
+        return { ok: false, error_code: "INVALID_PARAMS", message: "continuation must be a boolean" };
+      }
+      const wm = typeof args.wait_mode === "string" ? args.wait_mode : "immediate";
+      const validJobId = typeof args.job_id === "string" && args.job_id.trim().length > 0;
+      if (args.continuation === true && (wm.toLowerCase() !== "attention" || !validJobId)) {
+        return { ok: false, error_code: "INVALID_PARAMS", message: "continuation requires wait_mode='attention' and a non-empty job_id" };
+      }
+      isContinuation = args.continuation === true && !isObserver;
+    }
     if (isObserver) this.recorderToolCalls++;
+    else if (isContinuation) this.splitWaitContinuations++;
     else this.agentToolCalls++;
 
     switch (name) {
@@ -269,6 +285,7 @@ class MockForgeMcp {
           return { ok: false, error_code: "INVALID_PARAMS", message: "wait_s must be a number from 0 to 45" };
         }
         this.planSubmitCount++;
+        if (!isObserver) this.modelWakeups++;
         const startCursor = typeof args.after === "number" ? args.after : this.seq;
         const jobId = `job-${this.jobs.size + 1}`;
         const submittedAt = performance.now();
@@ -312,9 +329,6 @@ class MockForgeMcp {
           return args.report_cursor === true ? { ...accepted, submit_cursor: startCursor } : accepted;
         }
         const polled = await this.poll(startCursor, waitS, jobId);
-        if (!isObserver && polled.events.some((ev) => ATTENTION.has(ev.type))) {
-          this.modelWakeups++;
-        }
         const out = {
           ...accepted,
           ...polled,
@@ -329,7 +343,7 @@ class MockForgeMcp {
         const waitMode = typeof args.wait_mode === "string" ? args.wait_mode : "immediate";
         const scopedJobId = waitMode === "attention" ? args.job_id : undefined;
         const polled = await this.poll(args.after ?? 0, args.wait_s ?? 0, scopedJobId);
-        if (!isObserver && waitMode === "attention" && polled.events.some((ev) => ATTENTION.has(ev.type))) {
+        if (!isObserver && !isContinuation && waitMode === "attention" && polled.events.length > 0) {
           this.modelWakeups++;
         }
         if (args.brief_state) polled.brief_state = this.brief(scopedJobId);
@@ -662,6 +676,8 @@ async function runSingleVariant(variant, opts) {
       agent_mcp_roundtrips: clientToolCalls,
       round_trips_to_outcome: roundTripsToOutcome,
       server_controller_http_calls: mock.agentToolCalls,
+      server_split_wait_http_calls: mock.splitWaitContinuations,
+      server_controller_http_requests: mock.agentToolCalls + mock.splitWaitContinuations,
       recorder_own_mcp_calls: mock.recorderToolCalls,
       model_wakeups: mock.modelWakeups,
       recorder_summary: recorderSummary,
@@ -833,6 +849,8 @@ function aggregatePhase(runs) {
     agent_mcp_roundtrips: summarize(runs.map((r) => r.agent_mcp_roundtrips)),
     round_trips_to_outcome: summarize(runs.map((r) => r.round_trips_to_outcome)),
     server_controller_http_calls: summarize(runs.map((r) => r.server_controller_http_calls)),
+    server_split_wait_http_calls: summarize(runs.map((r) => r.server_split_wait_http_calls)),
+    server_controller_http_requests: summarize(runs.map((r) => r.server_controller_http_requests)),
     recorder_own_mcp_calls: summarize(runs.map((r) => r.recorder_own_mcp_calls)),
     model_wakeups: summarize(runs.map((r) => r.model_wakeups)),
     host_usage: {
