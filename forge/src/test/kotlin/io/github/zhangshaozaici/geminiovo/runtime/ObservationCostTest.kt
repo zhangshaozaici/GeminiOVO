@@ -411,4 +411,137 @@ class ObservationCostTest {
         assertEquals(3L, fpCalls)
         assertEquals(2L, rebuildCalls)
     }
+
+    @Test
+    fun `local block snapshot incremental rebuild matches fresh full scan and preserves unknown across invalidations`() {
+        val blocks = mutableMapOf<Triple<Int, Int, Int>, String>()
+        val unloadedChunks = mutableSetOf<Long>()
+        val protectedPos = mutableSetOf<BlockPosDto>()
+        val scope = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.LocalWatchScope(
+            "minecraft:overworld", BlockPosDto(15, 64, 15), 2, 2, emptySet()
+        )
+        blocks[Triple(14, 64, 14)] = "minecraft:stone"
+        blocks[Triple(15, 64, 15)] = "minecraft:oak_log"
+        blocks[Triple(16, 64, 15)] = "minecraft:iron_ore"
+        blocks[Triple(16, 65, 16)] = "minecraft:chest"
+
+        data class CRef(val cx: Int, val cz: Int)
+        data class SRef(val cx: Int, val cz: Int, val sy: Int)
+
+        val grid = object : io.github.zhangshaozaici.geminiovo.perception.WorldObservation.BlockScanGrid<CRef, SRef> {
+            override fun minBuildHeight(): Int = 0
+            override fun maxBuildHeight(): Int = 128
+            override fun getLoadedChunk(cx: Int, cz: Int): CRef? =
+                if (io.github.zhangshaozaici.geminiovo.perception.WorldObservation.LocalWatchScope.packChunkKey(cx, cz) in unloadedChunks) null else CRef(cx, cz)
+            override fun sectionCount(chunk: CRef): Int = 8
+            override fun sectionIndex(chunk: CRef, y: Int): Int = y shr 4
+            override fun sectionBaseY(chunk: CRef, sectionIndex: Int): Int = sectionIndex shl 4
+            override fun getSection(chunk: CRef, sectionIndex: Int): SRef = SRef(chunk.cx, chunk.cz, sectionIndex)
+            override fun isSectionSkipped(section: SRef): Boolean = false
+            override fun matchingBlockIdAt(section: SRef, localX: Int, localY: Int, localZ: Int): String? =
+                blocks[Triple((section.cx shl 4) + localX, (section.sy shl 4) + localY, (section.cz shl 4) + localZ)]
+            override fun isProtected(x: Int, y: Int, z: Int, blockId: String): Boolean =
+                BlockPosDto(x, y, z) in protectedPos
+            override fun hasNoProtections(): Boolean = protectedPos.isEmpty()
+        }
+
+        val store = ObservationStore()
+        val v1 = store.currentVersion()
+        val full0 = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.buildLocalSnapshot(grid, scope, v1, 10L, 512)
+        val cacheKey = ObservationStore.LocalWatchCacheKey(scope.dimensionId(), scope.center(), scope.radius(), scope.verticalRadius(), scope.blockIds())
+        store.putLocalWatchSnapshot(cacheKey, full0)
+        assertEquals(1, store.localWatchCacheSize())
+
+        // Single-position mutation matches fresh full scan and scans fewer chunks
+        blocks[Triple(16, 64, 15)] = "minecraft:diamond_ore"
+        val dirtyPos = setOf(BlockPosDto(16, 64, 15))
+        val inc1 = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.rebuildLocalSnapshotIncremental(
+            full0, grid, scope, v1, 11L, emptySet(), dirtyPos, 512
+        )
+        val fresh1 = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.buildLocalSnapshot(grid, scope, v1, 11L, 512)
+        assertTrue(inc1.contentEquals(fresh1))
+        assertTrue(inc1.scannedChunks() < fresh1.scannedChunks())
+
+        // Chunk unload preserves unknown status and matches fresh full scan
+        val chunk10 = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.LocalWatchScope.packChunkKey(1, 0)
+        unloadedChunks += chunk10
+        val incUnload = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.rebuildLocalSnapshotIncremental(
+            inc1, grid, scope, v1, 12L, setOf(chunk10), emptySet(), 512
+        )
+        val freshUnload = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.buildLocalSnapshot(grid, scope, v1, 12L, 512)
+        assertTrue(incUnload.contentEquals(freshUnload))
+        assertTrue(incUnload.hasUnknown())
+        assertTrue(chunk10 in incUnload.unloadedChunks())
+        assertEquals(
+            io.github.zhangshaozaici.geminiovo.perception.WorldObservation.WatchEvalStatus.UNKNOWN,
+            incUnload.evaluatePresent(setOf("minecraft:emerald_block"))
+        )
+
+        // Chunk reload clears unknown and matches fresh full scan
+        unloadedChunks -= chunk10
+        val incReload = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.rebuildLocalSnapshotIncremental(
+            incUnload, grid, scope, v1, 13L, setOf(chunk10), emptySet(), 512
+        )
+        val freshReload = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.buildLocalSnapshot(grid, scope, v1, 13L, 512)
+        assertTrue(incReload.contentEquals(freshReload))
+        assertFalse(incReload.hasUnknown())
+
+        // Protection added & revoked preserves protected status and returns UNKNOWN on policyVersion mismatch
+        protectedPos += BlockPosDto(16, 65, 16)
+        val v2 = store.bumpVersion()
+        assertNull(store.getLocalWatchSnapshot(cacheKey))
+        val incProt = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.rebuildLocalSnapshotIncremental(
+            incReload, grid, scope, v2, 14L, setOf(chunk10), emptySet(), 512
+        )
+        val freshProt = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.buildLocalSnapshot(grid, scope, v2, 14L, 512)
+        assertTrue(incProt.contentEquals(freshProt))
+        assertEquals(
+            io.github.zhangshaozaici.geminiovo.perception.WorldObservation.WatchEvalStatus.UNKNOWN,
+            incProt.evaluateChanged(incReload, emptySet())
+        )
+        assertEquals(
+            io.github.zhangshaozaici.geminiovo.perception.WorldObservation.WatchEvalStatus.UNKNOWN,
+            incProt.evaluatePresent(setOf("minecraft:chest"))
+        )
+
+        // Moving query center drops out-of-scope entries and matches fresh full scan on new scope
+        val movedScope = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.LocalWatchScope(
+            "minecraft:overworld", BlockPosDto(17, 64, 15), 1, 1, emptySet()
+        )
+        val incMoved = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.rebuildLocalSnapshotIncremental(
+            incProt, grid, movedScope, v2, 15L, emptySet(), emptySet(), 512
+        )
+        val freshMoved = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.buildLocalSnapshot(grid, movedScope, v2, 15L, 512)
+        assertTrue(incMoved.contentEquals(freshMoved))
+        assertFalse(BlockPosDto(14, 64, 14) in incMoved.knownBlocks())
+
+        // Dimension invalidation & chunk invalidation only drop matching scope; eviction returns null (never empty)
+        val netherKey = ObservationStore.LocalWatchCacheKey("minecraft:the_nether", BlockPosDto(0, 64, 0), 1, 1, emptySet())
+        val netherScope = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.LocalWatchScope(
+            "minecraft:the_nether", BlockPosDto(0, 64, 0), 1, 1, emptySet()
+        )
+        store.putLocalWatchSnapshot(cacheKey, incProt)
+        store.putLocalWatchSnapshot(netherKey, io.github.zhangshaozaici.geminiovo.perception.WorldObservation.buildLocalSnapshot(grid, netherScope, v2, 15L, 64))
+        store.invalidateLocalWatchDimension("minecraft:overworld")
+        assertNull(store.getLocalWatchSnapshot(cacheKey))
+        assertNotNull(store.getLocalWatchSnapshot(netherKey))
+
+        // Chunk invalidation
+        store.putLocalWatchSnapshot(cacheKey, incProt)
+        store.invalidateLocalWatchChunk("minecraft:overworld", 1, 0)
+        assertNull(store.getLocalWatchSnapshot(cacheKey))
+
+        // LRU eviction beyond MAX_LOCAL_WATCH_SNAPSHOTS returns null on evicted key
+        val evictKeys = (0..ObservationStore.MAX_LOCAL_WATCH_SNAPSHOTS).map { i ->
+            val sc = io.github.zhangshaozaici.geminiovo.perception.WorldObservation.LocalWatchScope(
+                "minecraft:the_nether", BlockPosDto(i * 4, 64, 0), 0, 0, emptySet()
+            )
+            val k = ObservationStore.LocalWatchCacheKey(sc.dimensionId(), sc.center(), 0, 0, emptySet())
+            store.putLocalWatchSnapshot(k, io.github.zhangshaozaici.geminiovo.perception.WorldObservation.buildLocalSnapshot(grid, sc, v2, 20L + i, 16))
+            k
+        }
+        assertNull(store.getLocalWatchSnapshot(evictKeys.first()))
+        assertNotNull(store.getLocalWatchSnapshot(evictKeys.last()))
+        assertTrue(store.localWatchCacheSize() <= ObservationStore.MAX_LOCAL_WATCH_SNAPSHOTS)
+    }
 }

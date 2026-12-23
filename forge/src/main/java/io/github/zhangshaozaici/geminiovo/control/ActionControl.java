@@ -17,6 +17,8 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PauseReason;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.TaskMetricsView;
+import io.github.zhangshaozaici.geminiovo.perception.ObservationStore;
+import io.github.zhangshaozaici.geminiovo.perception.WorldObservation;
 import io.github.zhangshaozaici.geminiovo.planning.PlanDecision;
 import io.github.zhangshaozaici.geminiovo.planning.PlanEngine;
 import io.github.zhangshaozaici.geminiovo.planning.PlanModifyResult;
@@ -30,8 +32,12 @@ import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.phys.AABB;
+import net.minecraftforge.registries.ForgeRegistries;
 
 import javax.annotation.Nullable;
 import java.util.ArrayDeque;
@@ -70,6 +76,205 @@ public final class ActionControl {
         ActionExecutor.TickOutcome tick(String jobId, int planRev, @Nullable PlanStepDto step, long currentTick);
 
         default void onLookahead(String jobId, int planRev, @Nullable PlanStepDto nextStep, long currentTick) {}
+    }
+
+    public static final int DEFAULT_LOCAL_WATCH_RECHECK_INTERVAL_TICKS = 5;
+    public static final int DEFAULT_LOCAL_WATCH_MAX_CELLS_PER_TICK = 512;
+    public static final int DEFAULT_LOCAL_WATCH_MAX_ENTITIES_PER_TICK = 64;
+    public static final int MAX_LOCAL_WATCH_DIRTY_EVENTS = 256;
+    private static final int MAX_LOCAL_WATCH_TIMING_SAMPLES = 2048;
+
+    public enum LocalWatchMode {
+        EVENT_ONLY,
+        PERIODIC_ONLY,
+        HYBRID
+    }
+
+    public record LocalWatchSpec(
+        String wakeType,
+        String dimensionId,
+        @Nullable BlockPosDto center,
+        int radius,
+        Set<String> blockIds,
+        @Nullable String entityType,
+        @Nullable String entityUuid,
+        @Nullable String itemId,
+        @Nullable String itemTag
+    ) {
+        public LocalWatchSpec {
+            wakeType = wakeType == null ? "" : wakeType.trim().toLowerCase(Locale.ROOT);
+            dimensionId = AccessPolicy.normalizeDimension(dimensionId);
+            radius = Math.max(0, radius);
+            blockIds = blockIds == null ? Set.of() : Set.copyOf(blockIds);
+        }
+
+        public boolean isBlockWatch() {
+            return "block_changed".equals(wakeType) || "block_present".equals(wakeType);
+        }
+
+        public boolean isChangeWatch() {
+            return "block_changed".equals(wakeType);
+        }
+
+        public boolean isEntityOrDropWatch() {
+            return "entity_present".equals(wakeType) || "drop_present".equals(wakeType);
+        }
+
+        public boolean overlapsPos(@Nullable String dim, @Nullable BlockPosDto pos) {
+            if (pos == null || center == null) return false;
+            if (!dimensionId.equals(AccessPolicy.normalizeDimension(dim))) return false;
+            return Math.abs(pos.x() - center.x()) <= radius
+                && Math.abs(pos.y() - center.y()) <= radius
+                && Math.abs(pos.z() - center.z()) <= radius;
+        }
+
+        public boolean overlapsChunk(@Nullable String dim, int cx, int cz) {
+            if (center == null) return false;
+            if (!dimensionId.equals(AccessPolicy.normalizeDimension(dim))) return false;
+            int minCx = (center.x() - radius) >> 4;
+            int maxCx = (center.x() + radius) >> 4;
+            int minCz = (center.z() - radius) >> 4;
+            int maxCz = (center.z() + radius) >> 4;
+            return cx >= minCx && cx <= maxCx && cz >= minCz && cz <= maxCz;
+        }
+
+        public String scopeKey() {
+            String c = center == null ? "none" : center.key();
+            return wakeType + ":" + dimensionId + "@" + c + ":r" + radius;
+        }
+    }
+
+    public record LocalTargetEvalResult(
+        WorldObservation.WatchEvalStatus status,
+        @Nullable WorldObservation.LocalBlockSnapshot blockSnapshot,
+        String detail,
+        int scannedCount,
+        boolean truncated,
+        int unloadedChunks,
+        int protectedCount,
+        @Nullable BlockPosDto matchedPos,
+        @Nullable String matchedId
+    ) {}
+
+    public interface LocalWatchProbe {
+        String currentDimension();
+        long policyVersion();
+
+        LocalTargetEvalResult evaluateBlock(
+            LocalWatchSpec spec,
+            @Nullable WorldObservation.LocalBlockSnapshot previous,
+            @Nullable Set<Long> dirtyChunks,
+            @Nullable Set<BlockPosDto> dirtyPositions,
+            long tick,
+            int maxCellsBudget
+        );
+
+        LocalTargetEvalResult evaluateEntity(
+            LocalWatchSpec spec,
+            long tick,
+            int maxEntitiesBudget
+        );
+
+        LocalTargetEvalResult evaluateDrop(
+            LocalWatchSpec spec,
+            long tick,
+            int maxEntitiesBudget
+        );
+    }
+
+    public record LocalWatchTelemetry(
+        int activeWatchers,
+        long totalChecks,
+        long totalScans,
+        long totalCellsOrEntitiesScanned,
+        long maxSingleTickScanned,
+        long totalDirtyEventsAccepted,
+        long totalDirtyEventsDeduplicated,
+        long totalDirtyEventsIgnoredPreReg,
+        long totalPeriodicRechecks,
+        long totalWakeups,
+        long maxTickDurationNs,
+        List<Long> tickDurationsNs
+    ) {
+        public LocalWatchTelemetry {
+            tickDurationsNs = tickDurationsNs == null ? List.of() : List.copyOf(tickDurationsNs);
+        }
+    }
+
+    private static final class ActiveLocalWatch {
+        final String jobId;
+        final int planRev;
+        final String stepId;
+        final LocalWatchSpec spec;
+        final long policyVersion;
+        final long registeredAtTick;
+        @Nullable WorldObservation.LocalBlockSnapshot baselineSnapshot;
+        @Nullable WorldObservation.LocalBlockSnapshot latestSnapshot;
+        final Set<Long> dirtyChunks = new java.util.LinkedHashSet<>();
+        final Set<BlockPosDto> dirtyPositions = new java.util.LinkedHashSet<>();
+        boolean dirty = false;
+        boolean dirtyOverflow = false;
+        boolean policyRevoked = false;
+        boolean dimensionInvalidated = false;
+        long lastScanTick;
+        Map<String, String> lastPayload = Map.of();
+
+        ActiveLocalWatch(
+            String jobId,
+            int planRev,
+            String stepId,
+            LocalWatchSpec spec,
+            long policyVersion,
+            long registeredAtTick
+        ) {
+            this.jobId = jobId;
+            this.planRev = planRev;
+            this.stepId = stepId;
+            this.spec = spec;
+            this.policyVersion = policyVersion;
+            this.registeredAtTick = registeredAtTick;
+            this.lastScanTick = registeredAtTick;
+        }
+
+        boolean matches(String jobId, int planRev, @Nullable String stepId) {
+            return this.jobId.equals(jobId) && this.planRev == planRev && Objects.equals(this.stepId, stepId);
+        }
+    }
+
+    private static final class LocalWatchStats {
+        long totalChecks = 0L;
+        long totalScans = 0L;
+        long totalCellsOrEntitiesScanned = 0L;
+        long maxSingleTickScanned = 0L;
+        long totalDirtyEventsAccepted = 0L;
+        long totalDirtyEventsDeduplicated = 0L;
+        long totalDirtyEventsIgnoredPreReg = 0L;
+        long totalPeriodicRechecks = 0L;
+        long totalWakeups = 0L;
+        long maxTickDurationNs = 0L;
+        final ArrayDeque<Long> tickDurationsNs = new ArrayDeque<>();
+
+        void recordDuration(long ns) {
+            if (ns > maxTickDurationNs) maxTickDurationNs = ns;
+            if (tickDurationsNs.size() >= MAX_LOCAL_WATCH_TIMING_SAMPLES) {
+                tickDurationsNs.pollFirst();
+            }
+            tickDurationsNs.addLast(ns);
+        }
+
+        void reset() {
+            totalChecks = 0L;
+            totalScans = 0L;
+            totalCellsOrEntitiesScanned = 0L;
+            maxSingleTickScanned = 0L;
+            totalDirtyEventsAccepted = 0L;
+            totalDirtyEventsDeduplicated = 0L;
+            totalDirtyEventsIgnoredPreReg = 0L;
+            totalPeriodicRechecks = 0L;
+            totalWakeups = 0L;
+            maxTickDurationNs = 0L;
+            tickDurationsNs.clear();
+        }
     }
 
     public static final String QUEUED_REASON_BUSY = "busy";
@@ -483,6 +688,15 @@ public final class ActionControl {
 
     @Nullable private PacketEvidenceBus evidenceBus = null;
     @Nullable private StepDriver stepDriverForTest = null;
+    @Nullable private LocalWatchProbe localWatchProbeForTest = null;
+    @Nullable private ObservationStore externalObservationStore = null;
+    private final ObservationStore internalLocalWatchStore = new ObservationStore();
+    private LocalWatchMode localWatchMode = LocalWatchMode.HYBRID;
+    private int localWatchRecheckIntervalTicks = DEFAULT_LOCAL_WATCH_RECHECK_INTERVAL_TICKS;
+    private int localWatchMaxCellsPerTick = DEFAULT_LOCAL_WATCH_MAX_CELLS_PER_TICK;
+    private int localWatchMaxEntitiesPerTick = DEFAULT_LOCAL_WATCH_MAX_ENTITIES_PER_TICK;
+    @Nullable private ActiveLocalWatch activeLocalWatch = null;
+    private final LocalWatchStats localWatchStats = new LocalWatchStats();
     @Nullable private java.util.function.ToLongBiFunction<String, JobReceiptView> receiptVersionSupplier = null;
     private final Map<String, LocalReceiptVersion> localReceiptVersions = new HashMap<>();
     @Nullable private Map<String, Integer> lastObservedInventoryCounts = null;
@@ -550,6 +764,168 @@ public final class ActionControl {
         this.dedupIndex = new RequestDedupIndex(maxDedupEntries);
         this.journal.setDeliveryListener(this::onDeliveryChanged);
         this.executor.setBudgetSupplier(this::remainingBreakBudgetForActive, this::remainingPlaceBudgetForActive);
+        this.accessPolicy.addChangeListener(this::onLocalWatchPolicyChanged);
+    }
+
+    private void onLocalWatchPolicyChanged() {
+        internalLocalWatchStore.invalidateAll();
+        synchronized (this) {
+            if (activeLocalWatch != null) {
+                activeLocalWatch.policyRevoked = true;
+                activeLocalWatch.baselineSnapshot = null;
+                activeLocalWatch.latestSnapshot = null;
+            }
+        }
+    }
+
+    private ObservationStore activeLocalWatchStore() {
+        return externalObservationStore != null ? externalObservationStore : internalLocalWatchStore;
+    }
+
+    public synchronized void setObservationStore(@Nullable ObservationStore store) {
+        this.externalObservationStore = store;
+    }
+
+    public synchronized void setLocalWatchMode(LocalWatchMode mode) {
+        this.localWatchMode = mode == null ? LocalWatchMode.HYBRID : mode;
+    }
+
+    public synchronized void setLocalWatchRecheckIntervalTicks(int ticks) {
+        this.localWatchRecheckIntervalTicks = Math.max(1, ticks);
+    }
+
+    public synchronized void setLocalWatchMaxCellsPerTick(int maxCells) {
+        this.localWatchMaxCellsPerTick = Math.max(1, maxCells);
+    }
+
+    public synchronized void setLocalWatchMaxEntitiesPerTick(int maxEntities) {
+        this.localWatchMaxEntitiesPerTick = Math.max(1, maxEntities);
+    }
+
+    public synchronized void setLocalWatchProbeForTest(@Nullable LocalWatchProbe probe) {
+        this.localWatchProbeForTest = probe;
+    }
+
+    public synchronized int getActiveLocalWatchCount() {
+        return activeLocalWatch == null ? 0 : 1;
+    }
+
+    public synchronized LocalWatchTelemetry getLocalWatchTelemetry() {
+        return new LocalWatchTelemetry(
+            activeLocalWatch == null ? 0 : 1,
+            localWatchStats.totalChecks,
+            localWatchStats.totalScans,
+            localWatchStats.totalCellsOrEntitiesScanned,
+            localWatchStats.maxSingleTickScanned,
+            localWatchStats.totalDirtyEventsAccepted,
+            localWatchStats.totalDirtyEventsDeduplicated,
+            localWatchStats.totalDirtyEventsIgnoredPreReg,
+            localWatchStats.totalPeriodicRechecks,
+            localWatchStats.totalWakeups,
+            localWatchStats.maxTickDurationNs,
+            List.copyOf(localWatchStats.tickDurationsNs)
+        );
+    }
+
+    public synchronized void resetLocalWatchTelemetry() {
+        localWatchStats.reset();
+    }
+
+    public synchronized void notifyLocalBlockChanged(@Nullable String dimensionId, @Nullable BlockPosDto pos) {
+        if (pos == null) return;
+        activeLocalWatchStore().invalidateLocalWatchChunk(dimensionId, pos.x() >> 4, pos.z() >> 4);
+        ActiveLocalWatch watch = activeLocalWatch;
+        if (watch == null) {
+            localWatchStats.totalDirtyEventsIgnoredPreReg++;
+            return;
+        }
+        if (!watch.spec.isBlockWatch() || !watch.spec.overlapsPos(dimensionId, pos)) {
+            return;
+        }
+        if (watch.dirtyOverflow) {
+            localWatchStats.totalDirtyEventsDeduplicated++;
+            return;
+        }
+        if (!watch.dirtyPositions.add(pos)) {
+            localWatchStats.totalDirtyEventsDeduplicated++;
+            return;
+        }
+        if (watch.dirtyPositions.size() > MAX_LOCAL_WATCH_DIRTY_EVENTS) {
+            watch.dirtyPositions.clear();
+            watch.dirtyChunks.clear();
+            watch.dirtyOverflow = true;
+        }
+        watch.dirty = true;
+        localWatchStats.totalDirtyEventsAccepted++;
+    }
+
+    public synchronized void notifyLocalChunkDirty(@Nullable String dimensionId, int cx, int cz) {
+        activeLocalWatchStore().invalidateLocalWatchChunk(dimensionId, cx, cz);
+        ActiveLocalWatch watch = activeLocalWatch;
+        if (watch == null) {
+            localWatchStats.totalDirtyEventsIgnoredPreReg++;
+            return;
+        }
+        if (!watch.spec.isBlockWatch() || !watch.spec.overlapsChunk(dimensionId, cx, cz)) {
+            return;
+        }
+        long ck = WorldObservation.LocalWatchScope.packChunkKey(cx, cz);
+        if (watch.dirtyOverflow || !watch.dirtyChunks.add(ck)) {
+            localWatchStats.totalDirtyEventsDeduplicated++;
+            return;
+        }
+        if (watch.dirtyChunks.size() > MAX_LOCAL_WATCH_DIRTY_EVENTS) {
+            watch.dirtyChunks.clear();
+            watch.dirtyPositions.clear();
+            watch.dirtyOverflow = true;
+        }
+        watch.dirty = true;
+        localWatchStats.totalDirtyEventsAccepted++;
+    }
+
+    public synchronized void notifyLocalChunkUnloaded(@Nullable String dimensionId, int cx, int cz) {
+        notifyLocalChunkDirty(dimensionId, cx, cz);
+    }
+
+    public synchronized void notifyLocalEntityChanged(@Nullable String dimensionId, @Nullable BlockPosDto pos) {
+        ActiveLocalWatch watch = activeLocalWatch;
+        if (watch == null) {
+            localWatchStats.totalDirtyEventsIgnoredPreReg++;
+            return;
+        }
+        if (!watch.spec.isEntityOrDropWatch()) {
+            return;
+        }
+        if (pos != null && !watch.spec.overlapsPos(dimensionId, pos)) {
+            return;
+        }
+        if (watch.dirty) {
+            localWatchStats.totalDirtyEventsDeduplicated++;
+            return;
+        }
+        watch.dirty = true;
+        localWatchStats.totalDirtyEventsAccepted++;
+    }
+
+    public synchronized void notifyDimensionChanged(@Nullable String newDimensionId) {
+        String normNew = AccessPolicy.normalizeDimension(newDimensionId);
+        ActiveLocalWatch watch = activeLocalWatch;
+        if (watch != null && !normNew.equals(watch.spec.dimensionId())) {
+            activeLocalWatchStore().invalidateLocalWatchDimension(watch.spec.dimensionId());
+            watch.dimensionInvalidated = true;
+            watch.baselineSnapshot = null;
+            watch.latestSnapshot = null;
+        }
+    }
+
+    private void clearLocalWatch() {
+        activeLocalWatch = null;
+    }
+
+    private void clearLocalWatchIfNot(String jobId, int planRev, @Nullable String stepId) {
+        if (activeLocalWatch != null && !activeLocalWatch.matches(jobId, planRev, stepId)) {
+            activeLocalWatch = null;
+        }
     }
 
     private void onDeliveryChanged(String jobId) {
@@ -882,6 +1258,8 @@ public final class ActionControl {
             persistedTodosByJobId.clear();
             pendingByJob.clear();
             pendingWakeEventTags.clear();
+            clearLocalWatch();
+            internalLocalWatchStore.invalidateAll();
             inventorySnapshotCache.clear();
             lastObservedInventoryCounts = null;
             clearWakeSmeltCache();
@@ -1163,6 +1541,7 @@ public final class ActionControl {
             );
             entry.state = retainSafePrefixStepOutputs(res.getState(), prefixIds);
             invalidateStaleStepOutputs(entry, companion, level, entry.state.getWorldId());
+            clearLocalWatch();
             executor.invalidatePreparedLookahead();
             syncDedup(entry);
             return new ModifyOutcome(true, null, "modified", jobId,
@@ -1237,6 +1616,7 @@ public final class ActionControl {
         drainQueueToStatus(queuedJobIds, JobStatus.STOPPED, PauseReason.OWNER_STOPPED, stopText, currentTick, true);
 
         clearLastExecStatus();
+        clearLocalWatch();
         this.lastStopLatencyMs = Math.max(0.01, (System.nanoTime() - startNs) / 1_000_000.0);
 
         Map<String, Object> fields = new LinkedHashMap<>();
@@ -1327,6 +1707,7 @@ public final class ActionControl {
         changed |= drainQueueToStatus(preemptedJobIds, JobStatus.INVALIDATED, PauseReason.WORLD_INTERRUPTED, detail, currentTick, false);
         changed |= drainQueueToStatus(queuedJobIds, JobStatus.INVALIDATED, PauseReason.WORLD_INTERRUPTED, detail, currentTick, false);
         clearLastExecStatus();
+        clearLocalWatch();
         evictTerminalJobsIfNeeded();
         return changed;
     }
@@ -1367,6 +1748,7 @@ public final class ActionControl {
     }
 
     private void yieldTo(JobEntry prev, JobEntry next, @Nullable CompanionPlayer companion) {
+        clearLocalWatch();
         prev.suspendedStep = executor.suspendForPreemption(companion);
         if (companion != null && companion.isPassenger()) {
             companion.releaseMountedSteering();
@@ -1471,11 +1853,15 @@ public final class ActionControl {
                 if (!stopped && ((companion != null && companion.isAlive()) || driverMode)) {
                     promoteNextEligibleJob();
                 }
-                if (activeJobId == null) return;
+                if (activeJobId == null) {
+                    clearLocalWatch();
+                    return;
+                }
             }
             JobEntry entry = jobsById.get(activeJobId);
             if (entry == null || entry.state.getStatus().isSettled()) {
                 activeJobId = null;
+                clearLocalWatch();
                 return;
             }
 
@@ -1523,6 +1909,22 @@ public final class ActionControl {
                 Map<String, Integer> immutableInv = invSnap.counts();
                 Set<String> eventTags = collectWakeEventTags(companion, immutableInv, stepWantsMenuWake(currentPlanStep));
 
+                Map<String, Map<String, String>> stepOutputsForTick = entry.confirmedStepOutputs.isEmpty()
+                    ? Map.of()
+                    : Map.copyOf(entry.confirmedStepOutputs);
+                if (currentPlanStep != null
+                    && "wait".equals(currentPlanStep.type())
+                    && ActionRegistry.isLocalWatchWakeSpec(currentPlanStep.wakeOn())) {
+                    Map<String, String> localWatchPayload = evaluateLocalWatchForStep(
+                        entry, currentPlanStep, level, companion, currentTick, curState.getStepStarted()
+                    );
+                    Map<String, Map<String, String>> merged = new LinkedHashMap<>(stepOutputsForTick);
+                    merged.put(PlanEngine.LOCAL_WATCH_PREFIX + currentPlanStep.id(), localWatchPayload);
+                    stepOutputsForTick = Collections.unmodifiableMap(merged);
+                } else {
+                    clearLocalWatchIfNot(entry.jobId, curState.getPlanRev(), currentPlanStep == null ? null : currentPlanStep.id());
+                }
+
                 int remBreak = Math.max(0, curState.getBudget().breakBudget() - journal.getBreakBudgetUsed(entry.jobId) - entry.pathClearBlocksUsed);
                 int remPlace = Math.max(0, curState.getBudget().placeBudget() - journal.getPlaceBudgetUsed(entry.jobId));
                 boolean inHazard = companion != null && (companion.isInLava() || companion.isOnFire());
@@ -1562,7 +1964,7 @@ public final class ActionControl {
                     companion != null && companion.isSleeping(),
                     companion != null && companion.isPassenger(),
                     eventTags,
-                    Map.copyOf(entry.confirmedStepOutputs),
+                    stepOutputsForTick,
                     !preemptedJobIds.isEmpty(),
                     freeSlots,
                     mainHandDur,
@@ -1606,6 +2008,9 @@ public final class ActionControl {
                     }
                     break;
                 } else if (decision instanceof PlanDecision.WaitTick wt) {
+                    if ("wait_woken".equals(wt.getReason()) || "advance_next_step".equals(wt.getReason())) {
+                        clearLocalWatch();
+                    }
                     if (yieldIfRequested(entry, companion)) break;
                     if (("wait_started".equals(wt.getReason()) || "advance_next_step".equals(wt.getReason()))
                         && companion != null) {
@@ -1647,6 +2052,7 @@ public final class ActionControl {
                         : (decision instanceof PlanDecision.Pause ? TransitionKind.YIELD : TransitionKind.CANCEL_OR_INVALIDATE);
                     cleanupStepTransition(transitionKind, companion);
                     clearLastExecStatus();
+                    clearLocalWatch();
                     entry.settledAtMs = System.currentTimeMillis();
                     if (decision instanceof PlanDecision.Stop) entry.stoppedAtTick = currentTick;
                     lastCompletedTaskDurationMs = Math.max(1L, entry.settledAtMs - entry.submittedAtMs);
@@ -1700,6 +2106,324 @@ public final class ActionControl {
         }
         ActionRegistry.ActionSpec spec = ActionRegistry.get(stepType);
         return spec != null && spec.mutatesAnyWrite();
+    }
+
+    private Map<String, String> evaluateLocalWatchForStep(
+        JobEntry entry,
+        PlanStepDto step,
+        @Nullable ServerLevel level,
+        @Nullable CompanionPlayer companion,
+        long currentTick,
+        boolean alreadyStarted
+    ) {
+        long startNs = System.nanoTime();
+        localWatchStats.totalChecks++;
+        try {
+            LocalWatchProbe probe = localWatchProbeForTest != null
+                ? localWatchProbeForTest
+                : (level != null ? createLiveLocalWatchProbe(level, companion) : null);
+            if (probe == null) {
+                clearLocalWatch();
+                return fatalUnknownPayload("local_watch_probe_unavailable", step.wakeOn());
+            }
+            String currentDim = AccessPolicy.normalizeDimension(probe.currentDimension());
+            String requestedDim = step.dimensionId() != null && !step.dimensionId().isBlank()
+                ? AccessPolicy.normalizeDimension(step.dimensionId())
+                : currentDim;
+            String wakeType = step.wakeOn().trim().toLowerCase(Locale.ROOT);
+            int defaultRadius = ("block_changed".equals(wakeType) || "block_present".equals(wakeType))
+                ? ActionRegistry.DEFAULT_LOCAL_BLOCK_WATCH_RADIUS
+                : ActionRegistry.DEFAULT_LOCAL_ENTITY_WATCH_RADIUS;
+            int radius = step.radius() != null ? step.radius() : defaultRadius;
+            BlockPosDto center = step.targetPos() != null
+                ? step.targetPos()
+                : (companion != null ? BlockPosDto.from(companion.blockPosition()) : BlockPosDto.from(net.minecraft.core.BlockPos.ZERO));
+            Set<String> blockIds = step.blockIds().isEmpty()
+                ? Set.of()
+                : Set.copyOf(step.blockIds().stream().map(b -> b.trim().toLowerCase(Locale.ROOT)).toList());
+            LocalWatchSpec spec = new LocalWatchSpec(
+                wakeType, requestedDim, center, radius, blockIds,
+                step.entityType(), step.entityUuid(), step.itemId(), step.itemTag()
+            );
+
+            if (!requestedDim.equals(currentDim)) {
+                clearLocalWatch();
+                return fatalUnknownPayload("dimension_changed: expected " + requestedDim + ", actual " + currentDim, spec.scopeKey());
+            }
+
+            long curPolicyVer = probe.policyVersion();
+            ActiveLocalWatch watch = activeLocalWatch;
+            boolean isNew = watch == null || !watch.matches(entry.jobId, entry.state.getPlanRev(), step.id());
+            if (isNew) {
+                watch = new ActiveLocalWatch(entry.jobId, entry.state.getPlanRev(), step.id(), spec, curPolicyVer, currentTick);
+                activeLocalWatch = watch;
+                LocalTargetEvalResult initial = runLocalWatchProbe(probe, spec, null, null, null, currentTick);
+                watch.lastScanTick = currentTick;
+                watch.baselineSnapshot = initial.blockSnapshot();
+                watch.latestSnapshot = initial.blockSnapshot();
+                recordLocalWatchScan(initial, false);
+                WorldObservation.WatchEvalStatus entryStatus = spec.isChangeWatch()
+                    ? (initial.status() == WorldObservation.WatchEvalStatus.MATCHED ? WorldObservation.WatchEvalStatus.NOT_MATCHED : initial.status())
+                    : initial.status();
+                Map<String, String> payload = toLocalWatchPayload(spec, entryStatus, initial);
+                watch.lastPayload = payload;
+                if (entryStatus == WorldObservation.WatchEvalStatus.MATCHED) {
+                    localWatchStats.totalWakeups++;
+                    clearLocalWatch();
+                }
+                return payload;
+            }
+
+            if (watch.policyRevoked || watch.policyVersion != curPolicyVer) {
+                clearLocalWatch();
+                return fatalUnknownPayload("policy_revoked: protection policy changed during local watch", spec.scopeKey());
+            }
+            if (watch.dimensionInvalidated || !watch.spec.dimensionId().equals(currentDim)) {
+                clearLocalWatch();
+                return fatalUnknownPayload("dimension_changed: dimension changed during local watch", spec.scopeKey());
+            }
+            if (!alreadyStarted) {
+                return watch.lastPayload;
+            }
+
+            boolean dirtyTriggered = watch.dirty || watch.dirtyOverflow;
+            boolean periodicDue = (currentTick - watch.lastScanTick) >= localWatchRecheckIntervalTicks;
+            boolean shouldScan = switch (localWatchMode) {
+                case EVENT_ONLY -> dirtyTriggered;
+                case PERIODIC_ONLY -> periodicDue;
+                case HYBRID -> dirtyTriggered || periodicDue;
+            };
+            if (!shouldScan) {
+                return watch.lastPayload;
+            }
+
+            boolean useFullRecheck = (localWatchMode == LocalWatchMode.PERIODIC_ONLY)
+                || !dirtyTriggered
+                || watch.dirtyOverflow;
+            Set<Long> dirtyChunksArg = useFullRecheck ? null : Set.copyOf(watch.dirtyChunks);
+            Set<BlockPosDto> dirtyPosArg = useFullRecheck ? null : Set.copyOf(watch.dirtyPositions);
+            watch.dirtyChunks.clear();
+            watch.dirtyPositions.clear();
+            watch.dirty = false;
+            watch.dirtyOverflow = false;
+            watch.lastScanTick = currentTick;
+
+            WorldObservation.LocalBlockSnapshot prevForScan = spec.isChangeWatch() ? watch.latestSnapshot : watch.latestSnapshot;
+            LocalTargetEvalResult res = runLocalWatchProbe(probe, spec, prevForScan, dirtyChunksArg, dirtyPosArg, currentTick);
+            if (res.blockSnapshot() != null) {
+                watch.latestSnapshot = res.blockSnapshot();
+            }
+            WorldObservation.WatchEvalStatus effectiveStatus = res.status();
+            if (spec.isChangeWatch() && res.blockSnapshot() != null) {
+                effectiveStatus = res.blockSnapshot().evaluateChanged(watch.baselineSnapshot, spec.blockIds());
+            }
+            recordLocalWatchScan(res, useFullRecheck);
+            Map<String, String> payload = toLocalWatchPayload(spec, effectiveStatus, res);
+            watch.lastPayload = payload;
+            if (effectiveStatus == WorldObservation.WatchEvalStatus.MATCHED) {
+                localWatchStats.totalWakeups++;
+                clearLocalWatch();
+            }
+            return payload;
+        } finally {
+            localWatchStats.recordDuration(System.nanoTime() - startNs);
+        }
+    }
+
+    private LocalTargetEvalResult runLocalWatchProbe(
+        LocalWatchProbe probe,
+        LocalWatchSpec spec,
+        @Nullable WorldObservation.LocalBlockSnapshot previous,
+        @Nullable Set<Long> dirtyChunks,
+        @Nullable Set<BlockPosDto> dirtyPositions,
+        long tick
+    ) {
+        return switch (spec.wakeType()) {
+            case "block_changed", "block_present" ->
+                probe.evaluateBlock(spec, previous, dirtyChunks, dirtyPositions, tick, localWatchMaxCellsPerTick);
+            case "entity_present" ->
+                probe.evaluateEntity(spec, tick, localWatchMaxEntitiesPerTick);
+            case "drop_present" ->
+                probe.evaluateDrop(spec, tick, localWatchMaxEntitiesPerTick);
+            default -> new LocalTargetEvalResult(
+                WorldObservation.WatchEvalStatus.UNKNOWN, null, "unsupported_watch_type",
+                0, false, 0, 0, null, null
+            );
+        };
+    }
+
+    private void recordLocalWatchScan(LocalTargetEvalResult res, boolean isPeriodic) {
+        localWatchStats.totalScans++;
+        if (isPeriodic) {
+            localWatchStats.totalPeriodicRechecks++;
+        }
+        int scanned = Math.max(0, res.scannedCount());
+        localWatchStats.totalCellsOrEntitiesScanned += scanned;
+        if (scanned > localWatchStats.maxSingleTickScanned) {
+            localWatchStats.maxSingleTickScanned = scanned;
+        }
+    }
+
+    private static Map<String, String> fatalUnknownPayload(String detail, @Nullable String scopeKey) {
+        Map<String, String> out = new LinkedHashMap<>();
+        out.put("status", "fatal_unknown");
+        out.put("detail", detail);
+        if (scopeKey != null) out.put("scope", scopeKey);
+        return out;
+    }
+
+    private static Map<String, String> toLocalWatchPayload(
+        LocalWatchSpec spec,
+        WorldObservation.WatchEvalStatus status,
+        LocalTargetEvalResult res
+    ) {
+        Map<String, String> out = new LinkedHashMap<>();
+        out.put("status", status.name().toLowerCase(Locale.ROOT));
+        out.put("scope", spec.scopeKey());
+        String detail = res.detail() == null ? "" : res.detail();
+        if (status == WorldObservation.WatchEvalStatus.UNKNOWN) {
+            StringBuilder sb = new StringBuilder(detail.isBlank() ? "unknown" : detail);
+            if (res.unloadedChunks() > 0 && !detail.toLowerCase(Locale.ROOT).contains("unloaded")) {
+                sb.append(" (unloaded_chunks=").append(res.unloadedChunks()).append(")");
+            }
+            if (res.protectedCount() > 0 && !detail.toLowerCase(Locale.ROOT).contains("protected")) {
+                sb.append(" (protected=").append(res.protectedCount()).append(")");
+            }
+            if (res.truncated() && !detail.toLowerCase(Locale.ROOT).contains("truncated")) {
+                sb.append(" (truncated=true)");
+            }
+            detail = sb.toString();
+        }
+        out.put("detail", detail);
+        out.put("unloaded_chunks", Integer.toString(res.unloadedChunks()));
+        out.put("protected_count", Integer.toString(res.protectedCount()));
+        out.put("truncated", Boolean.toString(res.truncated()));
+        if (res.matchedPos() != null) out.put("matched_pos", res.matchedPos().key());
+        if (res.matchedId() != null) out.put("matched_id", res.matchedId());
+        return out;
+    }
+
+    private LocalWatchProbe createLiveLocalWatchProbe(ServerLevel level, @Nullable CompanionPlayer companion) {
+        ObservationStore store = activeLocalWatchStore();
+        return new LocalWatchProbe() {
+            @Override
+            public String currentDimension() {
+                return AccessPolicy.dimensionIdOf(level);
+            }
+
+            @Override
+            public long policyVersion() {
+                return store.currentVersion();
+            }
+
+            @Override
+            public LocalTargetEvalResult evaluateBlock(
+                LocalWatchSpec spec,
+                @Nullable WorldObservation.LocalBlockSnapshot previous,
+                @Nullable Set<Long> dirtyChunks,
+                @Nullable Set<BlockPosDto> dirtyPositions,
+                long tick,
+                int maxCellsBudget
+            ) {
+                BlockPosDto center = spec.center() != null ? spec.center() : BlockPosDto.from(net.minecraft.core.BlockPos.ZERO);
+                WorldObservation.LocalWatchScope scope = new WorldObservation.LocalWatchScope(
+                    spec.dimensionId(), center, spec.radius(), spec.radius(), spec.blockIds()
+                );
+                var grid = WorldObservation.createLocalWatchGrid(level, accessPolicy, scope.blockIds());
+                WorldObservation.LocalBlockSnapshot snap = WorldObservation.rebuildLocalSnapshotIncremental(
+                    previous, grid, scope, store.currentVersion(), tick, dirtyChunks, dirtyPositions, maxCellsBudget
+                );
+                store.putLocalWatchSnapshot(
+                    new ObservationStore.LocalWatchCacheKey(scope.dimensionId(), scope.center(), scope.radius(), scope.verticalRadius(), scope.blockIds()),
+                    snap
+                );
+                WorldObservation.WatchEvalStatus status = spec.isChangeWatch()
+                    ? (previous == null ? WorldObservation.WatchEvalStatus.NOT_MATCHED : snap.evaluateChanged(previous, spec.blockIds()))
+                    : snap.evaluatePresent(spec.blockIds());
+                return new LocalTargetEvalResult(
+                    status,
+                    snap,
+                    "block_" + status.name().toLowerCase(Locale.ROOT),
+                    snap.cellsScanned(),
+                    snap.truncated(),
+                    snap.unloadedChunks().size(),
+                    snap.protectedPositions().size(),
+                    snap.knownBlocks().isEmpty() ? null : snap.knownBlocks().keySet().iterator().next(),
+                    snap.knownBlocks().isEmpty() ? null : snap.knownBlocks().values().iterator().next()
+                );
+            }
+
+            @Override
+            public LocalTargetEvalResult evaluateEntity(LocalWatchSpec spec, long tick, int maxEntitiesBudget) {
+                BlockPosDto center = spec.center() != null ? spec.center() : BlockPosDto.from(net.minecraft.core.BlockPos.ZERO);
+                if (!level.getChunkSource().hasChunk(center.x() >> 4, center.z() >> 4)) {
+                    return new LocalTargetEvalResult(WorldObservation.WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, 1, 0, null, null);
+                }
+                int r = Math.max(1, spec.radius());
+                AABB box = new AABB(center.x() - r, center.y() - r, center.z() - r, center.x() + r + 1, center.y() + r + 1, center.z() + r + 1);
+                List<Entity> candidates = level.getEntities((Entity) null, box, e -> e.isAlive() && !e.isRemoved());
+                int scanned = 0;
+                boolean truncated = false;
+                for (Entity ent : candidates) {
+                    if (companion != null && ent.getUUID().equals(companion.getUUID())) continue;
+                    if (scanned >= maxEntitiesBudget) {
+                        truncated = true;
+                        break;
+                    }
+                    scanned++;
+                    var typeKey = ForgeRegistries.ENTITY_TYPES.getKey(ent.getType());
+                    String typeId = typeKey == null ? "" : typeKey.toString();
+                    boolean uuidMatch = spec.entityUuid() == null || spec.entityUuid().isBlank()
+                        || spec.entityUuid().equalsIgnoreCase(ent.getUUID().toString());
+                    boolean typeMatch = spec.entityType() == null || spec.entityType().isBlank()
+                        || spec.entityType().equalsIgnoreCase(typeId);
+                    if (uuidMatch && typeMatch) {
+                        return new LocalTargetEvalResult(
+                            WorldObservation.WatchEvalStatus.MATCHED, null, "entity_matched",
+                            scanned, false, 0, 0, BlockPosDto.from(ent.blockPosition()), typeId
+                        );
+                    }
+                }
+                WorldObservation.WatchEvalStatus st = truncated ? WorldObservation.WatchEvalStatus.UNKNOWN : WorldObservation.WatchEvalStatus.NOT_MATCHED;
+                return new LocalTargetEvalResult(st, null, "entity_" + st.name().toLowerCase(Locale.ROOT), scanned, truncated, 0, 0, null, null);
+            }
+
+            @Override
+            public LocalTargetEvalResult evaluateDrop(LocalWatchSpec spec, long tick, int maxEntitiesBudget) {
+                BlockPosDto center = spec.center() != null ? spec.center() : BlockPosDto.from(net.minecraft.core.BlockPos.ZERO);
+                if (!level.getChunkSource().hasChunk(center.x() >> 4, center.z() >> 4)) {
+                    return new LocalTargetEvalResult(WorldObservation.WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, 1, 0, null, null);
+                }
+                int r = Math.max(1, spec.radius());
+                AABB box = new AABB(center.x() - r, center.y() - r, center.z() - r, center.x() + r + 1, center.y() + r + 1, center.z() + r + 1);
+                List<ItemEntity> candidates = level.getEntitiesOfClass(ItemEntity.class, box, e -> e.isAlive() && !e.isRemoved());
+                String normTag = spec.itemTag() == null ? null : spec.itemTag().trim().toLowerCase(Locale.ROOT)
+                    .replaceFirst("^#", "").replaceFirst("^tag:", "");
+                int scanned = 0;
+                boolean truncated = false;
+                for (ItemEntity itemEnt : candidates) {
+                    if (scanned >= maxEntitiesBudget) {
+                        truncated = true;
+                        break;
+                    }
+                    scanned++;
+                    ItemStack st = itemEnt.getItem();
+                    if (st.isEmpty()) continue;
+                    String itemId = PacketEvidenceBus.itemIdOf(st);
+                    boolean idMatch = spec.itemId() == null || spec.itemId().isBlank() || spec.itemId().equalsIgnoreCase(itemId);
+                    boolean tagMatch = normTag == null || normTag.isEmpty()
+                        || st.getTags().anyMatch(tk -> tk.location().toString().equalsIgnoreCase(normTag));
+                    if (idMatch && tagMatch) {
+                        return new LocalTargetEvalResult(
+                            WorldObservation.WatchEvalStatus.MATCHED, null, "drop_matched",
+                            scanned, false, 0, 0, BlockPosDto.from(itemEnt.blockPosition()), itemId
+                        );
+                    }
+                }
+                WorldObservation.WatchEvalStatus st = truncated ? WorldObservation.WatchEvalStatus.UNKNOWN : WorldObservation.WatchEvalStatus.NOT_MATCHED;
+                return new LocalTargetEvalResult(st, null, "drop_" + st.name().toLowerCase(Locale.ROOT), scanned, truncated, 0, 0, null, null);
+            }
+        };
     }
 
     private static boolean stepWantsMenuWake(@Nullable PlanStepDto step) {

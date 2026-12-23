@@ -31,6 +31,9 @@ object PlanEngine {
     private const val LOOP_BASELINE_PREFIX: String = "__loop_baseline:"
     private const val SLEEP_WAIT_PREFIX: String = "__sleep_wait:"
     private const val WAIT_BASELINE_PREFIX: String = "__wait_baseline:"
+    const val LOCAL_WATCH_PREFIX: String = "__local_watch:"
+
+    private fun isLocalWatchWakeSpec(wakeSpec: String): Boolean = ActionRegistry.isLocalWatchWakeSpec(wakeSpec)
 
     @JvmStatic
     fun isChainableWait(decision: PlanDecision): Boolean =
@@ -317,6 +320,78 @@ object PlanEngine {
             if (wakeSpec != null) {
                 val baselineKey = WAIT_BASELINE_PREFIX + step.id
                 val cleanedOutputs = if (baselineKey in state.stepOutputs) state.stepOutputs - baselineKey else state.stepOutputs
+                if (isLocalWatchWakeSpec(wakeSpec)) {
+                    val watchData = input.recentStepOutputs[LOCAL_WATCH_PREFIX + step.id]
+                    val watchStatus = watchData?.get("status")?.lowercase()
+                    if (watchData == null || watchStatus == "fatal_unknown") {
+                        val rule = "wait_unknown_wake_${step.id}"
+                        val detail = watchData?.get("detail")?.takeIf { it.isNotBlank() }
+                            ?: "Local watch '$wakeSpec' for wait step '${step.id}' lost confirmed scope visibility"
+                        val paused = state.recordDecision(
+                            newStatus = JobStatus.PAUSED,
+                            newPauseReason = PauseReason.UNKNOWN_EFFECTS,
+                            newDetail = detail,
+                            newTicksElapsed = nextTicks,
+                            newStepStarted = false,
+                            newStepStartTick = -1L,
+                            rule = rule
+                        ).copy(stepOutputs = cleanedOutputs)
+                        return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, paused.detail, rule))
+                    }
+                    if (watchStatus == "matched") {
+                        val nextIndex = state.stepIndex + 1
+                        val rule = "wait_wake_${step.id}"
+                        val advanced = state.recordDecision(
+                            newStatus = JobStatus.RUNNING,
+                            newStepIndex = nextIndex,
+                            newCompletedSteps = state.completedSteps + 1,
+                            newTicksElapsed = nextTicks,
+                            newStepStarted = false,
+                            newStepStartTick = -1L,
+                            newDetail = "Wait step '${step.id}' woke on '$wakeSpec' after $waited ticks",
+                            rule = rule
+                        ).copy(stepOutputs = cleanedOutputs)
+                        return if (nextIndex >= advanced.steps.size) {
+                            finalizeCompletion(advanced, nextTicks)
+                        } else {
+                            PlanTickOutput(advanced, PlanDecision.WaitTick("wait_woken", rule))
+                        }
+                    }
+                    val updatedBaseline = LinkedHashMap<String, String>(state.stepOutputs[baselineKey].orEmpty())
+                    updatedBaseline["last_status"] = watchStatus ?: "unknown"
+                    watchData["scope"]?.let { updatedBaseline["scope"] = it }
+                    watchData["detail"]?.let { updatedBaseline["detail"] = it }
+                    watchData["unloaded_chunks"]?.let { updatedBaseline["unloaded_chunks"] = it }
+                    watchData["protected_count"]?.let { updatedBaseline["protected_count"] = it }
+                    watchData["truncated"]?.let { updatedBaseline["truncated"] = it }
+                    val updatedOutputs = state.stepOutputs + (baselineKey to updatedBaseline.toMap())
+                    if (waited >= hardCap) {
+                        val isUnknown = updatedBaseline["last_status"] == "unknown"
+                        val pauseReason = if (isUnknown) PauseReason.UNKNOWN_EFFECTS else PauseReason.BUDGET_EXHAUSTED
+                        val rule = if (isUnknown) "wait_unknown_timeout_${step.id}" else "wait_timeout_${step.id}"
+                        val detail = if (isUnknown) {
+                            "Wait step '${step.id}' for '$wakeSpec' ended unknown after $waited ticks (cap=$hardCap): ${updatedBaseline["detail"].orEmpty()}"
+                        } else {
+                            "Wait step '${step.id}' timed out waiting for '$wakeSpec' after $waited ticks (cap=$hardCap)"
+                        }
+                        val paused = state.recordDecision(
+                            newStatus = JobStatus.PAUSED,
+                            newPauseReason = pauseReason,
+                            newDetail = detail,
+                            newTicksElapsed = nextTicks,
+                            newStepStarted = false,
+                            newStepStartTick = -1L,
+                            rule = rule
+                        ).copy(stepOutputs = cleanedOutputs)
+                        return PlanTickOutput(paused, PlanDecision.Pause(pauseReason, paused.detail, rule))
+                    }
+                    val waiting = state.copy(
+                        ticksElapsed = nextTicks,
+                        status = JobStatus.WAITING,
+                        stepOutputs = updatedOutputs
+                    )
+                    return PlanTickOutput(waiting, PlanDecision.WaitTick("waiting_event", "wait_hold"))
+                }
                 val seqHit = evaluateWakeBaseline(wakeSpec, state.stepOutputs[baselineKey], input)
                 val tagHit = evaluateWakeOn(wakeSpec, step, input)
                 val wakeHit = if (tagHit == null) null else (tagHit || seqHit)
@@ -650,7 +725,38 @@ object PlanEngine {
         val wakeSpec = step.wakeOn?.trim()?.takeIf { it.isNotEmpty() }
         var startOutputs = state.stepOutputs
         if (wakeSpec != null) {
-            if (isChangeAfterStartWakeSpec(wakeSpec)) {
+            if (isLocalWatchWakeSpec(wakeSpec)) {
+                val watchData = input.recentStepOutputs[LOCAL_WATCH_PREFIX + step.id]
+                val watchStatus = watchData?.get("status")?.lowercase()
+                if (watchData == null || watchStatus == "fatal_unknown") {
+                    val unknownRule = "wait_unknown_wake_${step.id}"
+                    val detail = watchData?.get("detail")?.takeIf { it.isNotBlank() }
+                        ?: "Wake condition '$wakeSpec' for wait step '${step.id}' cannot be determined without local watch facts"
+                    val paused = state.recordDecision(
+                        newStatus = JobStatus.PAUSED,
+                        newPauseReason = PauseReason.UNKNOWN_EFFECTS,
+                        newDetail = detail,
+                        newTicksElapsed = nextTicks,
+                        newStepStarted = false,
+                        newStepStartTick = -1L,
+                        rule = unknownRule
+                    )
+                    return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, paused.detail, unknownRule))
+                }
+                val isPresentWatch = !wakeSpec.equals("block_changed", ignoreCase = true)
+                if (isPresentWatch && watchStatus == "matched") {
+                    return completeWaitImmediately(state, step, wakeSpec, nextTicks)
+                }
+                val baseline = LinkedHashMap<String, String>()
+                baseline["last_status"] = if (!isPresentWatch && watchStatus == "matched") "not_matched" else (watchStatus ?: "unknown")
+                baseline["baseline_tick"] = input.currentTick.toString()
+                watchData["scope"]?.let { baseline["scope"] = it }
+                watchData["detail"]?.let { baseline["detail"] = it }
+                watchData["unloaded_chunks"]?.let { baseline["unloaded_chunks"] = it }
+                watchData["protected_count"]?.let { baseline["protected_count"] = it }
+                watchData["truncated"]?.let { baseline["truncated"] = it }
+                startOutputs = state.stepOutputs + (WAIT_BASELINE_PREFIX + step.id to baseline.toMap())
+            } else if (isChangeAfterStartWakeSpec(wakeSpec)) {
                 if (wakeSpec.startsWith("inventory_changed:", ignoreCase = true) &&
                     wakeSpec.substringAfter(":").trim().isEmpty()
                 ) {

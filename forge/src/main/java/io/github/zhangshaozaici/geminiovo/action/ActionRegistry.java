@@ -67,6 +67,19 @@ public final class ActionRegistry {
     private static final Set<String> AUTO_EQUIP_ACTIONS = Set.of("break_block", "place_block", "harvest_blocks");
     private static final Set<String> SKIP_IF_AIR_ACTIONS = Set.of("break_block", "harvest_blocks");
     public static final Set<String> SKIPPABLE_ON_FAIL_ACTIONS = Set.of("break_block", "harvest_blocks");
+    public static final Set<String> LOCAL_WATCH_WAKE_TYPES = Set.of(
+        "block_changed", "block_present", "entity_present", "drop_present"
+    );
+    public static final int MAX_LOCAL_WAIT_TICKS = 1200;
+    public static final int MAX_LOCAL_BLOCK_WATCH_RADIUS = 8;
+    public static final int MAX_LOCAL_ENTITY_WATCH_RADIUS = 16;
+    public static final int DEFAULT_LOCAL_BLOCK_WATCH_RADIUS = 0;
+    public static final int DEFAULT_LOCAL_ENTITY_WATCH_RADIUS = 8;
+
+    public static boolean isLocalWatchWakeSpec(@Nullable String wakeOn) {
+        if (wakeOn == null) return false;
+        return LOCAL_WATCH_WAKE_TYPES.contains(wakeOn.trim().toLowerCase(Locale.ROOT));
+    }
 
     public static boolean isSkippableOnFail(@Nullable String type) {
         return type != null && SKIPPABLE_ON_FAIL_ACTIONS.contains(type);
@@ -177,8 +190,8 @@ public final class ActionRegistry {
         register(m, new ActionSpec(
             "wait", "control", false, false, false, false, false, false,
             ActionRegistry::validateWait,
-            s -> s.wakeOn() != null ? withWakeOn(s, s.wakeOn().trim()) : s,
-            "Hold execution for a bounded number of server ticks or until wake_on event."
+            ActionRegistry::canonicalizeWait,
+            "Hold execution for a bounded number of server ticks or until wake_on event/bounded local target watch (block_changed|block_present|entity_present|drop_present)."
         ));
         register(m, new ActionSpec(
             "branch", "control", false, false, false, false, false, false,
@@ -334,7 +347,8 @@ public final class ActionRegistry {
             Map.of("id", "dl1", "type", "deliver_to_owner", "item_id", "minecraft:oak_log", "count", 1)));
         md.put("say", new ActionMetadata(List.of("text"), List.of("reply_to", "emotion", "intensity"),
             Map.of("intensity", 1.0), List.of(), Map.of("id", "s1", "type", "say", "text", "done")));
-        md.put("wait", new ActionMetadata(List.of(), List.of("ticks", "wake_on", "max_wait_ticks", "range"),
+        md.put("wait", new ActionMetadata(List.of(),
+            List.of("ticks", "wake_on", "max_wait_ticks", "range", "pos", "radius", "block_ids", "entity_type", "entity_uuid", "item_id", "item_tag", "dimension_id"),
             Map.of("ticks", 1), List.of(), Map.of("id", "w1", "type", "wait", "ticks", 10)));
         md.put("branch", new ActionMetadata(List.of("condition", "then_steps"), List.of("else_steps"), Map.of(), List.of(),
             Map.of("id", "b1", "type", "branch", "condition", "has_item:minecraft:oak_log", "then_steps", List.of(Map.of("id", "s1", "type", "say", "text", "ok")))));
@@ -698,7 +712,128 @@ public final class ActionRegistry {
         if (s.maxWaitTicks() != null && s.maxWaitTicks() < 0) {
             return "wait step '" + s.id() + "' max_wait_ticks must be non-negative";
         }
+        if (s.wakeOn() != null) {
+            String normWake = s.wakeOn().trim().toLowerCase(Locale.ROOT);
+            for (String localType : LOCAL_WATCH_WAKE_TYPES) {
+                if (normWake.startsWith(localType + ":")) {
+                    return "wait step '" + s.id() + "' local watch wake_on must be '" + localType + "' with structured scope params";
+                }
+            }
+            if (LOCAL_WATCH_WAKE_TYPES.contains(normWake)) {
+                return validateLocalWatchWait(s, normWake);
+            }
+        }
         return null;
+    }
+
+    private static String validateLocalWatchWait(PlanStepDto s, String normWake) {
+        if (s.ticks() != null && (s.ticks() <= 0 || s.ticks() > MAX_LOCAL_WAIT_TICKS)) {
+            return "wait step '" + s.id() + "' " + normWake + " ticks must be in 1.." + MAX_LOCAL_WAIT_TICKS;
+        }
+        if (s.maxWaitTicks() != null && (s.maxWaitTicks() <= 0 || s.maxWaitTicks() > MAX_LOCAL_WAIT_TICKS)) {
+            return "wait step '" + s.id() + "' " + normWake + " max_wait_ticks must be in 1.." + MAX_LOCAL_WAIT_TICKS;
+        }
+        if (s.range() != null && s.range() <= 0.0) {
+            return "wait step '" + s.id() + "' " + normWake + " range must be positive";
+        }
+        if (s.dimensionId() != null && s.dimensionId().isBlank()) {
+            return "wait step '" + s.id() + "' " + normWake + " dimension_id must not be blank";
+        }
+        return switch (normWake) {
+            case "block_changed" -> {
+                if (s.targetPos() == null) {
+                    yield "wait step '" + s.id() + "' block_changed requires pos";
+                }
+                if (s.radius() != null && (s.radius() < 0 || s.radius() > MAX_LOCAL_BLOCK_WATCH_RADIUS)) {
+                    yield "wait step '" + s.id() + "' block_changed radius must be in 0.." + MAX_LOCAL_BLOCK_WATCH_RADIUS;
+                }
+                for (String bid : s.blockIds()) {
+                    if (!isExactResourceId(bid)) {
+                        yield "wait step '" + s.id() + "' block_changed block_ids must contain exact block IDs; got '" + bid + "'";
+                    }
+                }
+                yield null;
+            }
+            case "block_present" -> {
+                if (s.targetPos() == null) {
+                    yield "wait step '" + s.id() + "' block_present requires pos";
+                }
+                if (s.radius() != null && (s.radius() < 0 || s.radius() > MAX_LOCAL_BLOCK_WATCH_RADIUS)) {
+                    yield "wait step '" + s.id() + "' block_present radius must be in 0.." + MAX_LOCAL_BLOCK_WATCH_RADIUS;
+                }
+                if (s.blockIds().isEmpty()) {
+                    yield "wait step '" + s.id() + "' block_present requires non-empty block_ids";
+                }
+                for (String bid : s.blockIds()) {
+                    if (!isExactResourceId(bid)) {
+                        yield "wait step '" + s.id() + "' block_present block_ids must contain exact block IDs; got '" + bid + "'";
+                    }
+                }
+                yield null;
+            }
+            case "entity_present" -> {
+                boolean hasUuid = s.entityUuid() != null && !s.entityUuid().isBlank();
+                boolean hasType = s.entityType() != null && !s.entityType().isBlank();
+                if (!hasUuid && !hasType) {
+                    yield "wait step '" + s.id() + "' entity_present requires entity_uuid or entity_type";
+                }
+                if (s.entityUuid() != null && s.entityUuid().isBlank()) {
+                    yield "wait step '" + s.id() + "' entity_present entity_uuid must not be blank";
+                }
+                if (hasType && !isExactResourceId(s.entityType())) {
+                    yield "wait step '" + s.id() + "' entity_present entity_type must be an exact entity ID; got '" + s.entityType() + "'";
+                }
+                if (s.radius() != null && (s.radius() < 1 || s.radius() > MAX_LOCAL_ENTITY_WATCH_RADIUS)) {
+                    yield "wait step '" + s.id() + "' entity_present radius must be in 1.." + MAX_LOCAL_ENTITY_WATCH_RADIUS;
+                }
+                yield null;
+            }
+            case "drop_present" -> {
+                if (s.radius() != null && (s.radius() < 1 || s.radius() > MAX_LOCAL_ENTITY_WATCH_RADIUS)) {
+                    yield "wait step '" + s.id() + "' drop_present radius must be in 1.." + MAX_LOCAL_ENTITY_WATCH_RADIUS;
+                }
+                if (s.itemId() != null && !isExactResourceId(s.itemId())) {
+                    yield "wait step '" + s.id() + "' drop_present item_id must be an exact item ID; got '" + s.itemId() + "'";
+                }
+                if (s.itemTag() != null && s.itemTag().isBlank()) {
+                    yield "wait step '" + s.id() + "' drop_present item_tag must not be blank";
+                }
+                yield null;
+            }
+            default -> null;
+        };
+    }
+
+    private static PlanStepDto canonicalizeWait(PlanStepDto s) {
+        if (s.wakeOn() == null) {
+            return s;
+        }
+        String trimmedWake = s.wakeOn().trim();
+        String normWake = isLocalWatchWakeSpec(trimmedWake) ? trimmedWake.toLowerCase(Locale.ROOT) : trimmedWake;
+        List<String> src = s.blockIds();
+        boolean trimBlocks = false;
+        for (String bid : src) {
+            if (bid != null && !bid.equals(bid.trim())) {
+                trimBlocks = true;
+                break;
+            }
+        }
+        List<String> normBlocks = src;
+        if (trimBlocks) {
+            List<String> copy = new ArrayList<>(src.size());
+            for (String bid : src) {
+                copy.add(bid == null ? null : bid.trim());
+            }
+            normBlocks = copy;
+        }
+        if (Objects.equals(s.wakeOn(), normWake) && !trimBlocks) {
+            return s;
+        }
+        return copyStep(
+            s, s.range(), s.sprint(), s.direction(), s.itemId(), s.count(), s.hand(), s.clickType(),
+            normWake, s.menuOrigin(), s.selfViewId(),
+            normBlocks, s.order(), s.autoApproach(), s.autoEquip(), s.skipIfAir(), s.onFail()
+        );
     }
 
     private static String validateUseItem(PlanStepDto s) {

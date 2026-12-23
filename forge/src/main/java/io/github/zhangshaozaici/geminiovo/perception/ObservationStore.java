@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -57,6 +58,32 @@ public final class ObservationStore {
     public static final int MAX_DELTA_BASELINES = 64;
     public static final int MAX_DELTA_BASELINE_BYTES = 512 * 1024;
     public static final long DELTA_BASELINE_TTL_TICKS = 6000L;
+    public static final int MAX_LOCAL_WATCH_SNAPSHOTS = 32;
+
+    public record LocalWatchCacheKey(
+        String dimensionId,
+        BlockPosDto center,
+        int radius,
+        int verticalRadius,
+        Set<String> blockIds
+    ) {
+        public LocalWatchCacheKey {
+            dimensionId = AccessPolicy.normalizeDimension(dimensionId);
+            radius = Math.max(0, radius);
+            verticalRadius = Math.max(0, verticalRadius);
+            if (blockIds == null || blockIds.isEmpty()) {
+                blockIds = Set.of();
+            } else {
+                TreeSet<String> sorted = new TreeSet<>();
+                for (String id : blockIds) {
+                    if (id != null && !id.isBlank()) {
+                        sorted.add(id.trim().toLowerCase(java.util.Locale.ROOT));
+                    }
+                }
+                blockIds = Collections.unmodifiableSet(new java.util.LinkedHashSet<>(sorted));
+            }
+        }
+    }
 
     private static final Gson COMPACT_GSON = new GsonBuilder().serializeNulls().create();
     private static final Set<String> VOLATILE_ENVELOPE_FIELDS = Set.of(
@@ -122,6 +149,7 @@ public final class ObservationStore {
     private final Map<AccessPolicy.DimensionPos, CachedContainerSummary> containerCache = new ConcurrentHashMap<>();
     private final Object sameTickLock = new Object();
     private final Object deltaLock = new Object();
+    private final Object localWatchLock = new Object();
     private long sameTickCachedTick = Long.MIN_VALUE;
     private long sameTickCachedEpoch = Long.MIN_VALUE;
     private long deltaBaselineBytes = 0L;
@@ -134,6 +162,13 @@ public final class ObservationStore {
         };
     private final LinkedHashMap<String, DeltaBaselineEntry> deltaBaselines =
         new LinkedHashMap<>(16, 0.75f, true);
+    private final LinkedHashMap<LocalWatchCacheKey, WorldObservation.LocalBlockSnapshot> localWatchCache =
+        new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<LocalWatchCacheKey, WorldObservation.LocalBlockSnapshot> eldest) {
+                return size() > MAX_LOCAL_WATCH_SNAPSHOTS;
+            }
+        };
 
     public long currentVersion() {
         return snapshotVersion.get();
@@ -143,6 +178,7 @@ public final class ObservationStore {
         long next = snapshotVersion.incrementAndGet();
         invalidateSameTickReads();
         clearDeltaBaselines();
+        clearLocalWatchSnapshots();
         return next;
     }
 
@@ -151,6 +187,74 @@ public final class ObservationStore {
         containerCache.clear();
         invalidateSameTickReads();
         clearDeltaBaselines();
+        clearLocalWatchSnapshots();
+    }
+
+    private void clearLocalWatchSnapshots() {
+        synchronized (localWatchLock) {
+            localWatchCache.clear();
+        }
+    }
+
+    public void putLocalWatchSnapshot(LocalWatchCacheKey key, @Nullable WorldObservation.LocalBlockSnapshot snapshot) {
+        if (key == null || snapshot == null) {
+            return;
+        }
+        synchronized (localWatchLock) {
+            if (snapshot.policyVersion() != snapshotVersion.get()) {
+                return;
+            }
+            localWatchCache.put(key, snapshot);
+        }
+    }
+
+    @Nullable
+    public WorldObservation.LocalBlockSnapshot getLocalWatchSnapshot(@Nullable LocalWatchCacheKey key) {
+        if (key == null) {
+            return null;
+        }
+        synchronized (localWatchLock) {
+            WorldObservation.LocalBlockSnapshot snap = localWatchCache.get(key);
+            if (snap == null) {
+                return null;
+            }
+            if (snap.policyVersion() != snapshotVersion.get()) {
+                localWatchCache.remove(key);
+                return null;
+            }
+            return snap;
+        }
+    }
+
+    public void invalidateLocalWatchDimension(@Nullable String dimensionId) {
+        String normDim = AccessPolicy.normalizeDimension(dimensionId);
+        synchronized (localWatchLock) {
+            localWatchCache.entrySet().removeIf(e -> normDim.equals(e.getKey().dimensionId()));
+        }
+    }
+
+    public void invalidateLocalWatchChunk(@Nullable String dimensionId, int cx, int cz) {
+        String normDim = AccessPolicy.normalizeDimension(dimensionId);
+        synchronized (localWatchLock) {
+            localWatchCache.entrySet().removeIf(e ->
+                normDim.equals(e.getKey().dimensionId()) && e.getValue().scope().containsChunk(cx, cz)
+            );
+        }
+    }
+
+    public boolean evictLocalWatchSnapshot(@Nullable LocalWatchCacheKey key) {
+        if (key == null) {
+            return false;
+        }
+        synchronized (localWatchLock) {
+            return localWatchCache.remove(key) != null;
+        }
+    }
+
+    public int localWatchCacheSize() {
+        synchronized (localWatchLock) {
+            return localWatchCache.size();
+        }
     }
 
     private void clearDeltaBaselines() {
