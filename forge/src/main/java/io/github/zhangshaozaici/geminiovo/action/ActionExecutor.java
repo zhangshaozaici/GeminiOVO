@@ -954,6 +954,12 @@ public final class ActionExecutor {
         }
     }
 
+    public static boolean shouldHoldSneakForStep(@Nullable PlanStepDto step) {
+        return step != null
+            && ("move_to".equals(step.type()) || "place_block".equals(step.type()) || "use_block".equals(step.type()))
+            && Boolean.TRUE.equals(step.rawExtras().get("sneak"));
+    }
+
     public void startStep(String jobId, PlanStepDto step, long currentTick) {
         startStep(jobId, -1, step, null, null, currentTick);
     }
@@ -978,6 +984,9 @@ public final class ActionExecutor {
         this.lastActiveJobId = jobId;
         if (step != null && "harvest_blocks".equals(step.type())) {
             this.lastHarvestSummary = null;
+        }
+        if (companion != null) {
+            companion.setHeldSneak(shouldHoldSneakForStep(step));
         }
         PreparedStepHint hint = this.preparedNextStep;
         this.preparedNextStep = null;
@@ -1077,6 +1086,7 @@ public final class ActionExecutor {
         }
         this.pathFollower.setWriteContext(null, false, null, null, false, null, null, null);
         if (companion != null) {
+            companion.setHeldSneak(false);
             if (releaseMovement) {
                 survivalHandler.clearHeldUse(companion);
             }
@@ -1111,6 +1121,9 @@ public final class ActionExecutor {
         PlanStepDto step = stepState.activeStep;
         if (step == null) {
             return new TickOutcome(StepExecutionStatus.IDLE, "");
+        }
+        if (shouldHoldSneakForStep(step) && !companion.isHeldSneak()) {
+            companion.setHeldSneak(true);
         }
         if (!"use_item".equals(step.type()) && survivalHandler.hasHeldUseSession()) {
             survivalHandler.observeHeldUseDuringCompatibleStep(level, companion, currentTick);

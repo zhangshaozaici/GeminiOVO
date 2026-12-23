@@ -2969,6 +2969,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             if (release != null) {
                 rawExtras.put("release", release);
             }
+            if (o.has("sneak") && !o.get("sneak").isJsonNull()) {
+                JsonElement sneakEl = o.get("sneak");
+                if (sneakEl.isJsonPrimitive() && sneakEl.getAsJsonPrimitive().isBoolean()) {
+                    rawExtras.put("sneak", sneakEl.getAsBoolean());
+                } else {
+                    rawExtras.put("sneak", sneakEl.toString());
+                }
+            }
             steps.add(new PlanStepDto(
                 id, type, targetPos, range, sprint, direction, itemId, count,
                 allowPartial, maxWaitTicks, ticks, text, replyTo, condition,

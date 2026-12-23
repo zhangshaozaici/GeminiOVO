@@ -59,6 +59,7 @@ public final class ActionRegistry {
         "break_block", "place_block", "use_block", "harvest_blocks",
         "open_container", "craft", "smelt", "attack_entity", "use_entity", "sleep", "mount_entity"
     );
+    private static final Set<String> SNEAK_ACTIONS = Set.of("move_to", "place_block", "use_block");
     private static final Set<String> VALID_EQUIP_SLOTS = Set.of(
         "mainhand", "offhand", "head", "chest", "legs", "feet", "auto"
     );
@@ -312,7 +313,7 @@ public final class ActionRegistry {
         md.put("look_at", new ActionMetadata(List.of("pos"), List.of("from_step_ref"), Map.of(), List.of(),
             Map.of("id", "l1", "type", "look_at", "pos", pos)));
         md.put("move_to", new ActionMetadata(List.of("pos"),
-            List.of("range", "sprint", "allow_clear", "allow_place", "from_step_ref"), Map.of("range", 2.2), List.of(),
+            List.of("range", "sprint", "sneak", "allow_clear", "allow_place", "from_step_ref"), Map.of("range", 2.2), List.of(),
             Map.of("id", "m1", "type", "move_to", "pos", pos)));
         md.put("follow", new ActionMetadata(List.of(),
             List.of("allow_clear", "allow_place", "max_wait_ticks", "ticks", "sprint"), Map.of("range", 2.5), List.of(),
@@ -344,11 +345,11 @@ public final class ActionRegistry {
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
             List.of(), Map.of("id", "bb1", "type", "break_block", "pos", pos)));
         md.put("place_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "hand", "auto_approach", "auto_equip", "on_fail", "allow_place"),
+            List.of("face", "hand", "sneak", "auto_approach", "auto_equip", "on_fail", "allow_place"),
             Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false, "on_fail", "fail"),
             List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand")));
         md.put("use_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "hand", "auto_approach", "on_fail", "allow_place"),
+            List.of("face", "hand", "sneak", "auto_approach", "on_fail", "allow_place"),
             Map.of("hand", "main_hand", "auto_approach", true, "on_fail", "fail"),
             List.of(), Map.of("id", "ub1", "type", "use_block", "pos", pos, "face", "north", "hand", "main_hand")));
         md.put("select_hotbar", new ActionMetadata(List.of("hotbar_slot"), Map.of(), List.of(),
@@ -759,6 +760,15 @@ public final class ActionRegistry {
         String type = s.type();
         if (s.allowPlace() != null && !ALLOW_PLACE_ACTIONS.contains(type)) {
             return type + " step '" + s.id() + "' does not support allow_place";
+        }
+        if (s.rawExtras().containsKey("sneak")) {
+            Object rawSneak = s.rawExtras().get("sneak");
+            if (!SNEAK_ACTIONS.contains(type)) {
+                return type + " step '" + s.id() + "' does not support sneak";
+            }
+            if (!(rawSneak instanceof Boolean)) {
+                return "Invalid sneak '" + rawSneak + "' on " + type + " step '" + s.id() + "'; expected boolean";
+            }
         }
         if (s.autoApproach() != null && !AUTO_APPROACH_ACTIONS.contains(type)) {
             return type + " step '" + s.id() + "' does not support auto_approach";
