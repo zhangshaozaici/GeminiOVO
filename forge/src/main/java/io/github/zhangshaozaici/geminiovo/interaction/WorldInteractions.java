@@ -26,6 +26,7 @@ import net.minecraft.world.item.FlintAndSteelItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.PlaceOnWaterBlockItem;
+import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.AbstractCauldronBlock;
 import net.minecraft.world.level.block.LiquidBlockContainer;
@@ -43,6 +44,7 @@ import net.minecraftforge.registries.ForgeRegistries;
 import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -381,17 +383,6 @@ public final class WorldInteractions {
         BlockPosDto pos,
         int remainingBreakBudget
     ) {
-        return checkBreakPreconditions(level, companion, accessPolicy, pos, null, remainingBreakBudget);
-    }
-
-    public static PrecheckResult checkBreakPreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto pos,
-        @Nullable Direction face,
-        int remainingBreakBudget
-    ) {
         if (remainingBreakBudget <= 0) {
             return new PrecheckResult(Status.BUDGET_EXHAUSTED, "break_budget exhausted (remaining=" + remainingBreakBudget + ")", null, null);
         }
@@ -410,13 +401,6 @@ public final class WorldInteractions {
         if (speed <= 0.0F) {
             return new PrecheckResult(Status.FAILED, "Block at " + pos.key() + " is unbreakable", null, null);
         }
-        TargetReachPolicy.HitCandidate candidate = TargetReachPolicy.resolveLive(
-            level, companion, TargetReachPolicy.ActionKind.BREAK, pos, null, face,
-            MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null
-        );
-        if (!candidate.reachable()) {
-            return new PrecheckResult(Status.FAILED, candidate.failureReason(), null, null);
-        }
         return new PrecheckResult(Status.OK, "", blockIdOf(state), "minecraft:air", state.toString());
     }
 
@@ -426,24 +410,11 @@ public final class WorldInteractions {
      * abort on stop/replan/target-change/lost-sight, and BEFORE/AFTER verification in one place.
      */
     public static BreakTickResult breakBlockTick(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto pos,
-        @Nullable Direction face,
-        int remainingBreakBudget,
-        BooleanSupplier isStoppedSupplier,
-        @Nullable BreakSession existingSession
-    ) {
-        return breakBlockTick(level, companion, accessPolicy, pos, face, remainingBreakBudget, isStoppedSupplier,
-            existingSession, null, null);
-    }
-
-    public static BreakTickResult breakBlockTick(
         ServerLevel level, CompanionPlayer companion, AccessPolicy accessPolicy, BlockPosDto pos,
         @Nullable Direction face, int remainingBreakBudget, BooleanSupplier isStoppedSupplier,
         @Nullable BreakSession existingSession, @Nullable TargetReachPolicy.HitCandidate aimHint,
-        @Nullable String expectedBlockId
+        @Nullable String expectedBlockId,
+        @Nullable BlockAim aim
     ) {
         if (isStoppedSupplier != null && isStoppedSupplier.getAsBoolean()) {
             if (existingSession != null && existingSession.started) {
@@ -474,26 +445,21 @@ public final class WorldInteractions {
             return new BreakTickResult(Status.PROTECTION_DENIED, "Block at " + pos.key() + " is protected", null);
         }
         Direction lockedFace = (existingSession != null && existingSession.started) ? existingSession.face : face;
-        // The scan supplies only an aim point. The current crosshair below still authorizes the hit.
-        TargetReachPolicy.HitCandidate candidate = aimHint != null && pos.equals(aimHint.targetPos())
-            && existingSession == null ? aimHint : TargetReachPolicy.resolveLive(
-            level, companion, TargetReachPolicy.ActionKind.BREAK, pos, null, lockedFace,
-            MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null
-        );
-        if (!candidate.reachable() || candidate.face() == null) {
-            if (existingSession != null && existingSession.started) {
-                abortBlockBreak(companion, level, existingSession);
+        // An aligned crosshair needs no new probe, especially during a held break.
+        var liveLook = TargetReachPolicy.resolveLookHitLive(level, companion, TargetReachPolicy.ActionKind.BREAK,
+            pos, null, lockedFace, MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null, aim);
+        if (!liveLook.reachable()) {
+            var candidate = aimHint != null && pos.equals(aimHint.targetPos()) && existingSession == null
+                ? aimHint : TargetReachPolicy.resolveLive(level, companion, TargetReachPolicy.ActionKind.BREAK,
+                    pos, null, lockedFace, MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null, null, aim);
+            if (!candidate.reachable() || candidate.hitVec() == null) {
+                if (existingSession != null && existingSession.started) abortBlockBreak(companion, level, existingSession);
+                return new BreakTickResult(Status.FAILED, candidate.failureReason(), null);
             }
-            return new BreakTickResult(Status.FAILED, candidate.failureReason(), null);
+            companion.stepFacingToward(candidate.hitVec(), CompanionPlayer.FacingOwner.AIM);
+            liveLook = TargetReachPolicy.resolveLookHitLive(level, companion, TargetReachPolicy.ActionKind.BREAK,
+                pos, null, lockedFace, MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null, aim);
         }
-
-        Vec3 aimPoint = candidate.hitVec() != null ? candidate.hitVec() : Vec3.atCenterOf(mcPos);
-        companion.stepFacingToward(aimPoint, CompanionPlayer.FacingOwner.AIM);
-
-        TargetReachPolicy.HitCandidate liveLook = TargetReachPolicy.resolveLookHitLive(
-            level, companion, TargetReachPolicy.ActionKind.BREAK, pos, null, lockedFace,
-            MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null
-        );
         if (!liveLook.reachable() || liveLook.face() == null) {
             if (existingSession != null && existingSession.started) {
                 abortBlockBreak(companion, level, existingSession);
@@ -711,36 +677,12 @@ public final class WorldInteractions {
         String dimId = AccessPolicy.dimensionIdOf(level);
         AccessPolicy.ContainerAccess placeAccess = AccessPolicy.ContainerAccess.ALLOWED;
         BlockPosDto explicitSupport = face != null ? BlockPosDto.from(mcPos.relative(face.getOpposite())) : null;
-        final PrecheckResult[] lastSupportDenial = new PrecheckResult[1];
-        TargetReachPolicy.HitCandidate candidate = verifiedLookHit != null ? verifiedLookHit : TargetReachPolicy.resolveLive(
-            level,
-            companion,
-            TargetReachPolicy.ActionKind.PLACE,
-            placePos,
-            explicitSupport,
-            face,
-            MAX_INTERACT_REACH,
-            ClipContext.Fluid.NONE,
-            null,
-            supportDto -> {
-                boolean loaded = level.hasChunkAt(supportDto.toBlockPos());
-                AccessPolicy.ContainerAccess access = loaded
-                    ? accessPolicy.checkContainerAccess(level, supportDto)
-                    : AccessPolicy.ContainerAccess.UNLOADED;
-                PrecheckResult supportDenial = checkPlaceProtection(
-                    accessPolicy, dimId, placePos, true, placeAccess, supportDto, loaded, access
-                );
-                if (supportDenial != null) {
-                    lastSupportDenial[0] = supportDenial;
-                    return false;
-                }
-                return true;
-            }
-        );
+        // Navigation can change the selected hand after its initial check. Recast from the actual eye,
+        // never promote an outline probe to a click just because no verified hit was supplied.
+        var candidate = verifiedLookHit != null ? verifiedLookHit : TargetReachPolicy.resolveLookHitLive(
+            level, companion, TargetReachPolicy.ActionKind.PLACE, placePos, explicitSupport, face,
+            MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null);
         if (!candidate.reachable() || candidate.supportPos() == null || candidate.toBlockHitResult() == null) {
-            if (lastSupportDenial[0] != null) {
-                return new PlacePlan(lastSupportDenial[0], null);
-            }
             return new PlacePlan(new PrecheckResult(Status.FAILED, candidate.failureReason(), null, null), null);
         }
         // Final support + place protection recheck for the chosen candidate
@@ -765,6 +707,22 @@ public final class WorldInteractions {
         return new PlacePlan(new PrecheckResult(Status.OK, "", beforeBlockId, expectedAfterBlockId, placeState.toString()), candidate);
     }
 
+    @Nullable
+    private static String stateMismatch(@Nullable BlockState state, Map<String,String> expected) {
+        if (state == null) return "no native placement state";
+        for (var entry : expected.entrySet()) {
+            var property = state.getBlock().getStateDefinition().getProperty(entry.getKey());
+            if (property == null || property.getValue(entry.getValue()).filter(v -> v.equals(state.getValue(property))).isEmpty())
+                return "expected " + entry.getKey() + "=" + entry.getValue() + ", got " + state;
+        }
+        return null;
+    }
+
+    // A sided success often returns CONSUME on a server. Sustained use owns its own arm pose.
+    static void swingAfterUse(CompanionPlayer player, InteractionHand hand, InteractionResult result) {
+        if (result.shouldSwing() || (result == InteractionResult.CONSUME && !player.isUsingItem())) player.swing(hand, true);
+    }
+
     public static ActionResult placeBlock(
         ServerLevel level,
         CompanionPlayer companion,
@@ -776,7 +734,7 @@ public final class WorldInteractions {
         @Nullable String expectedItemId
     ) {
         return placeBlockWithHit(
-            level, companion, accessPolicy, placePos, face, hand, remainingPlaceBudget, expectedItemId, null
+            level, companion, accessPolicy, placePos, face, hand, remainingPlaceBudget, expectedItemId, null, Map.of(), true
         );
     }
 
@@ -789,7 +747,8 @@ public final class WorldInteractions {
         InteractionHand hand,
         int remainingPlaceBudget,
         @Nullable String expectedItemId,
-        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit
+        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit,
+        Map<String,String> expected, boolean autoSecondaryUse
     ) {
         PlacePlan plan = planPlace(level, companion, accessPolicy, placePos, face, hand,
             remainingPlaceBudget, expectedItemId, verifiedLookHit);
@@ -807,19 +766,25 @@ public final class WorldInteractions {
         ItemStack held = companion.getItemInHand(hand);
         PacketEvidenceBus.SlotItemSnapshot handBefore = PacketEvidenceBus.captureItemStack(-1, held);
 
-        if (verifiedLookHit == null) {
-            companion.stepFacingToward(hit.getLocation(), CompanionPlayer.FacingOwner.AIM);
-        }
-        companion.swing(hand, true);
         InteractionResult result;
         boolean wasSneaking = companion.isShiftKeyDown();
         AbstractContainerMenu previousMenu = companion.containerMenu;
         try {
-            companion.setShiftKeyDown(true);
+            if (autoSecondaryUse) companion.setShiftKeyDown(true);
+            if (!expected.isEmpty()) {
+                BlockItem item = (BlockItem) held.getItem();
+                BlockPlaceContext context = item.updatePlacementContext(new BlockPlaceContext(companion, hand, held, hit));
+                if (context == null || !context.getClickedPos().equals(mcPos))
+                    return new ActionResult(Status.FAILED, "Native placement would redirect the requested position", null, null);
+                BlockState preview = item.getBlock().getStateForPlacement(context);
+                String mismatch = stateMismatch(preview, expected);
+                if (mismatch != null) return new ActionResult(Status.FAILED, "Placement preview: " + mismatch, null, null);
+            }
             result = companion.gameMode.useItemOn(companion, level, held, hand, hit);
         } finally {
             companion.setShiftKeyDown(wasSneaking);
         }
+        swingAfterUse(companion, hand, result);
         if (companion.containerMenu != previousMenu) {
             if (companion.containerMenu.getCarried().isEmpty()) companion.closeContainer();
             return new ActionResult(Status.FAILED, "Unexpected menu during block placement", null, null);
@@ -842,6 +807,13 @@ public final class WorldInteractions {
             blockIdOf(afterState).equals(check.expectedAfterBlockId())
                 || (handChanged && result.consumesAction() && !afterState.isAir())
         );
+        if (!expected.isEmpty() && (blockChanged || handChanged)) {
+            String mismatch = stateMismatch(afterState, expected);
+            if (mismatch != null || !blockIdOf(afterState).equals(check.expectedAfterBlockId())) {
+                return new ActionResult(Status.UNKNOWN_EFFECT, "Placement changed world or hand but failed verification: "
+                    + (mismatch != null ? mismatch : blockIdOf(afterState)), check.beforeBlockId(), blockIdOf(afterState), true);
+            }
+        }
         if (placedExpected) {
             return new ActionResult(
                 Status.COMPLETED_ACTION,
@@ -949,27 +921,6 @@ public final class WorldInteractions {
         return null;
     }
 
-    public static PrecheckResult checkUseBlockPreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto pos
-    ) {
-        return checkUseBlockPreconditions(level, companion, accessPolicy, pos, Direction.UP, InteractionHand.MAIN_HAND, 0);
-    }
-
-    public static PrecheckResult checkUseBlockPreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto pos,
-        @Nullable Direction face,
-        @Nullable InteractionHand hand,
-        int remainingPlaceBudget
-    ) {
-        return planUseBlock(level, companion, accessPolicy, pos, face, hand, remainingPlaceBudget, null).precheck();
-    }
-
     private static UseBlockPlan planUseBlock(
         ServerLevel level,
         CompanionPlayer companion,
@@ -999,18 +950,10 @@ public final class WorldInteractions {
         InteractionHand effectiveHand = hand == null ? InteractionHand.MAIN_HAND : hand;
         ItemStack held = companion.getItemInHand(effectiveHand);
         ClipContext.Fluid fluidMode = TargetReachPolicy.fluidModeForHeldItem(held, TargetReachPolicy.ActionKind.USE_BLOCK);
-        TargetReachPolicy.HitCandidate candidate;
-        if (verifiedLookHit != null && verifiedLookHit.reachable()
-            && verifiedLookHit.face() != null && verifiedLookHit.toBlockHitResult() != null) {
-            candidate = verifiedLookHit;
-        } else {
-            candidate = TargetReachPolicy.resolveLive(
-                level, companion, TargetReachPolicy.ActionKind.USE_BLOCK, pos, null, face,
-                MAX_INTERACT_REACH, fluidMode, null
-            );
-        }
-        if (!candidate.reachable() || candidate.face() == null || candidate.toBlockHitResult() == null) {
-            return new UseBlockPlan(new PrecheckResult(Status.FAILED, candidate.failureReason(), null, null), null);
+        TargetReachPolicy.HitCandidate candidate = verifiedLookHit;
+        if (candidate == null || !candidate.reachable() || candidate.face() == null || candidate.toBlockHitResult() == null
+            || !candidate.hitBlockPos().equals(mcPos) || (face != null && face != candidate.face())) {
+            return new UseBlockPlan(new PrecheckResult(Status.FAILED, "No matching live use_block hit", null, null), null);
         }
         Direction hitFace = candidate.face();
         BlockState targetState = level.getBlockState(mcPos);
@@ -1066,21 +1009,15 @@ public final class WorldInteractions {
         AccessPolicy accessPolicy,
         BlockPosDto pos,
         @Nullable Direction face,
-        InteractionHand hand
-    ) {
-        return useBlock(level, companion, accessPolicy, pos, face, hand, 0);
-    }
-
-    public static ActionResult useBlock(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto pos,
-        @Nullable Direction face,
         @Nullable InteractionHand hand,
         int remainingPlaceBudget
     ) {
-        return useBlockWithHit(level, companion, accessPolicy, pos, face, hand, remainingPlaceBudget, null);
+        InteractionHand active = hand == null ? InteractionHand.MAIN_HAND : hand;
+        var kind = TargetReachPolicy.ActionKind.USE_BLOCK;
+        var fluid = TargetReachPolicy.fluidModeForHeldItem(companion.getItemInHand(active), kind);
+        var actual = TargetReachPolicy.resolveLookHitLive(level, companion, kind, pos, null, face, MAX_INTERACT_REACH, fluid, null);
+        if (!actual.reachable()) return new ActionResult(Status.FAILED, actual.failureReason(), null, null);
+        return useBlockWithHit(level, companion, accessPolicy, pos, face, active, remainingPlaceBudget, actual);
     }
 
     public static ActionResult useBlockWithHit(
@@ -1133,10 +1070,6 @@ public final class WorldInteractions {
         boolean mayPlace = mayPlaceOrModifyAdjacent(held);
         boolean canFallbackToItemUse = needsItemUseFallback(held);
 
-        if (verifiedLookHit == null) {
-            companion.stepFacingToward(hit.getLocation(), CompanionPlayer.FacingOwner.AIM);
-        }
-        companion.swing(effectiveHand, true);
         InteractionResult result = companion.gameMode.useItemOn(companion, level, held, effectiveHand, hit);
         companion.inventoryMenu.broadcastChanges();
         if (companion.containerMenu != null) {
@@ -1172,6 +1105,7 @@ public final class WorldInteractions {
             }
         }
 
+        swingAfterUse(companion, effectiveHand, result);
         if (!level.hasChunkAt(mcPos)) {
             return new ActionResult(
                 Status.UNKNOWN_EFFECT,
@@ -1355,8 +1289,8 @@ public final class WorldInteractions {
             return new ActionResult(Status.FAILED, "No item held in " + hand.name(), null, null);
         }
         PacketEvidenceBus.SlotItemSnapshot handBefore = PacketEvidenceBus.captureItemStack(-1, held);
-        companion.swing(hand, true);
         InteractionResult result = companion.gameMode.useItem(companion, level, held, hand);
+        swingAfterUse(companion, hand, result);
         companion.inventoryMenu.broadcastChanges();
         PacketEvidenceBus.SlotItemSnapshot handAfter = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(hand));
         boolean handChanged = !handAfter.equals(handBefore);

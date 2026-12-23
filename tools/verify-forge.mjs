@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 // One run owns one disposable server, home, writer and lifecycle. No user endpoint fallback.
+import { loopbackPort, startWitness } from "./observer/witness.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -12,8 +13,12 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "placement", "batch", "series", "stop"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "placement", "precision", "observer", "batch", "series", "stop"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
+if (mode === "observer" && !process.argv.includes("--open-game-window"))
+  throw Error("Observer opens Minecraft and may capture the mouse. Run only on an available desktop with --open-game-window.");
+const gamePort = mode === "observer" ? await loopbackPort() : 0;
+let witness;
 const dir = await mkdtemp(path.join(tmpdir(), "geminiovo-verify-"));
 const home = path.join(dir, "home");
 const evidence = path.join(root, "build", "verification", path.basename(dir) + ".json");
@@ -49,7 +54,7 @@ async function seed() {
   await mkdir(home);
   await writeFile(path.join(dir, "eula.txt"), "eula=true\n");
   await writeFile(path.join(dir, "server.properties"),
-    "server-ip=127.0.0.1\nserver-port=0\nlevel-type=minecraft\\:flat\nlevel-seed=1234\ndifficulty=peaceful\nspawn-protection=0\nview-distance=3\nsimulation-distance=3\nenable-rcon=false\n");
+    "server-ip=127.0.0.1\nserver-port=" + gamePort + "\n" + (gamePort ? "online-mode=false\nenforce-secure-profile=false\n" : "") + "level-type=minecraft\\:flat\nlevel-seed=1234\ndifficulty=peaceful\nspawn-protection=0\nview-distance=3\nsimulation-distance=3\nenable-rcon=false\n");
   await writeFile(path.join(home, "binding.json"), JSON.stringify({ owner_uuid: randomUUID(), owner_name: "TestHost" }));
 }
 
@@ -251,6 +256,101 @@ async function drive() {
     check(duplicate.deduplicated && duplicate.job_id === result.job_id && await scan("minecraft:cobblestone") === count,
       "same request returns original job without replay");
   }
+  if (mode === "observer") {
+    witness = await startWitness(root, dir, gamePort, process.argv.includes("--offline"));
+    await witness.wait("joined");
+    child.stdin.write("gamemode spectator Witness\ntp Witness " + [origin.x + 4.5, origin.y + 1, origin.z - 2.5, 51, 15].join(" ") + "\n");
+    await witness.wait("render.csv");
+    check(true, "independent client rendered the remote companion");
+    await sleep(1200);
+  }
+  if (mode === "all" || mode === "precision" || mode === "observer") {
+    const start = (await call("companion_status")).position;
+    const support = { ...start, z: start.z + 3 };
+    const at = (dx, dz = 2) => ({ ...start, x: start.x + dx, z: start.z + dz });
+    const cells = [[-1, "oak_slab", { type: "top" }], [0, "oak_slab", { type: "bottom" }],
+      [1, "oak_stairs", { half: "top", facing: "south" }]];
+    const read = async (id, pos) => (await call("observe", { scope: "blocks", block_pos: pos, radius: 1,
+      vertical_radius: 1, item_filter: "minecraft:" + id, detail: "full" })).blocks.blocks.find(b =>
+        b.pos.x === pos.x && b.pos.z === pos.z && b.pos.y === pos.y);
+    child.stdin.write("fill " + [start.x - 1, start.y, support.z, start.x + 1, start.y, support.z].join(" ") +
+      " minecraft:stone\ngive @a minecraft:oak_slab 2\ngive @a minecraft:oak_stairs 1\n");
+    for (let i = 0; i < 40 && !(await read("stone", support)); i++) await sleep(100);
+    check(await read("stone", support), "precision backstop ready");
+    const steps = cells.map(([x, id, expect], i) => ({ id: "p" + i, type: "place_block", pos: at(x),
+      face: "north", aim: { u: 0.5, v: i === 1 ? 0.24 : 0.76, tolerance: 0.09, yaw: 0, yaw_tolerance: 35 },
+      expect_state: expect, item_id: "minecraft:" + id, auto_equip: true, auto_approach: true }));
+    const began = performance.now();
+    const outcome = await call("plan_submit", { request_id: "precision", wait_s: 12, steps,
+      budget: { max_ticks: 200, max_steps: steps.length, break_budget: 0, place_budget: steps.length } });
+    const ms = Math.round(performance.now() - began);
+    const states = [];
+    for (const [x, id] of cells) states.push((await read(id, at(x)))?.properties ?? {});
+    console.log("Precision", outcome.status, states, ms);
+    check(outcome.status === "completed" && cells.every(([, , expected], i) =>
+      Object.entries(expected).every(([k, v]) => states[i][k] === v)), "same face supports distinct hit regions and orientation", { states, ms });
+    const impossible = at(-1, -2);
+    child.stdin.write("give @a minecraft:oak_slab 1\n");
+    const count = async () => (await call("observe", { scope: "inventory", item_filter: "minecraft:oak_slab" }))
+      .inventory.reduce((n, item) => n + item.count, 0);
+    for (let i = 0; i < 40 && !(await count()); i++) await sleep(100);
+    check(await count() === 1, "one remaining item for negative control");
+    const rejected = await call("plan_submit", { request_id: "wrong-state", wait_s: 8,
+      steps: [{ ...steps[0], pos: impossible, face: "up", aim: { u: 0.5, v: 0.5 }, auto_approach: false }],
+      budget: { max_ticks: 120, max_steps: 1, break_budget: 0, place_budget: 1 } });
+    const negative = await call("plan_query", { request_id: "wrong-state", detail: "summary" });
+    console.log("Impossible placement", rejected.status, "remaining", await count());
+    check(rejected.status === "failed" && /Placement preview/.test(negative.detail) && !(await read("oak_slab", impossible)) && await count() === 1,
+      "incompatible native state rejected before use");
+
+    // A different item and surface axis, followed by a moving off-hand hold and explicit cancellation.
+    const across = at(1, -2);
+    child.stdin.write("setblock " + [across.x, across.y, across.z - 1].join(" ") +
+      " minecraft:stone\ngive @a[name=!Witness] minecraft:oak_stairs 1\n");
+    for (let i = 0; i < 40 && !(await read("stone", at(1, -3))); i++) await sleep(100);
+    const flipped = await call("plan_submit", { request_id: "opposite", wait_s: 10,
+      steps: [{ ...steps[2], pos: across, face: "south", aim: { u: 0.5, v: 0.28, yaw: 180, yaw_tolerance: 40 },
+        expect_state: { facing: "north", half: "bottom" } }],
+      budget: { max_ticks: 160, max_steps: 1, break_budget: 0, place_budget: 1 } });
+    const opposite = (await read("oak_stairs", across))?.properties;
+    check(flipped.status === "completed" && opposite?.facing === "north" && opposite.half === "bottom",
+      "opposite view across yaw wrap and lower side hit", { opposite });
+    const log = at(-2, 1);
+    child.stdin.write("give @a[name=!Witness] minecraft:birch_log 1\nitem replace entity @a[name=!Witness] weapon.offhand with minecraft:shield\n");
+    for (let i = 0; i < 40 && !(await call("observe", { scope: "inventory", item_filter: "minecraft:birch_log" })).inventory.length; i++) await sleep(100);
+    const before = (await call("companion_status", { include_metrics: true })).metrics;
+    const flow = [
+      { id: "side", type: "move_to", pos: at(-2, -1), range: 0.5, sneak: true },
+      { id: "axis", type: "place_block", pos: log, face: "up", aim: { u: 0.32, v: 0.67, tolerance: 0.12 },
+        expect_state: { axis: "y" }, item_id: "minecraft:birch_log", auto_equip: true, sneak: true },
+      { id: "guard", type: "use_item", hand: "off_hand", end_mode: "hold" },
+      { id: "walk", type: "move_to", pos: at(0, -1), range: 0.5 },
+      { id: "lower", type: "use_item", hand: "off_hand", end_mode: "cancel" },
+      { id: "turn", type: "look_at", pos: at(3, 0) },
+      { id: "back", type: "look_at", pos: at(-3, -2) }
+    ];
+    const move = await call("plan_submit", { request_id: "moving", wait_s: 18, steps: flow,
+      budget: { max_ticks: 330, max_steps: flow.length, break_budget: 0, place_budget: 1 } });
+    const done = await call("plan_query", { request_id: "moving", detail: "summary" });
+    const after = await call("companion_status", { include_metrics: true });
+    const m = after.metrics;
+    console.log("Movement", move.status, done.completed_steps, (done.detail ?? "").replace(/[^A-Za-z _]/g, "").slice(0, 80));
+    console.log("Axis and final offset", (await read("birch_log", log))?.properties?.axis, after.position.x - start.x, after.position.z - start.z);
+    check(move.status === "completed" && done.completed_steps === flow.length && (await read("birch_log", log))?.properties?.axis === "y"
+      && after.position.x === start.x && after.position.z === start.z - 1, "one plan walks, places on a different axis, holds offhand while moving, cancels and turns",
+      { steps: done.completed_steps, ticks: m.physics_advance_count - before.physics_advance_count,
+        tickMedianMs: m.tick_median_ms, tickP95Ms: m.tick_p95_ms, lookahead: m.lookahead.attempts - before.lookahead.attempts });
+
+  }
+  if (mode === "observer") {
+    await sleep(1100);
+    const metrics = await witness.metrics();
+    console.log("Rendered", metrics);
+    check(metrics.samples > 5 && metrics.swingSamples > 0 && metrics.pitchSpan > 3 && metrics.headBodyMax > 1 &&
+      metrics.crouching > 0 && metrics.using > 0 && metrics.movingWhileUsing > 0 && metrics.released,
+      "remote player rendered head, body, swing, crouch and moving use followed by cancellation", metrics);
+    if (process.argv.includes("--capture")) await witness.capture(evidence.replace(/\.json$/, ".png"));
+  }
   if (mode === "all" || mode === "stop") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });
     await call("stop");
@@ -298,7 +398,7 @@ async function shutdown() {
 }
 async function cleanup() {
   try {
-    await shutdown();
+    try { if (witness) await witness.close(); } finally { await shutdown(); }
   } finally {
     if (path.dirname(dir) !== tmpdir() || !path.basename(dir).startsWith("geminiovo-verify-")) throw Error("Unexpected scratch directory");
     if (closed || !child) await rm(dir, { recursive: true, force: true, maxRetries: 4 });

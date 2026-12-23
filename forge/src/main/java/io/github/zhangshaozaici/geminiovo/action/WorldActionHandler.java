@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.action;
 
+import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
 import io.github.zhangshaozaici.geminiovo.action.ActionExecutor.StepExecutionState;
 import io.github.zhangshaozaici.geminiovo.action.ActionExecutor.TickOutcome;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
@@ -37,6 +38,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 /**
  * Handles synchronous world-interaction actions: break_block, place_block, use_block,
@@ -524,7 +526,7 @@ public final class WorldActionHandler {
             }
             int remainingBudget = exec.remainingBreakBudgetSupplier.getAsInt();
             WorldInteractions.PrecheckResult pre = WorldInteractions.checkBreakPreconditions(
-                level, companion, exec.accessPolicy, pos, face, remainingBudget
+                level, companion, exec.accessPolicy, pos, remainingBudget
             );
             if (!pre.allowed()) {
                 return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(pre.status()), pre.detail()));
@@ -534,7 +536,7 @@ public final class WorldActionHandler {
                 Direction preferredFace = exec.activeDirectHintPreferredFace(pos, face, InteractionHand.MAIN_HAND);
                 TargetReachPolicy.HitCandidate cand = TargetReachPolicy.resolveLiveWithPreferredFace(
                     level, companion, TargetReachPolicy.ActionKind.BREAK, pos, null, face, preferredFace,
-                    WorldInteractions.MAX_INTERACT_REACH, ClipContext.Fluid.NONE, exec.tickBudget(currentTick), null
+                    WorldInteractions.MAX_INTERACT_REACH, ClipContext.Fluid.NONE, exec.tickBudget(currentTick), null, BlockAim.of(step)
                 );
                 if (cand.reachable() && cand.hitVec() != null) {
                     companion.stepFacingToward(cand.hitVec(), CompanionPlayer.FacingOwner.AIM);
@@ -553,7 +555,7 @@ public final class WorldActionHandler {
         }
 
         int remainingBudget = exec.remainingBreakBudgetSupplier.getAsInt();
-        WorldInteractions.BreakTickResult res = exec.tickActiveBreak(level, companion, pos, face, remainingBudget);
+        WorldInteractions.BreakTickResult res = exec.tickActiveBreak(level, companion, pos, face, remainingBudget, null, null, BlockAim.of(step));
         if (res.status() == WorldInteractions.Status.IN_PROGRESS) {
             if (res.session() != null) {
                 st.actionIssued = true;
@@ -569,6 +571,28 @@ public final class WorldActionHandler {
         }
         aimWaitTicks = 0;
         return settleBreakResult(exec, companion, res, currentTick);
+    }
+
+    private record Alignment(TargetReachPolicy.HitCandidate hit, boolean turning) {}
+
+    private Alignment alignForClick(
+        ServerLevel level, CompanionPlayer companion, PlanStepDto step, BlockPosDto pos,
+        TargetReachPolicy.ActionKind kind, @Nullable BlockPosDto support, @Nullable Direction face,
+        InteractionHand hand, ClipContext.Fluid fluid, @Nullable Predicate<BlockPosDto> filter, long tick
+    ) {
+        companion.releaseAutonomousMovement();
+        BlockAim aim = BlockAim.of(step);
+        var actual = TargetReachPolicy.resolveLookHitLive(level, companion, kind, pos, support, face,
+            WorldInteractions.MAX_INTERACT_REACH, fluid, filter, aim);
+        if (actual.reachable()) return new Alignment(actual, false);
+        var candidate = TargetReachPolicy.resolveLiveWithPreferredFace(level, companion, kind, pos, support, face,
+            exec.activeDirectHintPreferredFace(pos, face, hand), WorldInteractions.MAX_INTERACT_REACH,
+            fluid, exec.tickBudget(tick), filter, aim);
+        if (!candidate.reachable() || candidate.hitVec() == null) return new Alignment(candidate, false);
+        companion.stepFacingToward(candidate.hitVec(), CompanionPlayer.FacingOwner.AIM);
+        var hit = TargetReachPolicy.resolveLookHitLive(level, companion, kind, pos, support, face,
+            WorldInteractions.MAX_INTERACT_REACH, fluid, filter, aim);
+        return new Alignment(hit, !hit.reachable());
     }
 
     TickOutcome executePlaceBlock(
@@ -630,43 +654,30 @@ public final class WorldActionHandler {
             );
             if (approach != null) return approach;
         }
-        companion.releaseAutonomousMovement();
-        var supportFilter = exec.buildPlaceSupportFilter(level, pos);
-        Direction preferredFace = exec.activeDirectHintPreferredFace(pos, face, hand);
-        TargetReachPolicy.HitCandidate cand = TargetReachPolicy.resolveLiveWithPreferredFace(
-            level, companion, TargetReachPolicy.ActionKind.PLACE, pos, explicitSupport, face, preferredFace,
-            WorldInteractions.MAX_INTERACT_REACH, ClipContext.Fluid.NONE, exec.tickBudget(currentTick), supportFilter
-        );
-        if (!cand.reachable() || cand.hitVec() == null) {
-            if (ActionExecutor.isReachBudgetExhausted(cand.failureReason())) {
+        var alignment = alignForClick(level, companion, step, pos, TargetReachPolicy.ActionKind.PLACE,
+            explicitSupport, face, hand, ClipContext.Fluid.NONE, exec.buildPlaceSupportFilter(level, pos), currentTick);
+        var liveLook = alignment.hit();
+        if (!liveLook.reachable()) {
+            if (ActionExecutor.isReachBudgetExhausted(liveLook.failureReason())) {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Waiting for reach budget on " + pos.key());
             }
-            if (ActionExecutor.shouldAutoApproach(step)) {
+            if (alignment.turning() && ++aimWaitTicks <= MAX_AIM_WAIT_TICKS) {
+                return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Aiming at " + pos.key());
+            }
+            if (!alignment.turning() && ActionExecutor.shouldAutoApproach(step)) {
                 TickOutcome lean = maybeLeanOutForPlace(level, companion, pos, face);
                 if (lean != null) return lean;
             }
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, cand.failureReason()));
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, liveLook.failureReason()));
         }
         this.placeLeanTicks = 0;
-        companion.stepFacingToward(cand.hitVec(), CompanionPlayer.FacingOwner.AIM);
-        TargetReachPolicy.HitCandidate liveLook = TargetReachPolicy.resolveLookHitLive(
-            level, companion, TargetReachPolicy.ActionKind.PLACE, pos, explicitSupport, face,
-            WorldInteractions.MAX_INTERACT_REACH, ClipContext.Fluid.NONE, supportFilter
-        );
-        if (!liveLook.reachable()) {
-            aimWaitTicks++;
-            if (aimWaitTicks > MAX_AIM_WAIT_TICKS) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, liveLook.failureReason()));
-            }
-            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Aiming at support face for " + pos.key());
-        }
         if (exec.shouldDeferWorldWrite(currentTick)) {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Aligned for place_block at " + pos.key());
         }
         aimWaitTicks = 0;
         exec.stepState.actionIssued = true;
         WorldInteractions.ActionResult res = WorldInteractions.placeBlockWithHit(
-            level, companion, exec.accessPolicy, pos, face, hand, remainingBudget, step.itemId(), liveLook
+            level, companion, exec.accessPolicy, pos, face, hand, remainingBudget, step.itemId(), liveLook, BlockAim.expected(step), step.rawExtras().get("sneak") == null
         );
         return settlePlaceResult(exec, companion, res, currentTick);
     }
@@ -701,48 +712,29 @@ public final class WorldActionHandler {
         ClipContext.Fluid fluidMode = TargetReachPolicy.fluidModeForHeldItem(
             companion.getItemInHand(hand), TargetReachPolicy.ActionKind.USE_BLOCK
         );
+        AccessPolicy.ContainerAccess access = exec.accessPolicy.checkContainerAccess(level, pos);
+        if (access != AccessPolicy.ContainerAccess.ALLOWED) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
+                "Block at " + pos.key() + " denied by protection (" + access.wire() + ")"));
+        }
         if (ActionExecutor.shouldAutoApproach(step)) {
-            AccessPolicy.ContainerAccess access = exec.accessPolicy.checkContainerAccess(level, pos);
-            if (access != AccessPolicy.ContainerAccess.ALLOWED) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
-                    "Block at " + pos.key() + " denied by protection (" + access.wire() + ")"));
-            }
             TickOutcome approach = exec.maybeRunAtomicApproach(
                 level, companion, step, pos, TargetReachPolicy.ActionKind.USE_BLOCK, null, face, fluidMode, currentTick
             );
             if (approach != null) return approach;
         }
         int remainingPlaceBudget = exec.remainingPlaceBudgetSupplier.getAsInt();
-        WorldInteractions.PrecheckResult pre = WorldInteractions.checkUseBlockPreconditions(
-            level, companion, exec.accessPolicy, pos, face, hand, remainingPlaceBudget
-        );
-        if (!pre.allowed()) {
-            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(pre.status()), pre.detail()));
-        }
-
-        companion.releaseAutonomousMovement();
-        Direction preferredFace = exec.activeDirectHintPreferredFace(pos, face, hand);
-        TargetReachPolicy.HitCandidate cand = TargetReachPolicy.resolveLiveWithPreferredFace(
-            level, companion, TargetReachPolicy.ActionKind.USE_BLOCK, pos, null, face, preferredFace,
-            WorldInteractions.MAX_INTERACT_REACH, fluidMode, exec.tickBudget(currentTick), null
-        );
-        if (!cand.reachable() || cand.hitVec() == null) {
-            if (ActionExecutor.isReachBudgetExhausted(cand.failureReason())) {
+        var alignment = alignForClick(level, companion, step, pos, TargetReachPolicy.ActionKind.USE_BLOCK,
+            null, face, hand, fluidMode, null, currentTick);
+        var liveLook = alignment.hit();
+        if (!liveLook.reachable()) {
+            if (ActionExecutor.isReachBudgetExhausted(liveLook.failureReason())) {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Waiting for reach budget on " + pos.key());
             }
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, cand.failureReason()));
-        }
-        companion.stepFacingToward(cand.hitVec(), CompanionPlayer.FacingOwner.AIM);
-        TargetReachPolicy.HitCandidate liveLook = TargetReachPolicy.resolveLookHitLive(
-            level, companion, TargetReachPolicy.ActionKind.USE_BLOCK, pos, null, face,
-            WorldInteractions.MAX_INTERACT_REACH, fluidMode, null
-        );
-        if (!liveLook.reachable()) {
-            aimWaitTicks++;
-            if (aimWaitTicks > MAX_AIM_WAIT_TICKS) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, liveLook.failureReason()));
+            if (alignment.turning() && ++aimWaitTicks <= MAX_AIM_WAIT_TICKS) {
+                return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Aiming at " + pos.key());
             }
-            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Aiming at " + pos.key());
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, liveLook.failureReason()));
         }
         if (exec.shouldDeferWorldWrite(currentTick)) {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Aligned for use_block at " + pos.key());

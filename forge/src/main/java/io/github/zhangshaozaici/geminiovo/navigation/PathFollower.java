@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.navigation;
 
+import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
 import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
@@ -152,6 +153,7 @@ public final class PathFollower {
     private GoalMode goalMode = GoalMode.MOVE_TO;
     @Nullable private TargetReachPolicy.ActionKind interactionKind = null;
     @Nullable private Direction interactionFace = null;
+    @Nullable private BlockAim interactionAim;
     @Nullable private Double interactionMaxReach = null;
     private ClipContext.Fluid interactionFluidMode = ClipContext.Fluid.NONE;
     @Nullable private List<BlockPosDto> interactionBonusTargets = null;
@@ -511,6 +513,7 @@ public final class PathFollower {
         goalMode = GoalMode.MOVE_TO;
         interactionKind = null;
         interactionFace = null;
+        interactionAim = null;
         interactionMaxReach = null;
         interactionFluidMode = ClipContext.Fluid.NONE;
         interactionBonusTargets = null;
@@ -723,7 +726,7 @@ public final class PathFollower {
     ) {
         return startOrContinueInternal(
             level, companion, target, range, sprinting, policy, true, allowClear, breakBudget,
-            GoalMode.MOVE_TO, null, null, null, ClipContext.Fluid.NONE, null
+            GoalMode.MOVE_TO, null, null, null, ClipContext.Fluid.NONE, null, null
         );
     }
 
@@ -759,11 +762,26 @@ public final class PathFollower {
         boolean sprinting,
         @Nullable AccessPolicy policy
     ) {
+        return startOrContinueInteraction(level, companion, target, actionKind, requestedFace, maxReachOverride, fluidMode, sprinting, policy, null);
+    }
+
+    public FollowStatus startOrContinueInteraction(
+        ServerLevel level,
+        CompanionPlayer companion,
+        BlockPosDto target,
+        TargetReachPolicy.ActionKind actionKind,
+        @Nullable Direction requestedFace,
+        @Nullable Double maxReachOverride,
+        @Nullable ClipContext.Fluid fluidMode,
+        boolean sprinting,
+        @Nullable AccessPolicy policy,
+        @Nullable BlockAim aim
+    ) {
         return startOrContinueInternal(
             level, companion, target,
             TargetReachPolicy.effectiveReach(actionKind, maxReachOverride),
             sprinting, policy, false, this.allowClear, this.remainingBreakBudget,
-            GoalMode.INTERACTION, actionKind, requestedFace, maxReachOverride, fluidMode, null
+            GoalMode.INTERACTION, actionKind, requestedFace, maxReachOverride, fluidMode, null, aim
         );
     }
 
@@ -784,7 +802,7 @@ public final class PathFollower {
             level, companion, target,
             TargetReachPolicy.effectiveReach(actionKind, maxReachOverride),
             sprinting, policy, true, allowClear, breakBudget,
-            GoalMode.INTERACTION, actionKind, requestedFace, maxReachOverride, ClipContext.Fluid.NONE, bonusTargets
+            GoalMode.INTERACTION, actionKind, requestedFace, maxReachOverride, ClipContext.Fluid.NONE, bonusTargets, null
         );
     }
 
@@ -801,7 +819,7 @@ public final class PathFollower {
     ) {
         return startOrContinueInternal(
             level, companion, target, range, sprinting, policy, explicitClearConfig, requestedAllowClear, requestedBreakBudget,
-            GoalMode.MOVE_TO, null, null, null, ClipContext.Fluid.NONE, null
+            GoalMode.MOVE_TO, null, null, null, ClipContext.Fluid.NONE, null, null
         );
     }
 
@@ -820,7 +838,7 @@ public final class PathFollower {
         @Nullable Direction requestedFace,
         @Nullable Double requestedMaxReach,
         @Nullable ClipContext.Fluid requestedFluidMode,
-        @Nullable List<BlockPosDto> requestedBonusTargets
+        @Nullable List<BlockPosDto> requestedBonusTargets, @Nullable BlockAim requestedAim
     ) {
         double effectiveRange = requestedMode == GoalMode.INTERACTION
             ? TargetReachPolicy.effectiveReach(requestedKind != null ? requestedKind : TargetReachPolicy.ActionKind.BREAK, requestedMaxReach)
@@ -840,15 +858,17 @@ public final class PathFollower {
         boolean isNewGoal = (goalTarget == null || !goalTarget.equals(target)
             || goalMode != requestedMode
             || interactionKind != requestedKind
+            || !Objects.equals(interactionAim, requestedAim)
             || interactionFace != requestedFace
             || interactionFluidMode != effectiveFluid
             || !Objects.equals(interactionMaxReach, requestedMaxReach));
 
+        interactionAim = requestedAim;
         // Check if already arrived (MOVE_TO keeps original range/LOS rule; INTERACTION uses TargetReachPolicy live eye ray).
         if (requestedMode == GoalMode.INTERACTION) {
             TargetReachPolicy.ActionKind kind = requestedKind != null ? requestedKind : TargetReachPolicy.ActionKind.BREAK;
             TargetReachPolicy.HitCandidate liveHit = evaluateLiveInteractionHit(
-                level, companion, effectivePolicy, target, kind, requestedFace, requestedMaxReach, effectiveFluid
+                level, companion, effectivePolicy, target, kind, requestedFace, requestedMaxReach, effectiveFluid, interactionAim
             );
             if (liveHit.reachable()) {
                 abortClearIfActive(companion);
@@ -919,6 +939,7 @@ public final class PathFollower {
             this.goalMode = requestedMode;
             this.interactionKind = requestedKind;
             this.interactionFace = requestedFace;
+            this.interactionAim = requestedAim;
             this.interactionMaxReach = requestedMaxReach;
             this.interactionFluidMode = effectiveFluid;
             this.interactionBonusTargets = requestedBonusTargets != null ? List.copyOf(requestedBonusTargets) : null;
@@ -1006,7 +1027,7 @@ public final class PathFollower {
             if (goalMode == GoalMode.INTERACTION) {
                 TargetReachPolicy.ActionKind kind = interactionKind != null ? interactionKind : TargetReachPolicy.ActionKind.BREAK;
                 TargetReachPolicy.HitCandidate liveHit = evaluateLiveInteractionHit(
-                    level, companion, effectivePolicy, target, kind, interactionFace, interactionMaxReach, interactionFluidMode
+                    level, companion, effectivePolicy, target, kind, interactionFace, interactionMaxReach, interactionFluidMode, interactionAim
                 );
                 if (liveHit.reachable()) {
                     abortClearIfActive(companion);
@@ -1110,7 +1131,7 @@ public final class PathFollower {
             if (goalMode == GoalMode.INTERACTION) {
                 TargetReachPolicy.ActionKind kind = interactionKind != null ? interactionKind : TargetReachPolicy.ActionKind.BREAK;
                 TargetReachPolicy.HitCandidate liveHit = evaluateLiveInteractionHit(
-                    level, companion, effectivePolicy, target, kind, interactionFace, interactionMaxReach, interactionFluidMode
+                    level, companion, effectivePolicy, target, kind, interactionFace, interactionMaxReach, interactionFluidMode, interactionAim
                 );
                 abortClearIfActive(companion);
                 companion.releaseAutonomousMovement();
@@ -1585,7 +1606,7 @@ public final class PathFollower {
 
         // Bridge branch: place against any reachable solid adjacent support face; otherwise sneak to edge.
         TargetReachPolicy.HitCandidate hit = evaluateLiveInteractionHit(
-            level, companion, policy, placeDto, TargetReachPolicy.ActionKind.PLACE, null, null, ClipContext.Fluid.NONE
+            level, companion, policy, placeDto, TargetReachPolicy.ActionKind.PLACE, null, null, ClipContext.Fluid.NONE, null
         );
         if (hit.reachable() && hit.face() != null && hit.hitVec() != null) {
             AimAngles bridgeAim = computeAimAngles(companion.getEyePosition(), hit.hitVec());
@@ -2309,7 +2330,7 @@ public final class PathFollower {
         TargetReachPolicy.ActionKind kind,
         @Nullable Direction requestedFace,
         @Nullable Double maxReachOverride,
-        @Nullable ClipContext.Fluid fluidMode
+        @Nullable ClipContext.Fluid fluidMode, @Nullable BlockAim aim
     ) {
         ClipContext.Fluid effectiveFluid = fluidMode != null ? fluidMode : ClipContext.Fluid.NONE;
         if (kind == TargetReachPolicy.ActionKind.PLACE) {
@@ -2343,7 +2364,7 @@ public final class PathFollower {
                     return WorldInteractions.checkPlaceProtection(
                         policy, dimId, target, true, placeAccess, supportDto, loaded, access
                     ) == null;
-                }
+                }, aim
             );
         }
         BlockPosDto explicitSupport = (kind == TargetReachPolicy.ActionKind.PLACE && requestedFace != null)
@@ -2351,7 +2372,7 @@ public final class PathFollower {
             : null;
         return TargetReachPolicy.resolveLive(
             level, companion, kind, target, explicitSupport, requestedFace,
-            maxReachOverride, effectiveFluid, tickBudget
+            maxReachOverride, effectiveFluid, tickBudget, null, aim
         );
     }
 
@@ -2507,7 +2528,7 @@ public final class PathFollower {
                     : null,
                 interactionFluidMode
             );
-            PathSearch.InteractionPathResult iRes = PathSearch.findInteractionPath(snap, start, target, 4000, options, goal);
+            PathSearch.InteractionPathResult iRes = PathSearch.findInteractionPath(snap, start, target, 4000, options, goal, interactionAim);
             if (!iRes.found()) {
                 this.waypoints = List.of();
                 this.actions = List.of();

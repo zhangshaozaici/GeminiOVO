@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.action;
 
+import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
@@ -771,9 +772,17 @@ public final class ActionExecutor {
         ServerLevel level, CompanionPlayer companion, BlockPosDto pos, @Nullable Direction face,
         int remainingBreakBudget, @Nullable TargetReachPolicy.HitCandidate aimHint, @Nullable String expectedBlockId
     ) {
+        return tickActiveBreak(level, companion, pos, face, remainingBreakBudget, aimHint, expectedBlockId, null);
+    }
+
+    WorldInteractions.BreakTickResult tickActiveBreak(
+        ServerLevel level, CompanionPlayer companion, BlockPosDto pos, @Nullable Direction face,
+        int remainingBreakBudget, @Nullable TargetReachPolicy.HitCandidate aimHint, @Nullable String expectedBlockId,
+        @Nullable BlockAim aim
+    ) {
         WorldInteractions.BreakTickResult res = WorldInteractions.breakBlockTick(
             level, companion, accessPolicy, pos, face, remainingBreakBudget, isStoppedSupplier, activeBreakSession,
-            aimHint, expectedBlockId
+            aimHint, expectedBlockId, aim
         );
         this.activeBreakSession = (res.status() == WorldInteractions.Status.IN_PROGRESS) ? res.session() : null;
         return res;
@@ -828,9 +837,8 @@ public final class ActionExecutor {
     }
 
     /**
-     * Read-only single-step lookahead preparation while the current step is still running.
-     * Precomputes reach/standpoint/route candidate for the immediate known subsequent step
-     * without mutating world, inventory, plan state, or current step's aim/hands.
+     * Preview one known step. A plain walk may lead with the view on its final approach.
+     * This never gives a preview permission to click, equip, change the route or start another task.
      */
     public void prepareNextStepLookahead(
         @Nullable ServerLevel level,
@@ -859,7 +867,14 @@ public final class ActionExecutor {
             invalidatePreparedLookahead();
             return;
         }
-        if (!companion.onGround() || companion.getDeltaMovement().horizontalDistanceSqr() > 0.0004) return;
+        if (!companion.onGround()) return;
+        boolean leadView = current != null && "move_to".equals(current.type()) && current.targetPos() != null
+            && !companion.isUsingItem() && !companion.isPassenger() && !hasActiveBreakSession()
+            && !shouldDeferWorldWrite(currentServerTick)
+            && companion.getLastFacingOwner() == CompanionPlayer.FacingOwner.MOVEMENT
+            && companion.position().distanceToSqr(Vec3.atBottomCenterOf(current.targetPos().toBlockPos())) <= 6.25;
+        boolean moving = companion.getDeltaMovement().horizontalDistanceSqr() > 0.0004;
+        if (moving && !leadView) return;
         String type = nextStep.type();
         TargetReachPolicy.ActionKind kind = switch (type) {
             case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
@@ -870,6 +885,7 @@ public final class ActionExecutor {
             default -> null;
         };
         boolean isMove = "move_to".equals(type);
+        if (moving && isMove) return;
         if (kind == null && !isMove) {
             invalidatePreparedLookahead();
             return;
@@ -891,6 +907,9 @@ public final class ActionExecutor {
             originPos, (int) Math.round(eyeY * 16.0)
         );
         if (attemptKey.equals(this.lastLookaheadAttempt)) {
+            if (leadView && preparedNextStep != null && preparedNextStep.hitCandidate() != null) {
+                companion.stepFacingToward(preparedNextStep.hitCandidate().hitVec(), CompanionPlayer.FacingOwner.MOVEMENT);
+            }
             return;
         }
         int rayHeadroom = this.sharedTickBudget.raycastsRemaining() - 16;
@@ -930,9 +949,10 @@ public final class ActionExecutor {
             : null;
         try {
             TargetReachPolicy.HitCandidate directHit = TargetReachPolicy.resolveLive(
-                level, companion, kind, target, explicitSupport, face, null, fluidMode, readBudget, supportFilter
+                level, companion, kind, target, explicitSupport, face, null, fluidMode, readBudget, supportFilter, BlockAim.of(nextStep)
             );
             if (directHit.reachable()) {
+                if (leadView) companion.stepFacingToward(directHit.hitVec(), CompanionPlayer.FacingOwner.MOVEMENT);
                 replacePreparedNextStep(new PreparedStepHint(
                     jobId, planRev, nextStep.id(), type, dimId, target, face, fluidMode,
                     originPos, eyeY, directHit, originPos, List.of(), List.of(), effectiveHand
@@ -1390,12 +1410,20 @@ public final class ActionExecutor {
             : null;
         boolean selfObstructed = kind == TargetReachPolicy.ActionKind.PLACE
             && isStandingInsideSolidPlaceTarget(level, companion, step, targetPos);
+        BlockAim aim = BlockAim.of(step);
+        if (!selfObstructed && TargetReachPolicy.resolveLookHitLive(level, companion, kind, targetPos,
+            supportPos, face, null, effectiveFluid, supportFilter, aim).reachable()) {
+            companion.releaseAutonomousMovement();
+            approachAimWaitTicks = 0;
+            stepState.atomicRelocateAttempts = 0;
+            return null;
+        }
         TargetReachPolicy.HitCandidate candidate = selfObstructed
             ? TargetReachPolicy.HitCandidate.unreachable(targetPos, supportPos, face, targetPos,
                 "Companion stands inside placement target " + targetPos.key())
             : TargetReachPolicy.resolveLiveWithPreferredFace(
                 level, companion, kind, targetPos, supportPos, face, preferredFace,
-                null, effectiveFluid, budget, supportFilter
+                null, effectiveFluid, budget, supportFilter, aim
             );
         if (!candidate.reachable()) {
             if (isReachBudgetExhausted(candidate.failureReason())) {
@@ -1409,7 +1437,7 @@ public final class ActionExecutor {
             }
             wirePathFollower(step, false, allowPlaceForStep(step));
             PathFollower.FollowStatus fs = pathFollower.startOrContinueInteraction(
-                level, companion, targetPos, kind, face, null, effectiveFluid, true, accessPolicy
+                level, companion, targetPos, kind, face, null, effectiveFluid, true, accessPolicy, aim
             );
             drainPathFollowerCounters();
             if (fs == PathFollower.FollowStatus.BLOCKED) {
@@ -1438,7 +1466,7 @@ public final class ActionExecutor {
             if (!stillObstructed && (candidate == null || !candidate.reachable())) {
                 candidate = TargetReachPolicy.resolveLiveWithPreferredFace(
                     level, companion, kind, targetPos, supportPos, face, preferredFace,
-                    null, effectiveFluid, budget, supportFilter
+                    null, effectiveFluid, budget, supportFilter, aim
                 );
             }
         }
@@ -1459,7 +1487,7 @@ public final class ActionExecutor {
         companion.releaseAutonomousMovement();
         companion.stepFacingToward(candidate.hitVec(), CompanionPlayer.FacingOwner.AIM);
         TargetReachPolicy.HitCandidate liveLook = TargetReachPolicy.resolveLookHitLive(
-            level, companion, kind, targetPos, supportPos, face, null, effectiveFluid, supportFilter
+            level, companion, kind, targetPos, supportPos, face, null, effectiveFluid, supportFilter, aim
         );
         if (!liveLook.reachable()) {
             this.approachAimWaitTicks++;
@@ -1467,7 +1495,7 @@ public final class ActionExecutor {
                 this.activeDirectHint = null;
                 TargetReachPolicy.HitCandidate alternate = TargetReachPolicy.resolveLiveWithPreferredFace(
                     level, companion, kind, targetPos, supportPos, null, null,
-                    null, effectiveFluid, budget, supportFilter
+                    null, effectiveFluid, budget, supportFilter, aim
                 );
                 if (alternate.reachable() && alternate.hitVec() != null) {
                     companion.stepFacingToward(alternate.hitVec(), CompanionPlayer.FacingOwner.AIM);

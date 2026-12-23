@@ -1047,7 +1047,6 @@ public final class EntityAndSurvivalInteractions {
         if (aimPoint != null) {
             companion.stepFacingToward(aimPoint, CompanionPlayer.FacingOwner.AIM);
         }
-        companion.swing(hand, true);
         Vec3 relHit = (aimPoint != null ? aimPoint : target.getBoundingBox().getCenter()).subtract(target.position());
         InteractionResult res = ForgeHooks.onInteractEntityAt(companion, target, relHit, hand);
         if (res == null) {
@@ -1056,6 +1055,7 @@ public final class EntityAndSurvivalInteractions {
         if (res == InteractionResult.PASS) {
             res = companion.interactOn(target, hand);
         }
+        WorldInteractions.swingAfterUse(companion, hand, res);
         companion.inventoryMenu.broadcastChanges();
         if (companion.containerMenu != null) {
             companion.containerMenu.broadcastChanges();

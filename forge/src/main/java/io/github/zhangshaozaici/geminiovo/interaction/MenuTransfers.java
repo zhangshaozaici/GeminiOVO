@@ -554,7 +554,6 @@ public final class MenuTransfers {
             }
         }
 
-        companion.swing(openHand, true);
         boolean prevShift = companion.isShiftKeyDown();
         InteractionResult interactRes;
         try {
@@ -569,6 +568,7 @@ public final class MenuTransfers {
                 companion.setShiftKeyDown(true);
             }
         }
+        WorldInteractions.swingAfterUse(companion, openHand, interactRes);
         if (companion.containerMenu == companion.inventoryMenu) {
             return new OpenResult(OpenStatus.FAILED, -1, 0,
                 "Block at " + pos.key() + " did not open a container menu (" + interactRes + ")");

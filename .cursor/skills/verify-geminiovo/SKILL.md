@@ -28,7 +28,7 @@ Use the exact commands in [features](features/README.md). The helper uses standa
 
 ## Evidence
 
-Read the final JSON path printed relative to `forge/`, under `forge/build/verification/`. Require exit code 0, `passed=true`, the selected checks and `PASS proof survives cleanup`. Check each action against an independent observation such as plan_query, inventory, blocks or a reopened world. The fixture names, counts, distances and byte sizes are safe to retain. Never retain raw endpoint files, URLs with secrets, chat, identities, inventories or server logs. No client, modpack or model host is launched. Do not infer visible animation quality, hosted token costs or modded behavior from this run.
+Read the final JSON path printed relative to `forge/`, under `forge/build/verification/`. Require exit code 0, `passed=true`, the selected checks and `PASS proof survives cleanup`. Check each action against an independent observation such as plan_query, inventory, blocks or a reopened world. The fixture names, counts, distances and byte sizes are safe to retain. Never retain raw endpoint files, URLs with secrets, chat, identities, inventories or server logs. Only the explicit observer mode opens a development client. It can capture the mouse and requires an available desktop. No modpack or model host is launched. Do not infer visible animation quality, hosted token costs or modded behavior from this run.
 
 ## Cleanup
 
@@ -36,6 +36,6 @@ The helper sends the dedicated server console command `stop`, waits for process 
 
 ## Helpers
 
-- `node tools/verify-forge.mjs all` runs every mapped HTTP journey. Individual modes are listed below.
+- `node tools/verify-forge.mjs all` runs every headless HTTP journey. Individual modes are listed below.
 - `node tools/check.mjs --live` runs the full local CI entry point with the server. Set the consent variable first.
 - Use `/maintain-verification-skill` when the user-facing path, expected state or harness changes. Keep the map and assertions together.

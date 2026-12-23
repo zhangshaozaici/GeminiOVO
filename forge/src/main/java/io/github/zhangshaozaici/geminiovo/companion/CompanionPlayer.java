@@ -82,7 +82,8 @@ public final class CompanionPlayer extends ServerPlayer {
         public static final float MAX_PITCH_STEP_DEG = 22.0F;
         public static final float FACING_DAMPING = 0.35F;
         public static final float FACING_SNAP_DEG = 5.0F;
-        public static final float MIN_END_STEP_DEG = 8.0F;
+        // Keep the prior tick's actual movement, never the result of another owner in this tick.
+        private float priorYawStep, priorPitchStep;
 
         private int activeTick = Integer.MIN_VALUE;
         private float baseYaw = 0.0F;
@@ -144,44 +145,27 @@ public final class CompanionPlayer extends ServerPlayer {
             return clamp(cur + Math.copySign(stepLimit, delta), -90.0F, 90.0F);
         }
 
-        public static float stepYawEased(float currentYaw, float targetYaw, float damping, float maxStepDeg) {
-            float cur = wrapDegrees(currentYaw);
-            float tgt = wrapDegrees(targetYaw);
-            float delta = wrapDegrees(tgt - cur);
-            if (Math.abs(delta) < 0.5F) {
-                return tgt;
-            }
-            float stepLimit = Math.max(0.0F, maxStepDeg);
-            float mag = Math.abs(delta * damping);
-            if (damping >= FACING_DAMPING - 1e-4F && mag < MIN_END_STEP_DEG) {
-                mag = Math.min(Math.abs(delta), Math.min(stepLimit, MIN_END_STEP_DEG));
+        private static float easedDelta(float delta, float damping, float limit, float prior) {
+            float distance = Math.abs(delta);
+            float cap = Math.max(0, limit);
+            float speed;
+            if (damping < FACING_DAMPING - 1e-4f) {
+                speed = distance < 0.5f ? distance : distance * damping;
             } else {
-                mag = Math.min(mag, stepLimit);
+                // Brake to the target instead of snapping every correction below eight degrees.
+                speed = distance <= 2 ? distance : distance * 0.55f + 0.45f;
+                if (prior * delta < 0) cap -= Math.min(cap, Math.abs(prior)) * 0.5f;
             }
-            if (mag >= Math.abs(delta)) {
-                return tgt;
-            }
-            return wrapDegrees(cur + Math.copySign(mag, delta));
+            return Math.copySign(Math.min(distance, Math.min(cap, speed)), delta);
+        }
+
+        public static float stepYawEased(float currentYaw, float targetYaw, float damping, float maxStepDeg) {
+            return wrapDegrees(currentYaw + easedDelta(wrapDegrees(targetYaw - currentYaw), damping, maxStepDeg, 0));
         }
 
         public static float stepPitchEased(float currentPitch, float targetPitch, float damping, float maxStepDeg) {
-            float cur = clamp(currentPitch, -90.0F, 90.0F);
-            float tgt = clamp(targetPitch, -90.0F, 90.0F);
-            float delta = tgt - cur;
-            if (Math.abs(delta) < 0.5F) {
-                return tgt;
-            }
-            float stepLimit = Math.max(0.0F, maxStepDeg);
-            float mag = Math.abs(delta * damping);
-            if (damping >= FACING_DAMPING - 1e-4F && mag < MIN_END_STEP_DEG) {
-                mag = Math.min(Math.abs(delta), Math.min(stepLimit, MIN_END_STEP_DEG));
-            } else {
-                mag = Math.min(mag, stepLimit);
-            }
-            if (mag >= Math.abs(delta)) {
-                return tgt;
-            }
-            return clamp(cur + Math.copySign(mag, delta), -90.0F, 90.0F);
+            float cur = clamp(currentPitch, -90, 90);
+            return cur + easedDelta(clamp(targetPitch, -90, 90) - cur, damping, maxStepDeg, 0);
         }
 
         public static float[] anglesToward(Vec3 eyePos, Vec3 targetPos) {
@@ -220,6 +204,9 @@ public final class CompanionPlayer extends ServerPlayer {
         ) {
             FacingOwner effectiveOwner = owner == null ? FacingOwner.AIM : owner;
             if (activeTick != tickCount) {
+                boolean continuous = activeTick == tickCount - 1 && appliedThisTick;
+                priorYawStep = continuous ? wrapDegrees(currentYaw - baseYaw) : 0;
+                priorPitchStep = continuous ? currentPitch - basePitch : 0;
                 activeTick = tickCount;
                 baseYaw = wrapDegrees(currentYaw);
                 basePitch = clamp(currentPitch, -90.0F, 90.0F);
@@ -241,8 +228,10 @@ public final class CompanionPlayer extends ServerPlayer {
                     );
                 }
             }
-            float nextYaw = stepYawEased(baseYaw, targetYaw, damping, maxYawStepDeg);
-            float nextPitch = stepPitchEased(basePitch, targetPitch, damping, maxPitchStepDeg);
+            float nextYaw = wrapDegrees(baseYaw + easedDelta(wrapDegrees(targetYaw - baseYaw),
+                damping, maxYawStepDeg, priorYawStep));
+            float nextPitch = basePitch + easedDelta(clamp(targetPitch, -90, 90) - basePitch,
+                damping, maxPitchStepDeg, priorPitchStep);
             tickOwner = effectiveOwner;
             appliedThisTick = true;
             lastOwner = effectiveOwner;
@@ -257,6 +246,7 @@ public final class CompanionPlayer extends ServerPlayer {
         }
 
         public void recordDirect(int tickCount, float currentYaw, float currentPitch, FacingOwner owner) {
+            priorYawStep = priorPitchStep = 0;
             FacingOwner effectiveOwner = owner == null ? FacingOwner.NONE : owner;
             if (activeTick != tickCount) {
                 activeTick = tickCount;
@@ -322,6 +312,7 @@ public final class CompanionPlayer extends ServerPlayer {
         }
 
         public void clearAll() {
+            priorYawStep = priorPitchStep = 0;
             lastOwner = FacingOwner.NONE;
             lastTick = Integer.MIN_VALUE;
             tickOwner = FacingOwner.NONE;
@@ -925,6 +916,8 @@ public final class CompanionPlayer extends ServerPlayer {
             return step.withinSnap();
         }
         this.setYRot(step.yaw());
+        // Player.aiStep owns head = gaze. LivingEntity.tickHeadTurn and the remote renderer
+        // follow actual strides and swings; forcing yBodyRot here would erase strafing.
         this.setYHeadRot(step.yaw());
         this.setXRot(step.pitch());
         return step.withinSnap();

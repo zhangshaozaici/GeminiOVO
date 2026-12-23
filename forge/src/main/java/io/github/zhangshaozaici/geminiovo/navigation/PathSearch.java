@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.navigation;
 
+import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
 import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
@@ -466,6 +467,18 @@ public final class PathSearch {
         SearchOptions rawOptions,
         InteractionGoal goal
     ) {
+        return findInteractionPath(terrain, start, target, maxNodes, rawOptions, goal, null);
+    }
+
+    public static InteractionPathResult findInteractionPath(
+        TerrainSnapshot terrain,
+        BlockPosDto start,
+        BlockPosDto target,
+        int maxNodes,
+        SearchOptions rawOptions,
+        InteractionGoal goal,
+        @Nullable BlockAim aim
+    ) {
         if (goal == null) {
             return InteractionPathResult.blocked(0, "interaction_goal_missing");
         }
@@ -528,7 +541,7 @@ public final class PathSearch {
                 }
                 TargetReachPolicy.HitCandidate currentHit = TargetReachPolicy.resolve(
                     port, eye, goal.actionKind(), target, null, goal.requestedFace(),
-                    goal.maxReachOverride(), budget, supportFilter
+                    goal.maxReachOverride(), budget, supportFilter, aim
                 );
                 if (currentHit.reachable()) {
                     BlockPosDto curPos = new BlockPosDto(sx, sy, sz);
@@ -623,7 +636,7 @@ public final class PathSearch {
                     }
                     TargetReachPolicy.HitCandidate hit = TargetReachPolicy.resolve(
                         port, eye, goal.actionKind(), target, null, goal.requestedFace(),
-                        goal.maxReachOverride(), budget, supportFilter
+                        goal.maxReachOverride(), budget, supportFilter, aim
                     );
                     if (hit.reachable()) {
                         BlockPosDto candidatePos = new BlockPosDto(cx, cy, cz);

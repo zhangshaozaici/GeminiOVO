@@ -227,13 +227,13 @@ public final class ActionRegistry {
             "place_block", "world", false, true, true, true, false, true,
             ActionRegistry::validatePlaceBlock,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Place a block from companion inventory onto an unprotected face using place_budget."
+            "Place into pos using place_budget. Optional face plus aim {u,v,tolerance?,yaw?,yaw_tolerance?,pitch?,pitch_tolerance?} on support. expect_state is a map of property strings, checked before and after."
         ));
         register(m, new ActionSpec(
             "use_block", "world", false, false, true, true, false, false,
             ActionRegistry::validateUseBlock,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Right-click / interact with an unprotected block at target coordinates."
+            "Right-click pos. Optional face plus aim uses block-local u,v (N/S=x,y E/W=z,y up/down=x,z), tolerance defaults to 1/16. View limits in degrees."
         ));
         register(m, new ActionSpec(
             "select_hotbar", "inventory", false, true, false, false, false, false,
@@ -359,15 +359,15 @@ public final class ActionRegistry {
             Map.of("click_type", "PICKUP"), List.of(),
             Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
         md.put("break_block", new ActionMetadata(List.of("pos"),
-            List.of("auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_place"),
+            List.of("face", "aim", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_place"),
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
             List.of(), Map.of("id", "bb1", "type", "break_block", "pos", pos)));
         md.put("place_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "hand", "sneak", "auto_approach", "auto_equip", "allow_place"),
+            List.of("face", "aim", "expect_state", "hand", "sneak", "auto_approach", "auto_equip", "allow_place"),
             Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false),
             List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand")));
         md.put("use_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "hand", "sneak", "auto_approach", "allow_place"),
+            List.of("face", "aim", "hand", "sneak", "auto_approach", "allow_place"),
             Map.of("hand", "main_hand", "auto_approach", true),
             List.of(), Map.of("id", "ub1", "type", "use_block", "pos", pos, "face", "north", "hand", "main_hand")));
         md.put("select_hotbar", new ActionMetadata(List.of("hotbar_slot"), Map.of(), List.of(),
@@ -903,6 +903,8 @@ public final class ActionRegistry {
 
     private static String validateModifiers(PlanStepDto s) {
         String type = s.type();
+        if ("break_block".equals(type) && s.face() != null && !VALID_FACES.contains(s.face().trim().toLowerCase(Locale.ROOT)))
+            return "Invalid break_block face";
         if (s.allowPlace() != null && !ALLOW_PLACE_ACTIONS.contains(type)) {
             return type + " step '" + s.id() + "' does not support allow_place";
         }

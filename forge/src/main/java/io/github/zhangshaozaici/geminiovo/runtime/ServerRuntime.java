@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.runtime;
 
+import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
@@ -1041,7 +1042,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             "break_budget", integer, "place_budget", integer));
         Map<String, Object> stepArraySchema = Map.of(
             "type", "array",
-            "description", "Use pos={x,y,z} (place_block targets the replaceable cell). harvest_blocks needs pos,radius,block_ids,max_blocks. Repeat positional actions with {id,for_each_pos,body_steps} instead of type. Body omits id and pos. Up to " + PositionBatch.MAX_EXPANDED_STEPS + " expanded steps.",
+            "description", "Use pos={x,y,z} (place_block targets the replaceable cell). Block clicks accept face + aim:{u,v,tolerance?,yaw?,pitch?} (N/S=x,y E/W=z,y U/D=x,z, 0..1). place_block can require expect_state:{property:string}. harvest_blocks needs pos,radius,block_ids,max_blocks. Repeat positional actions with {id,for_each_pos,body_steps} instead of type. Body omits id and pos. Up to " + PositionBatch.MAX_EXPANDED_STEPS + " expanded steps.",
             "items", Map.of("type", "object", "required", List.of("id"),
                 "oneOf", List.of(Map.of("required", List.of("type")), Map.of("required", List.of("for_each_pos", "body_steps"))),
                 "properties", Map.of(
@@ -3122,6 +3123,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             String onFail = optStringPair(o, "on_fail", "onFail");
             Boolean allowPlace = optBoolPair(o, "allow_place", "allowPlace");
             Map<String, Object> rawExtras = new LinkedHashMap<>();
+            BlockAim.parse(o, type, face, rawExtras);
             String emotion = optString(o, "emotion");
             if (emotion != null && !emotion.isBlank()) {
                 rawExtras.put("emotion", emotion.trim());
