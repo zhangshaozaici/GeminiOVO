@@ -24,6 +24,7 @@
 | 背包未变时，新确认的方块操作也算循环进展。仅接收按键、未知效果和同一条回执不能延长循环。 | `WorldInteractions.useBlockWithHit`、`PlanEngine.progressFingerprint`、`LoopContinuityTest` |
 | 连续采集跨刻保留扫描进度和瞄准目标。一次扫描必须能走到换位，换目标后不可沿用旧准星或计入已破坏。 | `HarvestSession.selectNextTarget`、`WorldInteractions.breakBlockTick`、`HarvestContinuityTest` |
 | 合成、熔炼与容器菜单优先走结构化槽位识别（兼容模组工作台与两阶段延迟结果如 FastWorkbench，以及无燃料槽的电力/FE 熔炉 `fuelSlot = -1`）。 | `CraftingAndSmelting`、`MenuTransfers`、`RecipeLookup` |
+| 容器和工作站按可见面瞄准，开窗前复核当前准星。中心被遮挡时仍可命中露出的边缘。 | `MenuTransfers.containerHit`、`ContainerReachTest` |
 | 所有容器打开必须走 4 参 `MenuTransfers.openContainer(level, companion, pos, menuTracker)`；外部菜单读写须校验当前窗口、代次与菜单对象。 | `ForgeArchitectureGuardTest`、`PacketEvidenceBus.matchesOpenMenu`、`McpAndObservationTest` |
 | `ActionRegistry.allTypes()` 为动作清单唯一来源；新增动作须同步补元数据与 `action/*.java` 执行分发。 | `ForgeArchitectureGuardTest` |
 | Java 禁止直接调用位置参数 `new PlanState(...)`，改用 `PlanState.createInitial` 或 `withStepOutputs`；`PlanStepDto` 拷贝（含 `allowPlace`）须保留全部 `RecordComponent`。 | `ForgeArchitectureGuardTest` |

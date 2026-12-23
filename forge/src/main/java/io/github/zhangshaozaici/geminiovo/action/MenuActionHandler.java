@@ -95,6 +95,26 @@ final class MenuActionHandler {
         return layout;
     }
 
+    @Nullable
+    private TickOutcome alignWorkstation(ServerLevel level, CompanionPlayer companion, PlanStepDto step) {
+        BlockPosDto target = exec.stepState.workstationToAlign;
+        if (target == null && ActionExecutor.shouldAutoApproach(step)) target = step.targetPos();
+        if (target == null) return null;
+        if (exec.accessPolicy.checkContainerAccess(level, target) != AccessPolicy.ContainerAccess.ALLOWED) {
+            return exec.denyMenuAccess(companion, "Workstation access denied at " + target.key());
+        }
+        return exec.maybeRunAtomicApproach(level, companion, step, target, TargetReachPolicy.ActionKind.CONTAINER, null, null);
+    }
+
+    private TickOutcome handleWorkstationFailure(CompanionPlayer companion, CraftingAndSmelting.CraftPrepareResult prepared) {
+        if (prepared.status() == CraftingAndSmelting.ResultStatus.NEEDS_ALIGNMENT && prepared.workstationPos() != null) {
+            // Resolve an implicit workstation once, then move and aim without repeating the recipe lookup every tick.
+            exec.stepState.workstationToAlign = prepared.workstationPos();
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, prepared.detail());
+        }
+        return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapCraftStatus(prepared.status()), prepared.detail()));
+    }
+
     TickOutcome executeOpenContainer(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {
         BlockPosDto pos = step.targetPos();
         if (pos == null) {
@@ -112,14 +132,10 @@ final class MenuActionHandler {
             return new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
                 "Container at " + pos.key() + " denied by protection (" + access.wire() + ")");
         }
-        if (ActionExecutor.shouldAutoApproach(step)) {
-            TickOutcome approach = exec.maybeRunAtomicApproach(
-                level, companion, step, pos, TargetReachPolicy.ActionKind.CONTAINER, null, null
-            );
-            if (approach != null) return approach;
-        }
-        companion.releaseAutonomousMovement();
-        companion.stepFacingToward(Vec3.atCenterOf(pos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
+        TickOutcome approach = exec.maybeRunAtomicApproach(
+            level, companion, step, pos, TargetReachPolicy.ActionKind.CONTAINER, null, null
+        );
+        if (approach != null) return approach;
         clearSmeltLayoutCache();
         MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, pos, exec.evidenceBus);
         if (!openRes.ok()) {
@@ -179,7 +195,10 @@ final class MenuActionHandler {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                     "Entity-backed menu closed; reopen entity with use_entity before transfer_item"));
             }
-            companion.stepFacingToward(Vec3.atCenterOf(pos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
+            TickOutcome approach = exec.maybeRunAtomicApproach(
+                level, companion, step, pos, TargetReachPolicy.ActionKind.CONTAINER, null, null
+            );
+            if (approach != null) return approach;
             MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, pos, exec.evidenceBus);
             if (!openRes.ok()) {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, openRes.detail()));
@@ -520,12 +539,8 @@ final class MenuActionHandler {
         if (exec.isStoppedSupplier.getAsBoolean()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stopped before craft"));
         }
-        if (ActionExecutor.shouldAutoApproach(step) && step.targetPos() != null) {
-            TickOutcome approach = exec.maybeRunAtomicApproach(
-                level, companion, step, step.targetPos(), TargetReachPolicy.ActionKind.CONTAINER, null, null
-            );
-            if (approach != null) return approach;
-        }
+        TickOutcome approach = alignWorkstation(level, companion, step);
+        if (approach != null) return approach;
         Map<String, Integer> liveCounts = CraftingAndSmelting.countInventoryByItem(companion);
         var previousMenu = companion.containerMenu;
         CraftingAndSmelting.CraftPrepareResult prepared = CraftingAndSmelting.prepareCraft(
@@ -541,20 +556,8 @@ final class MenuActionHandler {
                 return exec.denyMenuAccess(companion, "Workstation identity changed");
             }
         }
-        if (!prepared.ready()) {
-            if (ActionExecutor.shouldAutoApproach(step) && prepared.workstationPos() != null
-                && ActionExecutor.isOutOfReachOrLosFailure(prepared.detail())) {
-                TickOutcome approach = exec.maybeRunAtomicApproach(
-                    level, companion, step, prepared.workstationPos(), TargetReachPolicy.ActionKind.CONTAINER, null, null
-                );
-                if (approach != null) return approach;
-            }
-            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapCraftStatus(prepared.status()), prepared.detail()));
-        }
+        if (!prepared.ready()) return handleWorkstationFailure(companion, prepared);
         companion.releaseAutonomousMovement();
-        if (prepared.workstationPos() != null) {
-            companion.stepFacingToward(Vec3.atCenterOf(prepared.workstationPos().toBlockPos()), CompanionPlayer.FacingOwner.AIM);
-        }
         long expectedGen = (step.expectedMenuGen() != null && step.expectedMenuGen() > 0L)
             ? step.expectedMenuGen() : prepared.menuGeneration();
         if (!prepared.usesInventory2x2() && !exec.isOpenMenuAuthorizedForClick(level, companion, prepared.workstationPos(), expectedGen)) {
@@ -603,12 +606,8 @@ final class MenuActionHandler {
             if (exec.isStoppedSupplier.getAsBoolean()) {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stopped before smelt"));
             }
-            if (ActionExecutor.shouldAutoApproach(step) && step.targetPos() != null) {
-                TickOutcome approach = exec.maybeRunAtomicApproach(
-                    level, companion, step, step.targetPos(), TargetReachPolicy.ActionKind.CONTAINER, null, null
-                );
-                if (approach != null) return approach;
-            }
+            TickOutcome approach = alignWorkstation(level, companion, step);
+            if (approach != null) return approach;
             Map<String, Integer> liveCounts = CraftingAndSmelting.countInventoryByItem(companion);
             var previousMenu = companion.containerMenu;
             CraftingAndSmelting.CraftPrepareResult prepared = CraftingAndSmelting.prepareSmelt(
@@ -626,20 +625,8 @@ final class MenuActionHandler {
                 }
                 st.activeSmeltPos = prepared.workstationPos();
             }
-            if (!prepared.ready()) {
-                if (ActionExecutor.shouldAutoApproach(step) && prepared.workstationPos() != null
-                    && ActionExecutor.isOutOfReachOrLosFailure(prepared.detail())) {
-                    TickOutcome approach = exec.maybeRunAtomicApproach(
-                        level, companion, step, prepared.workstationPos(), TargetReachPolicy.ActionKind.CONTAINER, null, null
-                    );
-                    if (approach != null) return approach;
-                }
-                return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapCraftStatus(prepared.status()), prepared.detail()));
-            }
+            if (!prepared.ready()) return handleWorkstationFailure(companion, prepared);
             companion.releaseAutonomousMovement();
-            if (prepared.workstationPos() != null) {
-                companion.stepFacingToward(Vec3.atCenterOf(prepared.workstationPos().toBlockPos()), CompanionPlayer.FacingOwner.AIM);
-            }
             long expectedGen = (step.expectedMenuGen() != null && step.expectedMenuGen() > 0L)
                 ? step.expectedMenuGen() : prepared.menuGeneration();
             if (!exec.isOpenMenuAuthorizedForClick(level, companion, prepared.workstationPos(), expectedGen)) {

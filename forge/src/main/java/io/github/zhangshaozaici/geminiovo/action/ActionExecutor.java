@@ -154,6 +154,7 @@ public final class ActionExecutor {
         int activeSustainedUseTargetTicks = 0;
         String smeltPhase = "load";
         @Nullable BlockPosDto activeSmeltPos = null;
+        @Nullable BlockPosDto workstationToAlign = null;
         @Nullable String expectedSmeltOutputItemId = null;
         int activeSmeltRequestedCount = 0;
         long smeltWaitStartTick = -1L;
@@ -191,6 +192,7 @@ public final class ActionExecutor {
             this.borrowedWorkstation = null;
             this.smeltPhase = "load";
             this.activeSmeltPos = null;
+            this.workstationToAlign = null;
             this.expectedSmeltOutputItemId = null;
             this.activeSmeltRequestedCount = 0;
             this.smeltWaitStartTick = -1L;
@@ -1149,6 +1151,10 @@ public final class ActionExecutor {
                     "Waiting for reach budget on " + targetPos.key());
             }
             this.approachAimWaitTicks = 0;
+            if (kind == TargetReachPolicy.ActionKind.CONTAINER
+                && (!shouldAutoApproach(step) || "transfer_item".equals(step.type()))) {
+                return finishStep(companion, new TickOutcome(StepExecutionStatus.PATH_BLOCKED, candidate.failureReason()));
+            }
             wirePathFollower(step, false, allowPlaceForStep(step));
             PathFollower.FollowStatus fs = pathFollower.startOrContinueInteraction(
                 level, companion, targetPos, kind, face, null, effectiveFluid, true, accessPolicy
@@ -1510,7 +1516,7 @@ public final class ActionExecutor {
     static boolean isOutOfReachOrLosFailure(@Nullable String detail) {
         if (detail == null || detail.isBlank()) return false;
         String d = detail.toLowerCase(Locale.ROOT);
-        return d.contains("reach") || d.contains("far") || d.contains("distance") || d.contains("line of sight");
+        return d.contains("reach") || d.contains("far") || d.contains("distance") || d.contains("line of sight") || d.contains("obstructed");
     }
 
     static boolean isExactResourceId(@Nullable String raw) {
