@@ -200,6 +200,16 @@ class SneakEdgeInteractionTest {
             setHazard(1, 63, 0)
         }
         assertFalse(AutonomousInputState.hasSafeFootprint(hazardWorld.asSampler(), 1.20, 64.0, 0.5, HALF_WIDTH, true))
+
+        // 6. 1-block-thick solid bridge over lava/campfire at y=62 stops descending at solid floor (safe),
+        //    while lava at y=62 under an unsupported air overhang still rejects.
+        val bridgeOverLava = MapWorld().apply {
+            setBlock(0, 63, 0, listOf(FULL_BOX))
+            setHazard(0, 62, 0)
+            setHazard(1, 62, 0)
+        }
+        assertTrue(AutonomousInputState.hasSafeFootprint(bridgeOverLava.asSampler(), 0.50, 64.0, 0.5, HALF_WIDTH, true))
+        assertFalse(AutonomousInputState.hasSafeFootprint(bridgeOverLava.asSampler(), 1.20, 64.0, 0.5, HALF_WIDTH, true))
     }
 
     @Test

@@ -463,18 +463,21 @@ public final class CompanionPlayer extends ServerPlayer {
                             if (!sampler.isLoaded(p) || sampler.isHazard(p)) {
                                 return false;
                             }
-                            if (!anySupport) {
-                                for (net.minecraft.world.phys.AABB box : sampler.getCollisionBoxes(p)) {
-                                    double top = p.getY() + box.maxY;
-                                    if (top >= feetY - 0.65 && top <= feetY + 0.65
-                                        && (x + halfWidth) > (p.getX() + box.minX + 1e-4)
-                                        && (x - halfWidth) < (p.getX() + box.maxX - 1e-4)
-                                        && (z + halfWidth) > (p.getZ() + box.minZ + 1e-4)
-                                        && (z - halfWidth) < (p.getZ() + box.maxZ - 1e-4)) {
-                                        anySupport = true;
-                                        break;
-                                    }
+                            boolean columnSupported = false;
+                            for (net.minecraft.world.phys.AABB box : sampler.getCollisionBoxes(p)) {
+                                double top = p.getY() + box.maxY;
+                                if (top >= feetY - 0.65 && top <= feetY + 0.65
+                                    && (x + halfWidth) > (p.getX() + box.minX + 1e-4)
+                                    && (x - halfWidth) < (p.getX() + box.maxX - 1e-4)
+                                    && (z + halfWidth) > (p.getZ() + box.minZ + 1e-4)
+                                    && (z - halfWidth) < (p.getZ() + box.maxZ - 1e-4)) {
+                                    columnSupported = true;
+                                    break;
                                 }
+                            }
+                            if (columnSupported) {
+                                anySupport = true;
+                                break;
                             }
                         }
                     }
