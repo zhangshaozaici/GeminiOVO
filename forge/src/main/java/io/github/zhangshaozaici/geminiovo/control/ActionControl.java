@@ -814,7 +814,7 @@ public final class ActionControl {
     private void cleanupStepTransition(TransitionKind kind, @Nullable CompanionPlayer companion) {
         switch (kind) {
             case COMPLETE -> {
-                if (executor.hasActiveStep()) executor.clearStep(companion, true);
+                if (executor.hasActiveStep() || executor.hasHeldUse()) executor.clearStep(companion, true);
                 else if (companion != null) companion.releaseAutonomousMovement();
                 if (companion != null && companion.isPassenger()) companion.releaseMountedSteering();
             }
