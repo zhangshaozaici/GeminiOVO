@@ -27,6 +27,8 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.inventory.ClickType;
+import net.minecraft.tags.BlockTags;
+import net.minecraftforge.common.ToolActions;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
@@ -1578,10 +1580,18 @@ public final class ActionExecutor {
                 || (targetHotbarOverride >= 0 && slot != targetHotbarOverride);
             boolean reserved = unreserved <= 0 || (needsSwap && unreserved < stack.getCount());
             candidates.add(new HarvestLoopPlanner.ToolCandidate(
-                kind, menuSlotIndex, hotbarIndex, id, speed, remDur, maxDur, canHarvest, reserved, usable
+                kind, menuSlotIndex, hotbarIndex, id, speed, remDur, maxDur, canHarvest, reserved, usable,
+                targetState != null && matchesMiningAction(targetState, stack)
             ));
         }
         return candidates;
+    }
+
+    private static boolean matchesMiningAction(BlockState state, ItemStack stack) {
+        return (state.is(BlockTags.MINEABLE_WITH_AXE) && stack.canPerformAction(ToolActions.AXE_DIG))
+            || (state.is(BlockTags.MINEABLE_WITH_PICKAXE) && stack.canPerformAction(ToolActions.PICKAXE_DIG))
+            || (state.is(BlockTags.MINEABLE_WITH_SHOVEL) && stack.canPerformAction(ToolActions.SHOVEL_DIG))
+            || (state.is(BlockTags.MINEABLE_WITH_HOE) && stack.canPerformAction(ToolActions.HOE_DIG));
     }
 
     public static String formatHarvestSummary(HarvestLoopPlanner.HarvestSummary s) {

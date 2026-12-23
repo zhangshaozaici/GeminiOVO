@@ -162,8 +162,16 @@ public final class HarvestLoopPlanner {
         int maxDurability,
         boolean canCorrectlyHarvest,
         boolean reservedByOtherJob,
-        boolean usable
+        boolean usable,
+        boolean matchesMiningAction
     ) {
+        public ToolCandidate(SlotKind slotKind, int menuSlotIndex, int hotbarIndex, String itemId,
+            double destroySpeed, int remainingDurability, int maxDurability, boolean canCorrectlyHarvest,
+            boolean reservedByOtherJob, boolean usable) {
+            this(slotKind, menuSlotIndex, hotbarIndex, itemId, destroySpeed, remainingDurability,
+                maxDurability, canCorrectlyHarvest, reservedByOtherJob, usable, false);
+        }
+
         public ToolCandidate {
             Objects.requireNonNull(slotKind, "slotKind");
             Objects.requireNonNull(itemId, "itemId");
@@ -286,8 +294,7 @@ public final class HarvestLoopPlanner {
             return new ToolChoice(ToolAction.NONE, null, "no_eligible_tool");
         }
 
-        eligible.sort(HarvestLoopPlanner::compareToolCandidates);
-        ToolCandidate best = eligible.get(0);
+        ToolCandidate best = java.util.Collections.min(eligible, HarvestLoopPlanner::compareToolCandidates);
         ToolAction action = switch (best.slotKind()) {
             case MAIN_HAND -> ToolAction.KEEP_MAIN_HAND;
             case HOTBAR -> ToolAction.SELECT_HOTBAR;
@@ -301,6 +308,7 @@ public final class HarvestLoopPlanner {
     }
 
     private static int compareToolCandidates(ToolCandidate a, ToolCandidate b) {
+        if (a.matchesMiningAction() != b.matchesMiningAction()) return a.matchesMiningAction() ? -1 : 1;
         double speedA = sanitizeSpeed(a.destroySpeed());
         double speedB = sanitizeSpeed(b.destroySpeed());
         if (Math.abs(speedA - speedB) > SPEED_EPSILON) {

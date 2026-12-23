@@ -111,18 +111,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (text == null) return false;
         String t = text.trim().toLowerCase(Locale.ROOT);
         if (t.isEmpty()) return false;
-        for (String neg : NEGATED_STOP_PHRASES) {
-            if (t.contains(neg)) {
-                return false;
-            }
+        for (String part : t.split("[，,。！？!?；;\\n]+")) {
+            String clause = part.trim();
+            if (clause.isEmpty() || NEGATED_STOP_PHRASES.stream().anyMatch(clause::contains)) continue;
+            if (clause.startsWith("停") || clause.contains("停下") || clause.contains("停一下")
+                || clause.contains("停一停") || clause.contains("住手") || clause.contains("别动")
+                || clause.matches("(?:先)?别(?:乱整|乱动|做了|继续了|再做了)")
+                || STOP_WORD_PATTERN.matcher(clause).find()) return true;
         }
-        return t.startsWith("停")
-            || t.contains("停下")
-            || t.contains("停一下")
-            || t.contains("停一停")
-            || t.contains("住手")
-            || t.contains("别动")
-            || STOP_WORD_PATTERN.matcher(t).find();
+        return false;
     }
 
     public static boolean isOwnerResumePhrase(@Nullable String text) {
