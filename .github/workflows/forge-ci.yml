@@ -4,10 +4,12 @@ on:
   pull_request:
     paths:
       - 'forge/**'
+      - 'plugin/**'
       - '.github/workflows/forge-ci.yml'
   push:
     paths:
       - 'forge/**'
+      - 'plugin/**'
       - '.github/workflows/forge-ci.yml'
   workflow_dispatch:
 
@@ -45,9 +47,13 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
+      - name: Validate the dependency-free MCP bridge and configuration
+        run: |
+          node --check plugin/forge-mcp-bridge.mjs
+          node -e "JSON.parse(require('node:fs').readFileSync('plugin/mcp_config.json', 'utf8'))"
       - name: Run all core checks
         working-directory: forge
-        run: ./gradlew --no-daemon --continue check
+        run: ./gradlew --no-daemon --continue reviewGate check
       - name: Keep JUnit failures for diagnosis
         if: failure()
         uses: actions/upload-artifact@v4

@@ -154,6 +154,7 @@ public final class ActionExecutor {
         int activeSustainedUseTargetTicks = 0;
         String smeltPhase = "load";
         @Nullable BlockPosDto activeSmeltPos = null;
+        @Nullable BlockPosDto workstationToAlign = null;
         @Nullable String expectedSmeltOutputItemId = null;
         int activeSmeltRequestedCount = 0;
         long smeltWaitStartTick = -1L;
@@ -191,6 +192,7 @@ public final class ActionExecutor {
             this.borrowedWorkstation = null;
             this.smeltPhase = "load";
             this.activeSmeltPos = null;
+            this.workstationToAlign = null;
             this.expectedSmeltOutputItemId = null;
             this.activeSmeltRequestedCount = 0;
             this.smeltWaitStartTick = -1L;
@@ -448,10 +450,31 @@ public final class ActionExecutor {
         return stepState.activeStep != null;
     }
 
+    /** Preserve resolved intent and the frozen harvest, never a live player, menu, route or hit. */
+    public record SuspendedStep(PlanStepDto step, long dispatchedTick,
+                                @Nullable HarvestLoopPlanner.HarvestSession harvest, @Nullable String dimension) {}
+
     public boolean hasInFlightWriteStep() {
-        if (stepState.activeStep == null || !stepState.actionIssued) return false;
-        ActionRegistry.ActionSpec spec = ActionRegistry.get(stepState.activeStep.type());
-        return spec != null && spec.unsafeToPreempt();
+        return stepState.actionIssued || stepState.activeOpId != null || stepState.pendingCraft != null
+            || stepState.combatHitsIssued > 0 || !stepState.deliveryEntityUuids.isEmpty()
+            || stepState.allocationConfirmedTotal > 0 || hasActiveBreakSession();
+    }
+
+    @Nullable
+    public SuspendedStep suspendForPreemption(@Nullable CompanionPlayer companion) {
+        if (hasInFlightWriteStep() || hasAtomicMenuOrCursorWrite(companion)) {
+            throw new IllegalStateException("Wait for the issued operation before yielding");
+        }
+        SuspendedStep saved = stepState.activeStep == null ? null : worldHandler.suspend(stepState);
+        clearStep(companion, true);
+        closeOpenContainer(companion);
+        return saved;
+    }
+
+    public void resumeAfterPreemption(String jobId, SuspendedStep saved) {
+        startStep(jobId, saved.step(), saved.dispatchedTick());
+        worldHandler.resume(saved);
+        if (saved.harvest() != null) lastHarvestSummary = saved.harvest().summary();
     }
 
     public static boolean isAtomicMenuOrCraftStepType(@Nullable String type) {
@@ -508,8 +531,16 @@ public final class ActionExecutor {
         @Nullable Direction face,
         int remainingBreakBudget
     ) {
+        return tickActiveBreak(level, companion, pos, face, remainingBreakBudget, null, null);
+    }
+
+    WorldInteractions.BreakTickResult tickActiveBreak(
+        ServerLevel level, CompanionPlayer companion, BlockPosDto pos, @Nullable Direction face,
+        int remainingBreakBudget, @Nullable TargetReachPolicy.HitCandidate aimHint, @Nullable String expectedBlockId
+    ) {
         WorldInteractions.BreakTickResult res = WorldInteractions.breakBlockTick(
-            level, companion, accessPolicy, pos, face, remainingBreakBudget, isStoppedSupplier, activeBreakSession
+            level, companion, accessPolicy, pos, face, remainingBreakBudget, isStoppedSupplier, activeBreakSession,
+            aimHint, expectedBlockId
         );
         this.activeBreakSession = (res.status() == WorldInteractions.Status.IN_PROGRESS) ? res.session() : null;
         return res;
@@ -1120,6 +1151,10 @@ public final class ActionExecutor {
                     "Waiting for reach budget on " + targetPos.key());
             }
             this.approachAimWaitTicks = 0;
+            if (kind == TargetReachPolicy.ActionKind.CONTAINER
+                && (!shouldAutoApproach(step) || "transfer_item".equals(step.type()))) {
+                return finishStep(companion, new TickOutcome(StepExecutionStatus.PATH_BLOCKED, candidate.failureReason()));
+            }
             wirePathFollower(step, false, allowPlaceForStep(step));
             PathFollower.FollowStatus fs = pathFollower.startOrContinueInteraction(
                 level, companion, targetPos, kind, face, null, effectiveFluid, true, accessPolicy
@@ -1481,7 +1516,7 @@ public final class ActionExecutor {
     static boolean isOutOfReachOrLosFailure(@Nullable String detail) {
         if (detail == null || detail.isBlank()) return false;
         String d = detail.toLowerCase(Locale.ROOT);
-        return d.contains("reach") || d.contains("far") || d.contains("distance") || d.contains("line of sight");
+        return d.contains("reach") || d.contains("far") || d.contains("distance") || d.contains("line of sight") || d.contains("obstructed");
     }
 
     static boolean isExactResourceId(@Nullable String raw) {

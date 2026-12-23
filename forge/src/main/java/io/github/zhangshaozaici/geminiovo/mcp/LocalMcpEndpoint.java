@@ -267,6 +267,10 @@ public final class LocalMcpEndpoint {
         result.put("protocolVersion", MCP_PROTOCOL_VERSION);
         result.put("capabilities", Map.of("tools", Map.of("listChanged", false)));
         result.put("serverInfo", Map.of("name", "geminiovo-forge", "version", modVersion));
+        result.put("instructions", "Join with companion_join, then companion_status. Batch authorized steps with plan_submit "
+            + "(request_id, budget, wait_s, after). Read events and brief_state.job, including delivery. "
+            + "While idle use get_events(wait_mode=attention, summary=true, brief_state=true). "
+            + "Use observe(scope=actions, query=<type>) for parameters. Stop immediately on owner request.");
         sendJson(ex, 200, jsonRpcResult(idEl, result));
     }
 

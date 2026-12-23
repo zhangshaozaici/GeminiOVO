@@ -62,6 +62,7 @@ public final class CraftingAndSmelting {
     public enum ResultStatus {
         ISSUED,
         PENDING_RESULT,
+        NEEDS_ALIGNMENT,
         NO_OP,
         RECIPE_UNAVAILABLE,
         INSUFFICIENT_STOCK,
@@ -599,7 +600,9 @@ public final class CraftingAndSmelting {
             MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, wsPos, evidenceBus);
             if (!openRes.ok()) {
                 return new CraftPrepareResult(
-                    ResultStatus.FAILED, openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null
+                    openRes.status() == MenuTransfers.OpenStatus.NEEDS_ALIGNMENT
+                        ? ResultStatus.NEEDS_ALIGNMENT : ResultStatus.FAILED,
+                    openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null
                 );
             }
         }
@@ -1194,7 +1197,9 @@ public final class CraftingAndSmelting {
             MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, wsPos, evidenceBus);
             if (!openRes.ok()) {
                 return new CraftPrepareResult(
-                    ResultStatus.FAILED, openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null
+                    openRes.status() == MenuTransfers.OpenStatus.NEEDS_ALIGNMENT
+                        ? ResultStatus.NEEDS_ALIGNMENT : ResultStatus.FAILED,
+                    openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null
                 );
             }
         }

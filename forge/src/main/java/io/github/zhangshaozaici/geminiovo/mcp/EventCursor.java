@@ -123,6 +123,28 @@ public final class EventCursor {
     }
 
     public PollResult poll(long afterSeq, double waitSeconds, String waitMode, boolean summary) {
+        return poll(afterSeq, waitSeconds, waitMode, summary, null);
+    }
+
+    /** Ignore unrelated plan settlements as wake triggers, but deliver every event through the returned cursor. */
+    public PollResult pollForJob(long afterSeq, double waitSeconds, String jobId) {
+        return poll(afterSeq, waitSeconds, "attention", true, jobId);
+    }
+
+    private boolean readyForJob(long afterSeq, String jobId) {
+        if (latestAttentionSeq <= afterSeq) return false;
+        if (jobId == null) return true;
+        for (int i = buffer.size() - 1; i >= 0; i--) {
+            EventItem item = buffer.get(i);
+            if (item.seq() <= afterSeq) break;
+            if (!isAttentionType(item.type())) continue;
+            if (!item.type().startsWith("plan_") || "plan_stopped".equals(item.type())
+                || jobId.equals(item.fields().get("job_id"))) return true;
+        }
+        return false;
+    }
+
+    private PollResult poll(long afterSeq, double waitSeconds, String waitMode, boolean summary, String jobId) {
         boolean attention = "attention".equalsIgnoreCase(waitMode);
         double safeWait = Double.isFinite(waitSeconds) ? waitSeconds : 0.0;
         long waitMs = (long) Math.max(0.0, Math.min(safeWait, 45.0) * 1000.0);
@@ -136,7 +158,7 @@ public final class EventCursor {
                     boolean resyncRequired = isResyncRequiredLocked(afterSeq);
                     boolean ready = resyncRequired || (!attention
                         ? (currentCursorLocked() > afterSeq || waitMs <= 0)
-                        : (latestAttentionSeq > afterSeq));
+                        : readyForJob(afterSeq, jobId));
                     if (ready) {
                         return toResult(afterSeq, collectAfter(afterSeq), summary, resyncRequired, earliest);
                     }

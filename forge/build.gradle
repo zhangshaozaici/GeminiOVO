@@ -163,6 +163,7 @@ def assertWinJdk17IfNonAsciiPath = {
 }
 
 tasks.named('test', Test).configure {
+    inputs.file('../plugin/skills/play-minecraft/SKILL.md').withPropertyName('drivingExamples')
     useJUnitPlatform()
     reports.html.required = false
     doFirst(assertWinJdk17IfNonAsciiPath)

@@ -238,6 +238,16 @@ public final class WorldInteractions {
         BooleanSupplier isStoppedSupplier,
         @Nullable BreakSession existingSession
     ) {
+        return breakBlockTick(level, companion, accessPolicy, pos, face, remainingBreakBudget, isStoppedSupplier,
+            existingSession, null, null);
+    }
+
+    public static BreakTickResult breakBlockTick(
+        ServerLevel level, CompanionPlayer companion, AccessPolicy accessPolicy, BlockPosDto pos,
+        @Nullable Direction face, int remainingBreakBudget, BooleanSupplier isStoppedSupplier,
+        @Nullable BreakSession existingSession, @Nullable TargetReachPolicy.HitCandidate aimHint,
+        @Nullable String expectedBlockId
+    ) {
         if (isStoppedSupplier != null && isStoppedSupplier.getAsBoolean()) {
             if (existingSession != null && existingSession.started) {
                 abortBlockBreak(companion, level, existingSession);
@@ -267,7 +277,9 @@ public final class WorldInteractions {
             return new BreakTickResult(Status.PROTECTION_DENIED, "Block at " + pos.key() + " is protected", null);
         }
         Direction lockedFace = (existingSession != null && existingSession.started) ? existingSession.face : face;
-        TargetReachPolicy.HitCandidate candidate = TargetReachPolicy.resolveLive(
+        // The scan supplies only an aim point. The current crosshair below still authorizes the hit.
+        TargetReachPolicy.HitCandidate candidate = aimHint != null && pos.equals(aimHint.targetPos())
+            && existingSession == null ? aimHint : TargetReachPolicy.resolveLive(
             level, companion, TargetReachPolicy.ActionKind.BREAK, pos, null, lockedFace,
             MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null
         );
@@ -297,6 +309,9 @@ public final class WorldInteractions {
         String currentBlockId = blockIdOf(state);
 
         if (existingSession == null || !existingSession.started) {
+            if (expectedBlockId != null && !expectedBlockId.equals(currentBlockId)) {
+                return new BreakTickResult(Status.FAILED, "Target block changed before break at " + pos.key(), null);
+            }
             if (remainingBreakBudget <= 0) {
                 return new BreakTickResult(Status.BUDGET_EXHAUSTED, "break_budget exhausted (remaining=" + remainingBreakBudget + ")", null);
             }
@@ -962,7 +977,9 @@ public final class WorldInteractions {
         }
 
         if (changes.isEmpty() && !canFallbackToItemUse && result.consumesAction()) {
-            changes.add("consumed");
+            // Vanilla accepted the input. No observed change can be credited to a repeat loop.
+            return new ActionResult(Status.OK, "use_block accepted without a visible change at " + pos.key(),
+                check.beforeBlockId(), null);
         }
 
         boolean placedAtAdjacent = adjBefore != null && level.hasChunkAt(adjPos)

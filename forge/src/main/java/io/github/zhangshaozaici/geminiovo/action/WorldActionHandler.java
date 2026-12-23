@@ -52,9 +52,8 @@ final class WorldActionHandler {
     private int aimWaitTicks = 0;
     private int placeLeanTicks = 0;
     @Nullable private HarvestLoopPlanner.HarvestSession harvestSession = null;
-    @Nullable private BlockPosDto activeHarvestTargetPos = null;
-    private boolean harvestScanDone = false;
-    private int harvestScanResumeIndex = 0;
+    @Nullable private HarvestLoopPlanner.ScannedTarget activeHarvestTarget = null;
+    private int relocationBudgetWaits;
     private boolean harvestPassMadeProgress = false;
     private final Set<BlockPosDto> harvestPassVisited = new HashSet<>();
     @Nullable private String harvestDimId = null;
@@ -75,6 +74,15 @@ final class WorldActionHandler {
         this.exec = exec;
     }
 
+    ActionExecutor.SuspendedStep suspend(StepExecutionState state) {
+        return new ActionExecutor.SuspendedStep(state.activeStep, state.stepDispatchedTick, harvestSession, harvestDimId);
+    }
+
+    void resume(ActionExecutor.SuspendedStep saved) {
+        harvestSession = saved.harvest();
+        harvestDimId = saved.dimension();
+    }
+
     void resetState() {
         if (this.harvestSession != null) {
             exec.lastHarvestSummary = this.harvestSession.summary();
@@ -82,9 +90,8 @@ final class WorldActionHandler {
         this.aimWaitTicks = 0;
         this.placeLeanTicks = 0;
         this.harvestSession = null;
-        this.activeHarvestTargetPos = null;
-        this.harvestScanDone = false;
-        this.harvestScanResumeIndex = 0;
+        this.activeHarvestTarget = null;
+        this.relocationBudgetWaits = 0;
         this.harvestPassMadeProgress = false;
         this.harvestPassVisited.clear();
         this.harvestDimId = null;
@@ -558,7 +565,9 @@ final class WorldActionHandler {
         }
         if (res.ok()) {
             exec.markWorldWrite(currentTick);
-            String opId = exec.recordOp("use_block", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
+            boolean changed = res.status() == WorldInteractions.Status.COMPLETED_ACTION;
+            String opId = exec.recordOp("use_block", changed ? EffectsState.CONFIRMED : EffectsState.NONE,
+                1, changed ? 1 : 0, res.detail(), currentTick);
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
         }
         String opId = exec.recordOp("use_block", EffectsState.NONE, 1, 0, res.detail(), currentTick);
@@ -593,7 +602,7 @@ final class WorldActionHandler {
             ? HarvestLoopPlanner.ORDER_NEAREST
             : step.order().trim().toLowerCase(Locale.ROOT);
 
-        if (!this.harvestScanDone) {
+        if (this.harvestSession == null) {
             Set<String> exactIds = new LinkedHashSet<>();
             for (String rawId : step.blockIds()) {
                 if (!ActionExecutor.isExactResourceId(rawId)) {
@@ -609,7 +618,6 @@ final class WorldActionHandler {
             } catch (IllegalArgumentException e) {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, e.getMessage()));
             }
-            this.harvestScanDone = true;
             this.harvestDimId = AccessPolicy.dimensionIdOf(level);
             exec.lastHarvestSummary = this.harvestSession.summary();
         }
@@ -635,19 +643,13 @@ final class WorldActionHandler {
                 ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary)));
         }
 
-        // Continue active multi-tick break session (or re-aiming for the same in-flight target)
-        if (st.activeOpId != null && this.activeHarvestTargetPos != null) {
-            if (autoEquip && !exec.hasActiveBreakSession() && level.hasChunkAt(this.activeHarvestTargetPos.toBlockPos())) {
-                BlockState resumeState = level.getBlockState(this.activeHarvestTargetPos.toBlockPos());
-                if (!resumeState.isAir()) {
-                    TickOutcome eq = maybeAutoEquipHarvestTool(level, companion, step, resumeState, currentTick);
-                    if (eq != null) return eq;
-                }
-            }
+        if (st.activeOpId != null && activeHarvestTarget != null) {
+            // Even if losing sight cancels the native session, re-aim only at the frozen identity.
+            BlockPosDto pos = activeHarvestTarget.pos();
             WorldInteractions.BreakTickResult res = exec.tickActiveBreak(
-                level, companion, this.activeHarvestTargetPos, null, exec.remainingBreakBudgetSupplier.getAsInt()
+                level, companion, pos, null, exec.remainingBreakBudgetSupplier.getAsInt(), null, activeHarvestTarget.blockId()
             );
-            return handleHarvestBreakResult(level, companion, res, st.activeOpId, this.activeHarvestTargetPos, currentTick);
+            return handleHarvestBreakResult(level, companion, res, st.activeOpId, pos, currentTick);
         }
 
         int remainingBreak = exec.remainingBreakBudgetSupplier.getAsInt();
@@ -671,8 +673,14 @@ final class WorldActionHandler {
 
         Vec3 eyePos = companion.getEyePosition();
         TargetReachPolicy.TickBudget rayBudget = exec.tickBudget(currentTick);
-        HarvestLoopPlanner.TargetSelection selection = selectHarvestTargetWithResume(level, companion, eyePos, rayBudget);
-        if (selection == null) {
+        HarvestLoopPlanner.TargetSelection selection = harvestSession.selectNextTarget(pos -> {
+            if (!level.hasChunkAt(pos.toBlockPos()) || eyePos.distanceToSqr(pos.x() + 0.5, pos.y() + 0.5, pos.z() + 0.5) > 36.0) {
+                return TargetReachPolicy.HitCandidate.unreachable(pos, null, null, null, "outside_scan_range");
+            }
+            return TargetReachPolicy.resolveLive(level, companion, TargetReachPolicy.ActionKind.BREAK,
+                pos, null, null, WorldInteractions.MAX_INTERACT_REACH, ClipContext.Fluid.NONE, rayBudget);
+        });
+        if (selection.kind() == HarvestLoopPlanner.SelectionKind.DEFERRED) {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Continuing harvest scan on next tick");
         }
 
@@ -691,6 +699,11 @@ final class WorldActionHandler {
 
         HarvestLoopPlanner.ScannedTarget target = selection.target();
         BlockPosDto targetPos = target.pos();
+        if (!target.equals(activeHarvestTarget)) {
+            activeHarvestTarget = target;
+            aimWaitTicks = 0;
+            relocationBudgetWaits = 0;
+        }
         if (!level.hasChunkAt(targetPos.toBlockPos())) {
             return stopHarvest(companion, "chunk_unloaded", StepExecutionStatus.FAILED, null);
         }
@@ -701,19 +714,19 @@ final class WorldActionHandler {
         HarvestLoopPlanner.LiveBlockDecision liveDecision = HarvestLoopPlanner.classifyLiveBlock(
             target.blockId(), PacketEvidenceBus.blockIdOf(actualState), skipIfAir
         );
-        if (liveDecision == HarvestLoopPlanner.LiveBlockDecision.SKIP_ALREADY_AIR) {
-            this.harvestSession.recordSkipAlreadyAir(targetPos);
+        if (liveDecision == HarvestLoopPlanner.LiveBlockDecision.SKIP_ALREADY_AIR
+            || liveDecision == HarvestLoopPlanner.LiveBlockDecision.SKIP_REPLACED) {
+            this.harvestSession.recordSkip(targetPos, liveDecision);
+            exec.pathFollower.clearRouteForTransition(level, companion);
+            companion.releaseAutonomousMovement();
             this.harvestPassMadeProgress = true;
             this.harvestPassVisited.clear();
             exec.lastHarvestSummary = this.harvestSession.summary();
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
-                "Skipped already-air target " + targetPos.key() + " with 0 break budget");
+                liveDecision + " at " + targetPos.key() + " with 0 break budget");
         }
         if (liveDecision == HarvestLoopPlanner.LiveBlockDecision.STOP_BLOCK_DISAPPEARED) {
             return stopHarvest(companion, HarvestLoopPlanner.STOP_BLOCK_DISAPPEARED, StepExecutionStatus.FAILED, null);
-        }
-        if (liveDecision == HarvestLoopPlanner.LiveBlockDecision.STOP_BLOCK_REPLACED) {
-            return stopHarvest(companion, HarvestLoopPlanner.STOP_BLOCK_REPLACED, StepExecutionStatus.FAILED, null);
         }
 
         if (selection.kind() == HarvestLoopPlanner.SelectionKind.RELOCATE_REQUIRED) {
@@ -746,7 +759,8 @@ final class WorldActionHandler {
                 false, exec.accessPolicy, false, 0, bonusTargets
             );
             exec.drainPathFollowerCounters();
-            if (fs == PathFollower.FollowStatus.MOVING) {
+            if (fs == PathFollower.FollowStatus.MOVING && !ActionExecutor.isReachBudgetExhausted(exec.pathFollower.getLastReason())) {
+                relocationBudgetWaits = 0;
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Approaching harvest target " + targetPos.key());
             }
             if (fs == PathFollower.FollowStatus.ARRIVED) {
@@ -754,10 +768,11 @@ final class WorldActionHandler {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Arrived in reach of " + targetPos.key());
             }
             String reason = exec.pathFollower.getLastReason();
-            if (ActionExecutor.isReachBudgetExhausted(reason)) {
+            if (ActionExecutor.isReachBudgetExhausted(reason) && relocationBudgetWaits++ == 0) {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Waiting for reach budget on " + targetPos.key());
             }
             exec.pathFollower.resetWithAbort(level, companion);
+            relocationBudgetWaits = 0;
             this.harvestSession.recordRelocationFailure(targetPos, reason);
             recordHarvestPassAttempt(targetPos);
             exec.lastHarvestSummary = this.harvestSession.summary();
@@ -774,61 +789,11 @@ final class WorldActionHandler {
             if (eq != null) return eq;
         }
 
-        WorldInteractions.PrecheckResult pre = WorldInteractions.checkBreakPreconditions(
-            level, companion, exec.accessPolicy, targetPos, null, remainingBreak
-        );
-        if (!pre.allowed()) {
-            if (pre.status() == WorldInteractions.Status.BUDGET_EXHAUSTED) {
-                exec.lastHarvestSummary = this.harvestSession.summary();
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.BUDGET_EXHAUSTED,
-                    ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary)));
-            }
-            if (pre.status() == WorldInteractions.Status.PROTECTION_DENIED) {
-                return stopHarvest(companion, "protection_denied", StepExecutionStatus.PROTECTION_DENIED, null);
-            }
-            if (ActionExecutor.isReachBudgetExhausted(pre.detail())) {
-                return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Waiting for reach budget on " + targetPos.key());
-            }
-            this.harvestSession.recordTargetFailed(targetPos, pre.detail());
-            recordHarvestPassAttempt(targetPos);
-            exec.lastHarvestSummary = this.harvestSession.summary();
-            if (this.harvestSession.isStopped()) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                    ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary)));
-            }
-            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, pre.detail());
-        }
-
         companion.releaseAutonomousMovement();
-        TargetReachPolicy.HitCandidate cand = TargetReachPolicy.resolveLiveWithPreferredFace(
-            level, companion, TargetReachPolicy.ActionKind.BREAK, targetPos, null, null, null,
-            WorldInteractions.MAX_INTERACT_REACH, ClipContext.Fluid.NONE, rayBudget, null
-        );
-        if (!cand.reachable() && ActionExecutor.isReachBudgetExhausted(cand.failureReason())) {
-            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Waiting for reach budget on " + targetPos.key());
+        if (exec.shouldDeferWorldWrite(currentTick)) {
+            companion.stepFacingToward(selection.hit().hitVec(), CompanionPlayer.FacingOwner.AIM);
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Preparing harvest at " + targetPos.key());
         }
-        if (cand.reachable() && cand.hitVec() != null) {
-            companion.stepFacingToward(cand.hitVec(), CompanionPlayer.FacingOwner.AIM);
-        }
-        TargetReachPolicy.HitCandidate liveLook = TargetReachPolicy.resolveLookHitLive(
-            level, companion, TargetReachPolicy.ActionKind.BREAK, targetPos, null, null,
-            WorldInteractions.MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null
-        );
-        if (!liveLook.reachable()) {
-            aimWaitTicks++;
-            if (aimWaitTicks > MAX_AIM_WAIT_TICKS) {
-                aimWaitTicks = 0;
-                this.harvestSession.recordTargetFailed(targetPos, "aim_timeout");
-                recordHarvestPassAttempt(targetPos);
-                exec.lastHarvestSummary = this.harvestSession.summary();
-                if (this.harvestSession.isStopped()) {
-                    return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                        ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary)));
-                }
-            }
-            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Aiming at harvest target " + targetPos.key());
-        }
-        aimWaitTicks = 0;
 
         String opId = "hv-" + currentTick + "-" + targetPos.key();
         if (!this.harvestSession.beginBreakAttempt(targetPos, opId, remainingBreak)) {
@@ -836,84 +801,22 @@ final class WorldActionHandler {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 ActionExecutor.formatHarvestSummary(exec.lastHarvestSummary)));
         }
+        WorldInteractions.BreakTickResult res = exec.tickActiveBreak(
+            level, companion, targetPos, null, remainingBreak, selection.hit(), target.blockId()
+        );
+        if (res.status() == WorldInteractions.Status.IN_PROGRESS && res.session() == null) {
+            harvestSession.abortUnissuedOp(opId);
+            if (++aimWaitTicks > MAX_AIM_WAIT_TICKS) {
+                harvestSession.recordTargetFailed(targetPos, "aim_timeout");
+                recordHarvestPassAttempt(targetPos);
+                exec.lastHarvestSummary = harvestSession.summary();
+            }
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail());
+        }
         st.activeOpId = opId;
-        this.activeHarvestTargetPos = targetPos;
         st.actionIssued = true;
         st.stepDispatchedTick = currentTick;
-
-        WorldInteractions.BreakTickResult res = exec.tickActiveBreak(level, companion, targetPos, null, remainingBreak);
         return handleHarvestBreakResult(level, companion, res, opId, targetPos, currentTick);
-    }
-
-    @Nullable
-    private HarvestLoopPlanner.TargetSelection selectHarvestTargetWithResume(
-        ServerLevel level,
-        CompanionPlayer companion,
-        Vec3 eyePos,
-        TargetReachPolicy.TickBudget rayBudget
-    ) {
-        if (this.harvestSession.isStopped()) {
-            return new HarvestLoopPlanner.TargetSelection(
-                HarvestLoopPlanner.SelectionKind.STOPPED, null, 0, this.harvestSession.stopReason()
-            );
-        }
-        List<HarvestLoopPlanner.ScannedTarget> frozen = this.harvestSession.frozenTargets();
-        int n = frozen.size();
-        if (n == 0) {
-            return new HarvestLoopPlanner.TargetSelection(
-                HarvestLoopPlanner.SelectionKind.DONE, null, 0, this.harvestSession.stopReason()
-            );
-        }
-        int startIdx = Math.floorMod(this.harvestScanResumeIndex, n);
-        HarvestLoopPlanner.ScannedTarget firstEligibleRelocate = null;
-        int firstEligibleRelocates = 0;
-        boolean anyPending = false;
-        for (int offset = 0; offset < n; offset++) {
-            int idx = (startIdx + offset) % n;
-            HarvestLoopPlanner.ScannedTarget cand = frozen.get(idx);
-            if (this.harvestSession.targetState(cand.pos()) != HarvestLoopPlanner.TargetState.PENDING) {
-                continue;
-            }
-            anyPending = true;
-            int relocates = this.harvestSession.relocateCount(cand.pos());
-            if (level.hasChunkAt(cand.pos().toBlockPos())
-                && eyePos.distanceToSqr(cand.pos().x() + 0.5, cand.pos().y() + 0.5, cand.pos().z() + 0.5) <= 36.0) {
-                TargetReachPolicy.HitCandidate hit = TargetReachPolicy.resolveLiveWithPreferredFace(
-                    level, companion, TargetReachPolicy.ActionKind.BREAK, cand.pos(), null, null, null,
-                    null, ClipContext.Fluid.NONE, rayBudget, null
-                );
-                if (hit.reachable()) {
-                    this.harvestScanResumeIndex = (idx + 1) % n;
-                    return new HarvestLoopPlanner.TargetSelection(
-                        HarvestLoopPlanner.SelectionKind.REACHABLE_HERE, cand, relocates, null
-                    );
-                }
-                if (ActionExecutor.isReachBudgetExhausted(hit.failureReason())) {
-                    this.harvestScanResumeIndex = idx;
-                    return null;
-                }
-            }
-            if (firstEligibleRelocate == null && relocates < HarvestLoopPlanner.MAX_RELOCATES_PER_TARGET) {
-                firstEligibleRelocate = cand;
-                firstEligibleRelocates = relocates;
-            }
-        }
-        this.harvestScanResumeIndex = 0;
-        if (!anyPending) {
-            return new HarvestLoopPlanner.TargetSelection(
-                HarvestLoopPlanner.SelectionKind.DONE, null, 0, this.harvestSession.stopReason()
-            );
-        }
-        if (firstEligibleRelocate != null) {
-            return new HarvestLoopPlanner.TargetSelection(
-                HarvestLoopPlanner.SelectionKind.RELOCATE_REQUIRED, firstEligibleRelocate, firstEligibleRelocates, null
-            );
-        }
-        this.harvestSession.markStopped(HarvestLoopPlanner.STOP_MAX_RELOCATES);
-        return new HarvestLoopPlanner.TargetSelection(
-            HarvestLoopPlanner.SelectionKind.STOPPED, null, HarvestLoopPlanner.MAX_RELOCATES_PER_TARGET,
-            this.harvestSession.stopReason()
-        );
     }
 
     private void recordHarvestPassAttempt(BlockPosDto targetPos) {
@@ -1149,7 +1052,7 @@ final class WorldActionHandler {
 
     private void clearHarvestInFlightBreakState() {
         exec.stepState.activeOpId = null;
-        this.activeHarvestTargetPos = null;
+        this.activeHarvestTarget = null;
         exec.stepState.actionIssued = false;
     }
 

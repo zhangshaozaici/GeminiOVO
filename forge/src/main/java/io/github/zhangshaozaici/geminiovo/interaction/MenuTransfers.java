@@ -5,7 +5,6 @@ import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
@@ -21,7 +20,6 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.HashMap;
@@ -42,7 +40,11 @@ import javax.annotation.Nullable;
  */
 public final class MenuTransfers {
 
-    public record OpenResult(boolean ok, int containerId, int containerSlotCount, String detail) {}
+    public enum OpenStatus { OPENED, NEEDS_ALIGNMENT, FAILED }
+
+    public record OpenResult(OpenStatus status, int containerId, int containerSlotCount, String detail) {
+        public boolean ok() { return status == OpenStatus.OPENED; }
+    }
 
     public record BaselineSnapshot(
         int containerId,
@@ -518,6 +520,13 @@ public final class MenuTransfers {
 
     private MenuTransfers() {}
 
+    @Nullable
+    static BlockHitResult containerHit(TargetReachPolicy.RaycastPort port, Vec3 eye, float yaw, float pitch,
+                                       BlockPosDto pos, double reach) {
+        return TargetReachPolicy.resolveLookHit(port, eye, yaw, pitch, TargetReachPolicy.ActionKind.CONTAINER,
+            pos, null, null, reach, null).toBlockHitResult();
+    }
+
     public static OpenResult openContainer(
         @Nullable ServerLevel level,
         @Nullable CompanionPlayer companion,
@@ -525,35 +534,27 @@ public final class MenuTransfers {
         @Nullable PacketEvidenceBus menuTracker
     ) {
         if (level == null || companion == null || pos == null) {
-            return new OpenResult(false, -1, 0, "Invalid container open arguments");
+            return new OpenResult(OpenStatus.FAILED, -1, 0, "Invalid container open arguments");
         }
         BlockPos mcPos = pos.toBlockPos();
         if (!level.hasChunkAt(mcPos)) {
-            return new OpenResult(false, -1, 0, "Container chunk is unloaded");
+            return new OpenResult(OpenStatus.FAILED, -1, 0, "Container chunk is unloaded");
         }
-        double dist = pos.distanceTo(companion.getX(), companion.getEyeY(), companion.getZ());
-        if (dist > 5.0) {
-            return new OpenResult(false, -1, 0, "Container out of player reach (" + String.format("%.2f", dist) + " blocks)");
-        }
-        BlockHitResult losHit = level.clip(new ClipContext(
-            companion.getEyePosition(),
-            Vec3.atCenterOf(mcPos),
-            ClipContext.Block.COLLIDER,
-            ClipContext.Fluid.NONE,
-            companion
-        ));
-        if (losHit.getType() == HitResult.Type.BLOCK && !losHit.getBlockPos().equals(mcPos)) {
-            return new OpenResult(false, -1, 0, "Container obstructed by solid block at " + losHit.getBlockPos().toShortString());
+        BlockHitResult hit = containerHit(TargetReachPolicy.livePort(level, companion, ClipContext.Fluid.NONE),
+            companion.getEyePosition(), companion.getYRot(), companion.getXRot(), pos,
+            TargetReachPolicy.effectiveReach(TargetReachPolicy.ActionKind.CONTAINER, companion, null));
+        if (hit == null) {
+            return new OpenResult(OpenStatus.NEEDS_ALIGNMENT, -1, 0, "Aim at a reachable face of " + pos.key());
         }
         if (!companion.containerMenu.getCarried().isEmpty()) {
-            return new OpenResult(false, -1, 0, "Cannot switch menus with a non-empty cursor");
+            return new OpenResult(OpenStatus.FAILED, -1, 0, "Cannot switch menus with a non-empty cursor");
         }
         BlockState targetState = level.getBlockState(mcPos);
         boolean hasMenuProvider = targetState.getMenuProvider(level, mcPos) != null;
         InteractionHand openHand = WorldInteractions.mayPlaceOrModifyAdjacent(companion.getMainHandItem())
             ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
         if (shouldRejectBothHandsOpen(hasMenuProvider, WorldInteractions.mayPlaceOrModifyAdjacent(companion.getItemInHand(openHand)))) {
-            return new OpenResult(false, -1, 0, "Both hands could modify the container or an adjacent block");
+            return new OpenResult(OpenStatus.FAILED, -1, 0, "Both hands could modify the container or an adjacent block");
         }
         // Close any stale menu cleanly first
         if (companion.containerMenu != companion.inventoryMenu) {
@@ -563,20 +564,6 @@ public final class MenuTransfers {
             }
         }
 
-        Vec3 center = Vec3.atCenterOf(mcPos);
-        BlockHitResult hit = losHit.getType() == HitResult.Type.BLOCK && losHit.getBlockPos().equals(mcPos)
-            ? losHit
-            : new BlockHitResult(
-                center,
-                Direction.getNearest(
-                    companion.getX() - center.x,
-                    companion.getEyeY() - center.y,
-                    companion.getZ() - center.z
-                ),
-                mcPos,
-                false
-            );
-        companion.stepFacingToward(hit.getLocation(), CompanionPlayer.FacingOwner.AIM);
         companion.swing(openHand, true);
         boolean prevShift = companion.isShiftKeyDown();
         InteractionResult interactRes;
@@ -593,7 +580,7 @@ public final class MenuTransfers {
             }
         }
         if (companion.containerMenu == companion.inventoryMenu) {
-            return new OpenResult(false, -1, 0,
+            return new OpenResult(OpenStatus.FAILED, -1, 0,
                 "Block at " + pos.key() + " did not open a container menu (" + interactRes + ")");
         }
         if (menuTracker != null) {
@@ -602,12 +589,12 @@ public final class MenuTransfers {
             if (!menuTracker.matchesOpenMenu(opened, opened.containerId, generation)) {
                 if (opened.getCarried().isEmpty()) companion.closeContainer();
                 menuTracker.onMenuClosed();
-                return new OpenResult(false, -1, 0, "Failed to bind the newly opened menu");
+                return new OpenResult(OpenStatus.FAILED, -1, 0, "Failed to bind the newly opened menu");
             }
         }
         companion.containerMenu.broadcastFullState();
         int containerSlots = computeContainerSlotCount(companion.containerMenu, companion);
-        return new OpenResult(true, companion.containerMenu.containerId, containerSlots, "opened");
+        return new OpenResult(OpenStatus.OPENED, companion.containerMenu.containerId, containerSlots, "opened");
     }
 
     static boolean shouldRejectBothHandsOpen(boolean hasMenuProvider, boolean openHandMayModify) {

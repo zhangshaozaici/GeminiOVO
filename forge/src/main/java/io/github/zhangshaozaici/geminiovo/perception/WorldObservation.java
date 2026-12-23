@@ -478,8 +478,7 @@ public final class WorldObservation {
     ) {}
 
     private record RecipeIndex(
-        List<RecipeSummary> first64Summaries,
-        Map<String, List<RecipeSummary>> summariesByResultId,
+        Map<String, List<IndexedRecipe>> byResultId,
         List<IndexedRecipe> sortedCatalogEntries
     ) {}
 
@@ -1185,12 +1184,22 @@ public final class WorldObservation {
         return inv.stream().filter(it -> itemFilter.equals(it.itemId())).toList();
     }
 
-    public List<RecipeSummary> observeRecipes(MinecraftServer server, @Nullable String itemFilter) {
+    public record RecipePage(List<RecipeSummary> entries, boolean hasMore) {}
+
+    /** Page the reload-scoped index, stopping at the first extra match. */
+    public RecipePage recipePage(MinecraftServer server, @Nullable String itemFilter, String query, int offset, int limit) {
         RecipeIndex index = staticIndexFor(server).recipes();
-        if (itemFilter == null || itemFilter.isBlank()) {
-            return index.first64Summaries();
+        List<IndexedRecipe> source = itemFilter == null || itemFilter.isBlank()
+            ? index.sortedCatalogEntries() : index.byResultId().getOrDefault(itemFilter, List.of());
+        List<RecipeSummary> entries = new ArrayList<>(limit);
+        int skipped = 0;
+        for (IndexedRecipe entry : source) {
+            if (!entry.recipeIdLower().contains(query) && !entry.resultItemIdLower().contains(query)) continue;
+            if (skipped++ < offset) continue;
+            if (entries.size() == limit) return new RecipePage(List.copyOf(entries), true);
+            entries.add(new RecipeSummary(entry.recipeId(), entry.typeId(), entry.resultItemId(), entry.resultCount()));
         }
-        return index.summariesByResultId().getOrDefault(itemFilter, List.of());
+        return new RecipePage(List.copyOf(entries), false);
     }
 
     /**
@@ -2326,8 +2335,6 @@ public final class WorldObservation {
     }
 
     private static RecipeIndex buildRecipeIndex(RecipeManager recipeManager, RegistryAccess registryAccess) {
-        List<RecipeSummary> first64 = new ArrayList<>(64);
-        Map<String, List<RecipeSummary>> byResultMutable = new HashMap<>();
         Map<String, List<RecipeLookup.OutputIndexEntry>> fullByOutput = new HashMap<>();
         List<IndexedRecipe> catalogEntries = new ArrayList<>();
         int ordinal = 0;
@@ -2344,14 +2351,6 @@ public final class WorldObservation {
                 .add(new RecipeLookup.OutputIndexEntry(
                     ordinal++, recipe, typeId.toLowerCase(Locale.ROOT), outId, outCount
                 ));
-            RecipeSummary summary = new RecipeSummary(recipeId, typeId, outId, outCount);
-            if (first64.size() < 64) {
-                first64.add(summary);
-            }
-            List<RecipeSummary> bucket = byResultMutable.computeIfAbsent(outId, k -> new ArrayList<>(4));
-            if (bucket.size() < 64) {
-                bucket.add(summary);
-            }
             ResourceLocation outRl = ForgeRegistries.ITEMS.getKey(out.getItem());
             String outNs = outRl == null ? "" : outRl.getNamespace().toLowerCase(Locale.ROOT);
             catalogEntries.add(new IndexedRecipe(
@@ -2371,15 +2370,12 @@ public final class WorldObservation {
             RecipeLookup.OutputIndex.build(recipeManager, registryAccess, fullByOutput)
         );
         catalogEntries.sort(Comparator.comparing(IndexedRecipe::recipeId));
-        Map<String, List<RecipeSummary>> byResult = new HashMap<>(byResultMutable.size());
-        for (Map.Entry<String, List<RecipeSummary>> e : byResultMutable.entrySet()) {
-            byResult.put(e.getKey(), List.copyOf(e.getValue()));
+        Map<String, List<IndexedRecipe>> byResult = new HashMap<>();
+        for (IndexedRecipe entry : catalogEntries) {
+            byResult.computeIfAbsent(entry.resultItemId(), ignored -> new ArrayList<>(2)).add(entry);
         }
-        return new RecipeIndex(
-            List.copyOf(first64),
-            Collections.unmodifiableMap(byResult),
-            List.copyOf(catalogEntries)
-        );
+        byResult.replaceAll((id, entries) -> List.copyOf(entries));
+        return new RecipeIndex(Collections.unmodifiableMap(byResult), List.copyOf(catalogEntries));
     }
 
     private static ItemRecipeRefs buildItemRecipeRefs(RecipeManager recipeManager, RegistryAccess registryAccess) {
