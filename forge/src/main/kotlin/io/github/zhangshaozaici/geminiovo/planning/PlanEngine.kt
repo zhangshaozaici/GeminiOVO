@@ -29,6 +29,8 @@ object PlanEngine {
     )
     private const val INTERNAL_META_PREFIX: String = "__"
     private const val LOOP_BASELINE_PREFIX: String = "__loop_baseline:"
+    private const val SLEEP_WAIT_PREFIX: String = "__sleep_wait:"
+    private const val WAIT_BASELINE_PREFIX: String = "__wait_baseline:"
 
     @JvmStatic
     fun isChainableWait(decision: PlanDecision): Boolean =
@@ -157,6 +159,17 @@ object PlanEngine {
             state.stepIndex.coerceAtMost(state.steps.size)
         }
         val preservedPrefix = state.steps.take(splitPoint)
+        val prefixIds = HashSet<String>()
+        collectStepIds(preservedPrefix, prefixIds)
+        val (dupId, _) = validateUniqueIds(newTailSteps, prefixIds)
+        if (dupId != null) {
+            return PlanModifyResult(
+                ok = false,
+                errorCode = "INVALID_PARAMS",
+                state = state,
+                preservedCompletedSteps = state.completedSteps
+            )
+        }
         val mergedSteps = preservedPrefix + newTailSteps
         val updated = state.copy(
             planRev = state.planRev + 1,
@@ -225,14 +238,16 @@ object PlanEngine {
             )
         }
 
-        val nextTicks = state.ticksElapsed + 1
+        val isNewTick = state.lastCountedTick != input.currentTick
+        val nextTicks = if (isNewTick) state.ticksElapsed + 1 else state.ticksElapsed
+        val countedState = if (isNewTick) state.copy(lastCountedTick = input.currentTick) else state
 
         // 3. Enforce tick budget
-        if (state.budget.maxTicks > 0 && nextTicks > state.budget.maxTicks) {
-            val next = state.recordDecision(
+        if (countedState.budget.maxTicks > 0 && nextTicks > countedState.budget.maxTicks) {
+            val next = countedState.recordDecision(
                 newStatus = JobStatus.PAUSED,
                 newPauseReason = PauseReason.BUDGET_EXHAUSTED,
-                newDetail = "Tick budget exhausted (${state.budget.maxTicks})",
+                newDetail = "Tick budget exhausted (${countedState.budget.maxTicks})",
                 newTicksElapsed = nextTicks,
                 rule = "budget_ticks_exhausted"
             )
@@ -243,19 +258,19 @@ object PlanEngine {
         }
 
         // 4. All steps finished
-        if (state.stepIndex >= state.steps.size) {
-            return finalizeCompletion(state, nextTicks)
+        if (countedState.stepIndex >= countedState.steps.size) {
+            return finalizeCompletion(countedState, nextTicks)
         }
 
-        val currentStep = state.steps[state.stepIndex]
+        val currentStep = countedState.steps[countedState.stepIndex]
 
         // 5. If step has already been dispatched, evaluate execution feedback from Java
-        if (state.stepStarted) {
-            return evaluateInFlightStep(state, currentStep, nextTicks, input)
+        if (countedState.stepStarted) {
+            return evaluateInFlightStep(countedState, currentStep, nextTicks, input)
         }
 
         // 6. Check pre-start budgets/guards and dispatch control flow or action step
-        return prepareAndDispatchAction(state, currentStep, nextTicks, input)
+        return prepareAndDispatchAction(countedState, currentStep, nextTicks, input)
     }
 
     private fun prepareAndDispatchAction(
@@ -300,7 +315,11 @@ object PlanEngine {
             val waited = input.currentTick - state.stepStartTick
             val wakeSpec = step.wakeOn?.trim()?.takeIf { it.isNotEmpty() }
             if (wakeSpec != null) {
-                val wakeHit = evaluateWakeOn(wakeSpec, step, input)
+                val baselineKey = WAIT_BASELINE_PREFIX + step.id
+                val cleanedOutputs = if (baselineKey in state.stepOutputs) state.stepOutputs - baselineKey else state.stepOutputs
+                val seqHit = evaluateWakeBaseline(wakeSpec, state.stepOutputs[baselineKey], input)
+                val tagHit = evaluateWakeOn(wakeSpec, step, input)
+                val wakeHit = if (tagHit == null) null else (tagHit || seqHit)
                 if (wakeHit == null) {
                     val rule = "wait_unknown_wake_${step.id}"
                     val paused = state.recordDecision(
@@ -311,7 +330,7 @@ object PlanEngine {
                         newStepStarted = false,
                         newStepStartTick = -1L,
                         rule = rule
-                    )
+                    ).copy(stepOutputs = cleanedOutputs)
                     return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, paused.detail, rule))
                 }
                 if (wakeHit) {
@@ -326,7 +345,7 @@ object PlanEngine {
                         newStepStartTick = -1L,
                         newDetail = "Wait step '${step.id}' woke on '$wakeSpec' after $waited ticks",
                         rule = rule
-                    )
+                    ).copy(stepOutputs = cleanedOutputs)
                     return if (nextIndex >= advanced.steps.size) {
                         finalizeCompletion(advanced, nextTicks)
                     } else {
@@ -343,7 +362,7 @@ object PlanEngine {
                         newStepStarted = false,
                         newStepStartTick = -1L,
                         rule = rule
-                    )
+                    ).copy(stepOutputs = cleanedOutputs)
                     return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED, paused.detail, rule))
                 }
                 val waiting = state.copy(
@@ -502,12 +521,16 @@ object PlanEngine {
                     return failInFlightStep(state, step, nextTicks, input)
                 }
                 val spec = ActionRegistry.get(step.type)
-                val refundedBreakUsed = if (spec?.requiresBreakBudget() == true) {
+                val syncedBreakUsed = if (input.activeJobId != null && input.remainingBreakBudget <= state.budget.breakBudget) {
+                    (state.budget.breakBudget - input.remainingBreakBudget).coerceAtLeast(0)
+                } else if (spec?.requiresBreakBudget() == true) {
                     (state.breakBudgetUsed - 1).coerceAtLeast(0)
                 } else {
                     state.breakBudgetUsed
                 }
-                val refundedPlaceUsed = if (spec?.requiresPlaceBudget() == true) {
+                val syncedPlaceUsed = if (input.activeJobId != null && input.remainingPlaceBudget <= state.budget.placeBudget) {
+                    (state.budget.placeBudget - input.remainingPlaceBudget).coerceAtLeast(0)
+                } else if (spec?.requiresPlaceBudget() == true) {
                     (state.placeBudgetUsed - 1).coerceAtLeast(0)
                 } else {
                     state.placeBudgetUsed
@@ -529,8 +552,10 @@ object PlanEngine {
                     rule = rule
                 ).copy(
                     skippedSteps = state.skippedSteps + step.id,
-                    breakBudgetUsed = refundedBreakUsed,
-                    placeBudgetUsed = refundedPlaceUsed
+                    activeSkippedSteps = state.activeSkippedSteps + step.id,
+                    stepOutputs = state.stepOutputs - step.id,
+                    breakBudgetUsed = syncedBreakUsed,
+                    placeBudgetUsed = syncedPlaceUsed
                 )
                 if (nextIndex >= advanced.steps.size) {
                     finalizeCompletion(advanced, nextTicks)
@@ -563,6 +588,7 @@ object PlanEngine {
                     newDetail = "Completed step '${step.id}'",
                     rule = rule
                 ).copy(
+                    activeSkippedSteps = state.activeSkippedSteps - step.id,
                     stepOutputs = updatedOutputs,
                     breakBudgetUsed = syncedBreakUsed,
                     placeBudgetUsed = syncedPlaceUsed
@@ -621,8 +647,52 @@ object PlanEngine {
     ): PlanTickOutput {
         val hardCap = resolveWaitHardCapTicks(step)
         val rule = "start_wait_${step.id}"
-        val detail = if (!step.wakeOn.isNullOrBlank()) {
-            "Waiting for '${step.wakeOn}' (cap=$hardCap ticks)"
+        val wakeSpec = step.wakeOn?.trim()?.takeIf { it.isNotEmpty() }
+        var startOutputs = state.stepOutputs
+        if (wakeSpec != null) {
+            if (isChangeAfterStartWakeSpec(wakeSpec)) {
+                if (wakeSpec.startsWith("inventory_changed:", ignoreCase = true) &&
+                    wakeSpec.substringAfter(":").trim().isEmpty()
+                ) {
+                    val unknownRule = "wait_unknown_wake_${step.id}"
+                    val paused = state.recordDecision(
+                        newStatus = JobStatus.PAUSED,
+                        newPauseReason = PauseReason.UNKNOWN_EFFECTS,
+                        newDetail = "Wake condition '$wakeSpec' for wait step '${step.id}' cannot be determined from confirmed facts",
+                        newTicksElapsed = nextTicks,
+                        newStepStarted = false,
+                        newStepStartTick = -1L,
+                        rule = unknownRule
+                    )
+                    return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, paused.detail, unknownRule))
+                }
+                // Without seq counters, honor a matching event tag already present on the start tick.
+                if (input.inventoryChangeSeq < 0L && input.menuChangeSeq < 0L && evaluateWakeOn(wakeSpec, step, input) == true) {
+                    return completeWaitImmediately(state, step, wakeSpec, nextTicks)
+                }
+                startOutputs = state.stepOutputs + (WAIT_BASELINE_PREFIX + step.id to buildWaitBaseline(wakeSpec, input))
+            } else {
+                val wakeHit = evaluateWakeOn(wakeSpec, step, input)
+                if (wakeHit == null) {
+                    val unknownRule = "wait_unknown_wake_${step.id}"
+                    val paused = state.recordDecision(
+                        newStatus = JobStatus.PAUSED,
+                        newPauseReason = PauseReason.UNKNOWN_EFFECTS,
+                        newDetail = "Wake condition '$wakeSpec' for wait step '${step.id}' cannot be determined from confirmed facts",
+                        newTicksElapsed = nextTicks,
+                        newStepStarted = false,
+                        newStepStartTick = -1L,
+                        rule = unknownRule
+                    )
+                    return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, paused.detail, unknownRule))
+                }
+                if (wakeHit) {
+                    return completeWaitImmediately(state, step, wakeSpec, nextTicks)
+                }
+            }
+        }
+        val detail = if (wakeSpec != null) {
+            "Waiting for '$wakeSpec' (cap=$hardCap ticks)"
         } else {
             "Waiting $hardCap ticks"
         }
@@ -634,8 +704,35 @@ object PlanEngine {
             newStepStartTick = input.currentTick,
             newDetail = detail,
             rule = rule
-        )
+        ).copy(stepOutputs = startOutputs)
         return PlanTickOutput(next, PlanDecision.WaitTick("wait_started", rule))
+    }
+
+    private fun completeWaitImmediately(
+        state: PlanState,
+        step: PlanStepDto,
+        wakeSpec: String,
+        nextTicks: Int
+    ): PlanTickOutput {
+        val nextIndex = state.stepIndex + 1
+        val wakeRule = "wait_wake_${step.id}"
+        val baselineKey = WAIT_BASELINE_PREFIX + step.id
+        val advanced = state.recordDecision(
+            newStatus = JobStatus.RUNNING,
+            newStepIndex = nextIndex,
+            newCompletedSteps = state.completedSteps + 1,
+            newExecutedActionCount = state.executedActionCount + 1,
+            newTicksElapsed = nextTicks,
+            newStepStarted = false,
+            newStepStartTick = -1L,
+            newDetail = "Wait step '${step.id}' woke immediately on '$wakeSpec'",
+            rule = wakeRule
+        ).copy(stepOutputs = if (baselineKey in state.stepOutputs) state.stepOutputs - baselineKey else state.stepOutputs)
+        return if (nextIndex >= advanced.steps.size) {
+            finalizeCompletion(advanced, nextTicks)
+        } else {
+            PlanTickOutput(advanced, PlanDecision.WaitTick("wait_woken", wakeRule))
+        }
     }
 
     private fun dispatchActionStep(
@@ -676,12 +773,52 @@ object PlanEngine {
             step
         }
 
+        // Hold non-speech/sleep actions while companion is sleeping without marking stepStarted.
+        val sleepWaitKey = SLEEP_WAIT_PREFIX + resolvedStep.id
+        if (input.companionSleeping && resolvedStep.type !in setOf("say", "sleep")) {
+            val maxWait = resolvedStep.maxWaitTicks?.takeIf { it > 0 }
+            var sleepOutputs = state.stepOutputs
+            if (maxWait != null) {
+                val startTick = state.stepOutputs[sleepWaitKey]?.get("start_tick")?.toLongOrNull() ?: input.currentTick
+                if (input.currentTick - startTick >= maxWait) {
+                    val rule = "sleep_wait_timeout_${resolvedStep.id}"
+                    val paused = state.recordDecision(
+                        newStatus = JobStatus.PAUSED,
+                        newPauseReason = PauseReason.BUDGET_EXHAUSTED,
+                        newDetail = "Step '${resolvedStep.id}' timed out waiting to wake after $maxWait ticks",
+                        newTicksElapsed = nextTicks,
+                        newStepStarted = false,
+                        rule = rule
+                    ).copy(stepOutputs = state.stepOutputs - sleepWaitKey)
+                    return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED, paused.detail, rule))
+                }
+                if (sleepWaitKey !in state.stepOutputs) {
+                    sleepOutputs = state.stepOutputs + (sleepWaitKey to mapOf("start_tick" to input.currentTick.toString()))
+                }
+            }
+            return PlanTickOutput(
+                state.copy(
+                    ticksElapsed = nextTicks,
+                    lastCountedTick = input.currentTick,
+                    status = JobStatus.WAITING,
+                    detail = "Waiting for companion to wake before '${resolvedStep.type}'",
+                    stepOutputs = sleepOutputs
+                ),
+                PlanDecision.WaitTick("waiting_awake", "sleep_wait_${resolvedStep.id}")
+            )
+        }
+        val activeState = if (sleepWaitKey in state.stepOutputs) {
+            state.copy(stepOutputs = state.stepOutputs - sleepWaitKey)
+        } else {
+            state
+        }
+
         // Pre-dispatch policy check for container steps
         if ((resolvedStep.type == "open_container" || resolvedStep.type == "transfer_item" || resolvedStep.type == "smelt")
             && !input.containerAccessAllowed
         ) {
             val rule = "deny_pre_dispatch_${resolvedStep.id}"
-            val next = state.recordDecision(
+            val next = activeState.recordDecision(
                 newStatus = JobStatus.BLOCKED,
                 newPauseReason = PauseReason.PROTECTION_DENIED,
                 newDetail = "Container access denied before issuing '${resolvedStep.id}'",
@@ -700,10 +837,10 @@ object PlanEngine {
             val remaining = if (input.activeJobId != null) minOf(planRemaining, input.remainingBreakBudget) else planRemaining
             if (remaining <= 0) {
                 val rule = "budget_break_exhausted"
-                val next = state.recordDecision(
+                val next = activeState.recordDecision(
                     newStatus = JobStatus.PAUSED,
                     newPauseReason = PauseReason.BUDGET_EXHAUSTED,
-                    newDetail = "Break budget exhausted (remaining=$remaining, used=${state.breakBudgetUsed}/${state.budget.breakBudget})",
+                    newDetail = "Break budget exhausted (remaining=$remaining, used=${activeState.breakBudgetUsed}/${activeState.budget.breakBudget})",
                     newTicksElapsed = nextTicks,
                     rule = rule
                 )
@@ -712,15 +849,15 @@ object PlanEngine {
             nextBreakUsed += 1
         }
         if (spec?.requiresPlaceBudget() == true) {
-            val planRemaining = state.budget.placeBudget - state.placeBudgetUsed
+            val planRemaining = activeState.budget.placeBudget - activeState.placeBudgetUsed
             // Only cap by input.remainingPlaceBudget when ActionControl binds an activeJobId.
             val remaining = if (input.activeJobId != null) minOf(planRemaining, input.remainingPlaceBudget) else planRemaining
             if (remaining <= 0) {
                 val rule = "budget_place_exhausted"
-                val next = state.recordDecision(
+                val next = activeState.recordDecision(
                     newStatus = JobStatus.PAUSED,
                     newPauseReason = PauseReason.BUDGET_EXHAUSTED,
-                    newDetail = "Place budget exhausted (remaining=$remaining, used=${state.placeBudgetUsed}/${state.budget.placeBudget})",
+                    newDetail = "Place budget exhausted (remaining=$remaining, used=${activeState.placeBudgetUsed}/${activeState.budget.placeBudget})",
                     newTicksElapsed = nextTicks,
                     rule = rule
                 )
@@ -754,7 +891,7 @@ object PlanEngine {
             val itemLabel = resolvedStep.itemId?.takeIf { it.isNotBlank() } ?: resolvedStep.itemTag ?: "unknown"
             if (available <= 0) {
                 val rule = "insufficient_stock_${resolvedStep.id}"
-                val next = state.recordDecision(
+                val next = activeState.recordDecision(
                     newStatus = JobStatus.PAUSED,
                     newPauseReason = PauseReason.INSUFFICIENT_STOCK,
                     newDetail = "Insufficient unreserved stock for '$itemLabel' (available=0/$requested, deficit=$requested)",
@@ -765,7 +902,7 @@ object PlanEngine {
             }
             if (available < requested && !allowPartial) {
                 val rule = "insufficient_stock_${resolvedStep.id}"
-                val next = state.recordDecision(
+                val next = activeState.recordDecision(
                     newStatus = JobStatus.PAUSED,
                     newPauseReason = PauseReason.INSUFFICIENT_STOCK,
                     newDetail = "Insufficient unreserved stock for '$itemLabel' (available=$available/$requested, deficit=$deficit)",
@@ -803,12 +940,12 @@ object PlanEngine {
         }
 
         val deliveryTarget = if (resolvedStep.type == "deliver_to_owner") {
-            (state.deliveryTarget.toLong() + (resolvedStep.count ?: 1).coerceAtLeast(1)).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-        } else state.deliveryTarget
+            (activeState.deliveryTarget.toLong() + (resolvedStep.count ?: 1).coerceAtLeast(1)).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        } else activeState.deliveryTarget
         val rule = "dispatch_${dispatchedStep.type}_${dispatchedStep.id}"
-        val next = state.recordDecision(
+        val next = activeState.recordDecision(
             newStatus = JobStatus.RUNNING,
-            newExecutedActionCount = state.executedActionCount + 1,
+            newExecutedActionCount = activeState.executedActionCount + 1,
             newTicksElapsed = nextTicks,
             newStepStarted = true,
             newStepStartTick = input.currentTick,
@@ -821,7 +958,7 @@ object PlanEngine {
             deliveryTarget = deliveryTarget,
             deliveryRemaining = (deliveryTarget - input.confirmedDeliveredForJob).coerceAtLeast(0)
         )
-        return PlanTickOutput(next, PlanDecision.IssueAction(state.stepIndex, dispatchedStep, rule))
+        return PlanTickOutput(next, PlanDecision.IssueAction(activeState.stepIndex, dispatchedStep, rule))
     }
 
     private fun expandBranch(
@@ -959,6 +1096,95 @@ object PlanEngine {
         return PlanTickOutput(next, PlanDecision.WaitTick("loop_iter_expanded", rule))
     }
 
+    private fun collectStepIds(steps: List<PlanStepDto>, out: MutableSet<String>) {
+        for (step in steps) {
+            out.add(step.id)
+            if (step.type == "branch") {
+                collectStepIds(step.thenSteps, out)
+                collectStepIds(step.elseSteps, out)
+            } else if (step.type == "loop") {
+                collectStepIds(step.bodySteps, out)
+            }
+        }
+    }
+
+    private fun validateUniqueIds(steps: List<PlanStepDto>, initialSeen: Set<String>): Pair<String?, Set<String>> {
+        val seen = HashSet(initialSeen)
+        for (step in steps) {
+            if (!seen.add(step.id)) {
+                return step.id to seen
+            }
+            when (step.type) {
+                "branch" -> {
+                    val (thenDup, thenSeen) = validateUniqueIds(step.thenSteps, seen)
+                    if (thenDup != null) return thenDup to seen
+                    val (elseDup, elseSeen) = validateUniqueIds(step.elseSteps, seen)
+                    if (elseDup != null) return elseDup to seen
+                    seen.addAll(thenSeen)
+                    seen.addAll(elseSeen)
+                }
+                "loop" -> {
+                    val (bodyDup, bodySeen) = validateUniqueIds(step.bodySteps, seen)
+                    if (bodyDup != null) return bodyDup to seen
+                    seen.addAll(bodySeen)
+                }
+            }
+        }
+        return null to seen
+    }
+
+    private fun isChangeAfterStartWakeSpec(wakeSpec: String): Boolean {
+        val trimmed = wakeSpec.trim()
+        return trimmed.equals("menu_data_changed", ignoreCase = true) ||
+            trimmed.startsWith("inventory_changed:", ignoreCase = true)
+    }
+
+    private fun buildWaitBaseline(wakeSpec: String, input: PlanTickInput): Map<String, String> {
+        val baseline = LinkedHashMap<String, String>()
+        baseline["inv_seq"] = input.inventoryChangeSeq.toString()
+        baseline["menu_seq"] = input.menuChangeSeq.toString()
+        val trimmed = wakeSpec.trim()
+        if (trimmed.startsWith("inventory_changed:", ignoreCase = true)) {
+            val spec = trimmed.substringAfter(":").trim()
+            if (spec.isNotEmpty() && spec != "*") {
+                baseline["inv_spec"] = spec
+                baseline["inv_count"] = ItemMatcher.countMatching(
+                    spec, input.companionInventoryCounts, input.companionItemTags
+                ).toString()
+            }
+        }
+        return baseline
+    }
+
+    private fun evaluateWakeBaseline(
+        wakeSpec: String,
+        baseline: Map<String, String>?,
+        input: PlanTickInput
+    ): Boolean {
+        if (baseline == null) return false
+        val trimmed = wakeSpec.trim()
+        return when {
+            trimmed.equals("menu_data_changed", ignoreCase = true) -> {
+                val baseSeq = baseline["menu_seq"]?.toLongOrNull() ?: -1L
+                baseSeq >= 0L && input.menuChangeSeq >= 0L && input.menuChangeSeq > baseSeq
+            }
+            trimmed.startsWith("inventory_changed:", ignoreCase = true) -> {
+                val baseSeq = baseline["inv_seq"]?.toLongOrNull() ?: -1L
+                if (baseSeq < 0L || input.inventoryChangeSeq < 0L || input.inventoryChangeSeq <= baseSeq) {
+                    return false
+                }
+                val spec = trimmed.substringAfter(":").trim()
+                if (spec == "*") return true
+                val baseCount = baseline["inv_count"]?.toIntOrNull() ?: return false
+                val currentCount = ItemMatcher.countMatching(
+                    spec, input.companionInventoryCounts, input.companionItemTags
+                )
+                currentCount != baseCount
+            }
+            else -> false
+        }
+    }
+
     private fun evaluateWakeOn(wakeSpec: String, step: PlanStepDto, input: PlanTickInput): Boolean? {
         val trimmed = wakeSpec.trim()
         return when {
@@ -975,7 +1201,7 @@ object PlanEngine {
                 }
 
             trimmed.equals("owner_nearby", ignoreCase = true) -> {
-                if (!input.ownerPresent) return false
+                if (!input.ownerPresent || !input.ownerSameDimension) return false
                 if (input.lastEventTags.any {
                         it.equals("owner_nearby", ignoreCase = true) ||
                             it.startsWith("owner_nearby:", ignoreCase = true)
@@ -1046,7 +1272,7 @@ object PlanEngine {
                 "Invalid from_step_ref '$rawRef' for step '${step.id}'"
             )
         }
-        if (refStepId in state.skippedSteps) {
+        if (refStepId in state.activeSkippedSteps) {
             return StepRefResolution(
                 null,
                 "from_step_ref_skipped_${step.id}",

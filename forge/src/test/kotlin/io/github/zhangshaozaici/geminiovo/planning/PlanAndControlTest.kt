@@ -603,4 +603,221 @@ class PlanAndControlTest {
         assertEquals(2, r3.deliveredCount())
         assertEquals(2, r3.pendingUnknownCount())
     }
+
+    @Test
+    fun `tickChained deduplicates ticksElapsed across 0 1 2 3 nested branches while capping maxSteps and maxLoops`() {
+        fun nestedBranch(depth: Int): PlanStepDto {
+            var cur = step("leaf", "say", text = "hi")
+            for (i in depth downTo 1) {
+                cur = step("b$i", "branch", condition = "owner_present", thenSteps = listOf(cur))
+            }
+            return cur
+        }
+        val budget = PlanBudgetDto(16, 2, 2, 0, 0)
+        for (depth in 0..3) {
+            val init = PlanState.createInitial("j$depth", "r$depth", "w1", "dedup", budget, listOf(nestedBranch(depth)))
+            val out = PlanEngine.tickChained(init, input(tick = 10L))
+            assertTrue(out.decision is PlanDecision.IssueAction, "depth=$depth should issue leaf within maxTicks=2")
+            assertEquals("leaf", (out.decision as PlanDecision.IssueAction).step.id())
+            assertEquals(1, out.state.ticksElapsed, "depth=$depth must consume only 1 ticksElapsed on tick 10")
+            assertEquals(10L, out.state.lastCountedTick)
+        }
+
+        // maxSteps still caps independent of tick deduplication
+        val stepCapped = PlanState.createInitial("js", "rs", "w1", "steps", PlanBudgetDto(2, 10, 2, 0, 0), listOf(nestedBranch(3)))
+        val stepOut = PlanEngine.tickChained(stepCapped, input(tick = 10L))
+        assertTrue(stepOut.decision is PlanDecision.Pause)
+        assertEquals("budget_steps_exhausted", stepOut.decision.ruleName)
+        assertEquals(1, stepOut.state.ticksElapsed)
+
+        // maxLoops still caps independent of tick deduplication
+        val loopStep = step("lp", "loop", maxIterations = 5, bodySteps = listOf(step("inner", "branch", condition = "owner_present", thenSteps = emptyList())))
+        val loopState = PlanState.createInitial("jl", "rl", "w1", "loops", PlanBudgetDto(16, 10, 1, 0, 0), listOf(loopStep))
+        val loopOut = PlanEngine.tickChained(loopState, input(tick = 10L))
+        assertEquals(1, loopOut.state.loopIterations["lp"])
+        assertEquals(1, loopOut.state.ticksElapsed)
+    }
+
+    @Test
+    fun `companionSleeping holds move_to in waiting_awake with maxWaitTicks while allowing say and wait`() {
+        val mvWithTimeout = PlanStepDto(
+            "mv1", "move_to", BlockPosDto(2, 64, 0), null, null, null, null, null,
+            null, 2, null, null, null, null,
+            emptyList(), emptyList(), emptyList(), null, emptyMap(),
+            null, null, null, null, null, null, null,
+            null, null, null, null, null, null, null,
+            null, null, null, null, null, null, null, null,
+            null, emptyList(), null, null, null, null, null, null, null
+        )
+        val sleepingInit = PlanState.createInitial("j1", "r1", "w1", "sleep", PlanBudgetDto.defaults(), listOf(mvWithTimeout))
+        val wait1 = PlanEngine.tick(sleepingInit, input(tick = 10L).copy(companionSleeping = true))
+        assertEquals(JobStatus.WAITING, wait1.state.status)
+        assertFalse(wait1.state.stepStarted)
+        assertTrue(wait1.decision is PlanDecision.WaitTick)
+        assertEquals("waiting_awake", (wait1.decision as PlanDecision.WaitTick).reason)
+        assertEquals("10", wait1.state.stepOutputs["__sleep_wait:mv1"]?.get("start_tick"))
+
+        // Waking before maxWaitTicks dispatches cleanly and removes tracking key
+        val woken = PlanEngine.tick(wait1.state, input(tick = 11L).copy(companionSleeping = false))
+        assertTrue(woken.decision is PlanDecision.IssueAction)
+        assertEquals("mv1", (woken.decision as PlanDecision.IssueAction).step.id())
+        assertNull(woken.state.stepOutputs["__sleep_wait:mv1"])
+
+        // Staying asleep through maxWaitTicks pauses with BUDGET_EXHAUSTED
+        val timedOut = PlanEngine.tick(wait1.state, input(tick = 12L).copy(companionSleeping = true))
+        assertTrue(timedOut.decision is PlanDecision.Pause)
+        assertEquals(PauseReason.BUDGET_EXHAUSTED, (timedOut.decision as PlanDecision.Pause).reason)
+        assertNull(timedOut.state.stepOutputs["__sleep_wait:mv1"])
+
+        // say and wait are still permitted while sleeping
+        val sayAndWait = PlanState.createInitial(
+            "j2", "r2", "w1", "sleep_ok", PlanBudgetDto.defaults(),
+            listOf(step("s1", "say", text = "zzz"), step("w1", "wait", ticks = 2))
+        )
+        val sayOut = PlanEngine.tick(sayAndWait, input(tick = 10L).copy(companionSleeping = true))
+        assertTrue(sayOut.decision is PlanDecision.IssueAction)
+        assertEquals("s1", (sayOut.decision as PlanDecision.IssueAction).step.id())
+        val waitOut = PlanEngine.tickChained(
+            sayOut.state,
+            input(tick = 11L, status = StepExecutionStatus.SUCCEEDED).copy(companionSleeping = true)
+        )
+        assertEquals(JobStatus.WAITING, waitOut.state.status)
+        assertEquals("wait_started", (waitOut.decision as PlanDecision.WaitTick).reason)
+    }
+
+    @Test
+    fun `modifyTail rejects prefix collision and sequential duplicates while allowing mutually exclusive branch arms`() {
+        val baseSteps = listOf(
+            step("prefix_br", "branch", condition = "owner_present", thenSteps = listOf(step("p_inner", "say", text = "p"))),
+            step("old_tail", "say", text = "old")
+        )
+        val base = PlanState.createInitial("j1", "r1", "w1", "mod", PlanBudgetDto.defaults(), baseSteps)
+            .copy(stepIndex = 1, stepStarted = false, status = JobStatus.RUNNING)
+
+        val prefixCollide = PlanEngine.modifyTail(base, 1, listOf(step("p_inner", "say", text = "dup")))
+        assertFalse(prefixCollide.ok)
+        assertEquals("INVALID_PARAMS", prefixCollide.errorCode)
+
+        val seqDup = PlanEngine.modifyTail(base, 1, listOf(step("t1", "say", text = "a"), step("t1", "say", text = "b")))
+        assertFalse(seqDup.ok)
+        assertEquals("INVALID_PARAMS", seqDup.errorCode)
+
+        val branchAfterArmDup = PlanEngine.modifyTail(
+            base, 1,
+            listOf(
+                step(
+                    "br", "branch", condition = "owner_present",
+                    thenSteps = listOf(step("arm", "say", text = "yes")),
+                    elseSteps = listOf(step("other", "say", text = "no"))
+                ),
+                step("arm", "say", text = "after")
+            )
+        )
+        assertFalse(branchAfterArmDup.ok)
+        assertEquals("INVALID_PARAMS", branchAfterArmDup.errorCode)
+
+        val exclusiveArms = PlanEngine.modifyTail(
+            base, 1,
+            listOf(
+                step(
+                    "br", "branch", condition = "owner_present",
+                    thenSteps = listOf(step("arm", "say", text = "yes")),
+                    elseSteps = listOf(step("arm", "say", text = "no"))
+                ),
+                step("after", "say", text = "done")
+            )
+        )
+        assertTrue(exclusiveArms.ok)
+        assertEquals(2, exclusiveArms.state.planRev)
+    }
+
+    @Test
+    fun `wait wake_on handles ownerSameDimension immediate condition wake and seq or start-tick baselines`() {
+        fun waitStep(id: String, wakeOn: String, ticks: Int = 10): PlanStepDto = PlanStepDto(
+            id, "wait", null, null, null, null, null, null,
+            null, ticks, ticks, null, null, null,
+            emptyList(), emptyList(), emptyList(), null, emptyMap(),
+            null, null, null, null, null, null, null,
+            null, null, null, null, null, null, null,
+            null, null, null, wakeOn, null, null, null, null,
+            null, emptyList(), null, null, null, null, null, null, null
+        )
+
+        // owner_nearby must not wake across dimensions even with same coordinates and tag
+        val nearInit = PlanState.createInitial("j1", "r1", "w1", "near", PlanBudgetDto.defaults(), listOf(waitStep("wn", "owner_nearby")))
+        val crossDim = PlanEngine.tick(
+            nearInit,
+            input(tick = 10L).copy(
+                ownerPresent = true,
+                ownerSameDimension = false,
+                companionPos = BlockPosDto(0, 64, 0),
+                ownerPos = BlockPosDto(1, 64, 0),
+                lastEventTags = setOf("owner_nearby")
+            )
+        )
+        assertEquals(JobStatus.WAITING, crossDim.state.status)
+        val crossDimHold = PlanEngine.tick(
+            crossDim.state,
+            input(tick = 11L).copy(
+                ownerPresent = true,
+                ownerSameDimension = false,
+                companionPos = BlockPosDto(0, 64, 0),
+                ownerPos = BlockPosDto(1, 64, 0),
+                lastEventTags = setOf("owner_nearby")
+            )
+        )
+        assertEquals(JobStatus.WAITING, crossDimHold.state.status)
+        val sameDimWake = PlanEngine.tick(
+            crossDimHold.state,
+            input(tick = 12L).copy(
+                ownerPresent = true,
+                ownerSameDimension = true,
+                companionPos = BlockPosDto(0, 64, 0),
+                ownerPos = BlockPosDto(1, 64, 0)
+            )
+        )
+        assertEquals(JobStatus.COMPLETED, sameDimWake.state.status)
+
+        // state-now condition wakes immediately on start tick
+        val condInit = PlanState.createInitial("j2", "r2", "w1", "cond", PlanBudgetDto.defaults(), listOf(waitStep("wc", "condition:owner_present")))
+        val condDone = PlanEngine.tick(condInit, input(tick = 10L))
+        assertEquals(JobStatus.COMPLETED, condDone.state.status)
+        assertEquals(1, condDone.state.completedSteps)
+
+        // inventory_changed with seq tracking ignores unrelated item change and wakes when matching item count changes
+        val invSeqInit = PlanState.createInitial("j3", "r3", "w1", "inv", PlanBudgetDto.defaults(), listOf(waitStep("wi", "inventory_changed:minecraft:oak_log")))
+        val invStarted = PlanEngine.tick(
+            invSeqInit,
+            input(tick = 10L, inv = mapOf("minecraft:oak_log" to 2)).copy(inventoryChangeSeq = 5L, menuChangeSeq = 0L)
+        )
+        assertEquals(JobStatus.WAITING, invStarted.state.status)
+        assertNotNull(invStarted.state.stepOutputs["__wait_baseline:wi"])
+        val invUnrelated = PlanEngine.tick(
+            invStarted.state,
+            input(tick = 11L, inv = mapOf("minecraft:oak_log" to 2, "minecraft:dirt" to 1)).copy(inventoryChangeSeq = 6L, menuChangeSeq = 0L)
+        )
+        assertEquals(JobStatus.WAITING, invUnrelated.state.status)
+        val invChanged = PlanEngine.tick(
+            invUnrelated.state,
+            input(tick = 12L, inv = mapOf("minecraft:oak_log" to 3, "minecraft:dirt" to 1)).copy(inventoryChangeSeq = 7L, menuChangeSeq = 0L)
+        )
+        assertEquals(JobStatus.COMPLETED, invChanged.state.status)
+        assertNull(invChanged.state.stepOutputs["__wait_baseline:wi"])
+
+        // menu_data_changed wakes on seq bump without needing event tag
+        val menuInit = PlanState.createInitial("j4", "r4", "w1", "menu", PlanBudgetDto.defaults(), listOf(waitStep("wm", "menu_data_changed")))
+        val menuStarted = PlanEngine.tick(menuInit, input(tick = 10L).copy(inventoryChangeSeq = 0L, menuChangeSeq = 4L))
+        assertEquals(JobStatus.WAITING, menuStarted.state.status)
+        val menuDone = PlanEngine.tick(menuStarted.state, input(tick = 11L).copy(inventoryChangeSeq = 0L, menuChangeSeq = 5L))
+        assertEquals(JobStatus.COMPLETED, menuDone.state.status)
+        assertNull(menuDone.state.stepOutputs["__wait_baseline:wm"])
+
+        // offline test without seqs honors matching start-tick event tag immediately
+        val offlineInit = PlanState.createInitial("j5", "r5", "w1", "off", PlanBudgetDto.defaults(), listOf(waitStep("wo", "inventory_changed:minecraft:oak_log")))
+        val offlineDone = PlanEngine.tick(
+            offlineInit,
+            input(tick = 10L).copy(lastEventTags = setOf("inventory_changed:minecraft:oak_log"))
+        )
+        assertEquals(JobStatus.COMPLETED, offlineDone.state.status)
+    }
 }

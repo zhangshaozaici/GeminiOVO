@@ -612,11 +612,55 @@ class ProtectionAndSurvivalTest {
         assertEquals(intent, r6.clearIntent())
     }
 
+    @Test
+    fun `SelfRescueController recordCompanionHurt preserves hostile threat on non-hostile env tick`() {
+        val controller = SelfRescueController()
+        val hostilePos = BlockPosDto(10, 64, -5)
+        controller.recordCompanionHurt(100L, hostilePos, true)
+        assertEquals(hostilePos, controller.lastThreatPos)
+
+        controller.recordCompanionHurt(105L, null, false)
+        assertEquals(hostilePos, controller.lastThreatPos)
+        assertEquals(105L, controller.lastEnvHurtTick)
+
+        controller.recordCompanionHurt(110L, BlockPosDto(10, 64, -5), false, "inWall")
+        assertEquals(hostilePos, controller.lastThreatPos)
+        assertEquals(110L, controller.lastEnvHurtTick)
+    }
+
+    @Test
+    fun `SelfRescueController routes wall suffocation holds recovery hysteresis and yields stop lock immediately`() {
+        val policy = RescuePolicy.defaults()
+        assertEquals(2, policy.safeRecoveryTicksRequired())
+
+        val suffocating = HazardSnapshot(
+            false, true, 18f, 20f, 20,
+            false, false, false, 300, 300,
+            false, false, false,
+            false, false, false, true
+        )
+        val wallDecision = SelfRescueController.evaluate(suffocating, policy)
+        assertEquals(RescueKind.RETREAT_HAZARD, wallDecision.kind())
+        assertEquals("Escaping wall suffocation", wallDecision.reason())
+
+        // Stop lock yields immediately even while suffocating
+        val stopDecision = SelfRescueController.evaluate(suffocating.copy(stopped = true), policy)
+        assertEquals(RescueKind.YIELDED_STOPPED, stopDecision.kind())
+
+        // Recovery hysteresis requires consecutive safe ticks before releasing active retreat/swim-up
+        assertTrue(SelfRescueController.shouldHoldRecovery(RescueKind.RETREAT_HAZARD, true, 1, policy.safeRecoveryTicksRequired()))
+        assertFalse(SelfRescueController.shouldHoldRecovery(RescueKind.RETREAT_HAZARD, true, 2, policy.safeRecoveryTicksRequired()))
+        assertTrue(SelfRescueController.shouldHoldRecovery(RescueKind.SWIM_UP, true, 1, 2))
+        assertFalse(SelfRescueController.shouldHoldRecovery(RescueKind.RETREAT_HAZARD, false, 1, 2))
+        assertFalse(SelfRescueController.shouldHoldRecovery(RescueKind.EAT_FOOD, true, 1, 2))
+        assertFalse(SelfRescueController().needsDecisionForTrappedHazard())
+    }
+
     private fun HazardSnapshot.copy(stopped: Boolean): HazardSnapshot = HazardSnapshot(
         stopped, alive, health, maxHealth, foodLevel,
         canEat, hasEdibleInInventory, inWater,
         airSupply, maxAirSupply, inLava, onFire,
         inFireBlock, hasRecentHostileDamage,
-        hasNearbyHostile, isCurrentlyEating
+        hasNearbyHostile, isCurrentlyEating, inWall
     )
 }

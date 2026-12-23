@@ -21,10 +21,11 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
 import javax.annotation.Nullable;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.List;
-import java.util.Set;
+import java.util.Map;
 import java.util.UUID;
+import java.util.function.Predicate;
 
 /**
  * Genuine persistent survival ServerPlayer controlled by GeminiOVO.
@@ -88,6 +89,7 @@ public final class CompanionPlayer extends ServerPlayer {
         private float basePitch = 0.0F;
         private FacingOwner tickOwner = FacingOwner.NONE;
         private boolean appliedThisTick = false;
+        private boolean lockedThisTick = false;
         private FacingOwner lastOwner = FacingOwner.NONE;
         private int lastTick = Integer.MIN_VALUE;
 
@@ -223,15 +225,21 @@ public final class CompanionPlayer extends ServerPlayer {
                 basePitch = clamp(currentPitch, -90.0F, 90.0F);
                 tickOwner = FacingOwner.NONE;
                 appliedThisTick = false;
+                lockedThisTick = false;
             }
-            if (appliedThisTick && priority(effectiveOwner) < priority(tickOwner)) {
-                return new FacingStep(
-                    false,
-                    currentYaw,
-                    currentPitch,
-                    isFacingAnglesWithin(currentYaw, currentPitch, targetYaw, targetPitch, FACING_SNAP_DEG),
-                    tickOwner
-                );
+            if (appliedThisTick) {
+                int incomingPrio = priority(effectiveOwner);
+                int currentPrio = priority(tickOwner);
+                boolean blocked = lockedThisTick ? (incomingPrio <= currentPrio) : (incomingPrio < currentPrio);
+                if (blocked) {
+                    return new FacingStep(
+                        false,
+                        currentYaw,
+                        currentPitch,
+                        isFacingAnglesWithin(currentYaw, currentPitch, targetYaw, targetPitch, FACING_SNAP_DEG),
+                        tickOwner
+                    );
+                }
             }
             float nextYaw = stepYawEased(baseYaw, targetYaw, damping, maxYawStepDeg);
             float nextPitch = stepPitchEased(basePitch, targetPitch, damping, maxPitchStepDeg);
@@ -256,6 +264,7 @@ public final class CompanionPlayer extends ServerPlayer {
                 basePitch = clamp(currentPitch, -90.0F, 90.0F);
                 tickOwner = FacingOwner.NONE;
                 appliedThisTick = false;
+                lockedThisTick = false;
             }
             if (!appliedThisTick || priority(effectiveOwner) >= priority(tickOwner)) {
                 tickOwner = effectiveOwner;
@@ -263,6 +272,32 @@ public final class CompanionPlayer extends ServerPlayer {
                 lastOwner = effectiveOwner;
                 lastTick = tickCount;
             }
+        }
+
+        public void lockForTick(int tickCount, float currentYaw, float currentPitch, @Nullable FacingOwner owner) {
+            FacingOwner effectiveOwner = owner == null ? FacingOwner.AIM : owner;
+            if (activeTick != tickCount) {
+                activeTick = tickCount;
+                baseYaw = wrapDegrees(currentYaw);
+                basePitch = clamp(currentPitch, -90.0F, 90.0F);
+                tickOwner = effectiveOwner;
+                appliedThisTick = true;
+                lockedThisTick = true;
+                lastOwner = effectiveOwner;
+                lastTick = tickCount;
+                return;
+            }
+            if (!appliedThisTick || priority(effectiveOwner) >= priority(tickOwner)) {
+                tickOwner = effectiveOwner;
+                appliedThisTick = true;
+                lockedThisTick = true;
+                lastOwner = effectiveOwner;
+                lastTick = tickCount;
+            }
+        }
+
+        public void lockForTick(int tickCount, @Nullable FacingOwner owner) {
+            lockForTick(tickCount, baseYaw, basePitch, owner);
         }
 
         public FacingOwner getLastOwner() {
@@ -282,6 +317,7 @@ public final class CompanionPlayer extends ServerPlayer {
             if (tickOwner == FacingOwner.MOVEMENT || tickOwner == FacingOwner.IDLE) {
                 tickOwner = FacingOwner.NONE;
                 appliedThisTick = false;
+                lockedThisTick = false;
             }
         }
 
@@ -290,6 +326,7 @@ public final class CompanionPlayer extends ServerPlayer {
             lastTick = Integer.MIN_VALUE;
             tickOwner = FacingOwner.NONE;
             appliedThisTick = false;
+            lockedThisTick = false;
         }
     }
 
@@ -307,6 +344,7 @@ public final class CompanionPlayer extends ServerPlayer {
         boolean wantsClimbDown = false;
         boolean wantsSwimUp = false;
         boolean hasMovementInput = false;
+        boolean jumpLandingVerified = false;
         final FacingArbitrator facing = new FacingArbitrator();
 
         boolean sustainedUseActive = false;
@@ -352,6 +390,7 @@ public final class CompanionPlayer extends ServerPlayer {
             this.wantsClimbDown = false;
             this.wantsSwimUp = false;
             this.hasMovementInput = false;
+            this.jumpLandingVerified = false;
             this.facing.clearMovementOwnerOnly();
         }
 
@@ -400,6 +439,34 @@ public final class CompanionPlayer extends ServerPlayer {
             }
             return !wantsJump && lethalOrDeepDropAhead;
         }
+
+        public static boolean shouldAllowVerifiedJump(
+            boolean wantsJump,
+            boolean takeoffSafe,
+            boolean headroomClear,
+            boolean landingSafe
+        ) {
+            return wantsJump && takeoffSafe && headroomClear && landingSafe;
+        }
+
+        public static double[] clampHazardousHorizontalMotion(
+            double vx,
+            double vz,
+            boolean combinedSafe,
+            boolean xOnlySafe,
+            boolean zOnlySafe
+        ) {
+            if (combinedSafe) {
+                return new double[]{vx, vz};
+            }
+            if (xOnlySafe) {
+                return new double[]{vx, 0.0};
+            }
+            if (zOnlySafe) {
+                return new double[]{0.0, vz};
+            }
+            return new double[]{0.0, 0.0};
+        }
     }
 
     public static final float MAX_YAW_STEP_DEG = FacingArbitrator.MAX_YAW_STEP_DEG;
@@ -408,7 +475,7 @@ public final class CompanionPlayer extends ServerPlayer {
     public static final float FACING_SNAP_DEG = FacingArbitrator.FACING_SNAP_DEG;
 
     private final LifecycleHooks hooks;
-    private final Set<UUID> ignoredDeliveryPickupEntities = new HashSet<>();
+    private final Map<UUID, Integer> ignoredDeliveryPickupEntities = new HashMap<>();
     private final AutonomousInputState inputState = new AutonomousInputState();
 
     // Mounted steering/braking intent
@@ -441,6 +508,14 @@ public final class CompanionPlayer extends ServerPlayer {
 
     public boolean isSwimUpRequested() {
         return this.inputState.wantsSwimUp;
+    }
+
+    public void setJumpLandingVerified(boolean verified) {
+        this.inputState.jumpLandingVerified = verified;
+    }
+
+    public void lockFacingForTick(FacingOwner owner) {
+        this.inputState.facing.lockForTick(this.tickCount, this.getYRot(), this.getXRot(), owner);
     }
 
     public boolean startSustainedItemUse(InteractionHand hand, int maxUseTicks, boolean releaseOnTimeout) {
@@ -563,6 +638,10 @@ public final class CompanionPlayer extends ServerPlayer {
             boat.setDeltaMovement(boat.getDeltaMovement().add(Mth.sin(-rad) * thrust, 0.0, Mth.cos(rad) * thrust));
         }
         this.mountedJump = false;
+    }
+
+    public void releaseMountedSteering() {
+        clearMountedIntent();
     }
 
     private void clearMountedIntent() {
@@ -813,12 +892,30 @@ public final class CompanionPlayer extends ServerPlayer {
 
     public void ignorePickupForDeliveryEntity(UUID itemEntityUuid) {
         if (itemEntityUuid != null) {
-            ignoredDeliveryPickupEntities.add(itemEntityUuid);
+            ignoredDeliveryPickupEntities.put(itemEntityUuid, this.tickCount);
         }
     }
 
+    public void unignorePickupForDeliveryEntity(UUID itemEntityUuid) {
+        if (itemEntityUuid != null) {
+            ignoredDeliveryPickupEntities.remove(itemEntityUuid);
+        }
+    }
+
+    public void pruneIgnoredDeliveryPickups(Predicate<UUID> isStillTracked, int minAgeTicks) {
+        if (isStillTracked == null || ignoredDeliveryPickupEntities.isEmpty()) {
+            return;
+        }
+        int safeAge = Math.max(0, minAgeTicks);
+        int nowTick = this.tickCount;
+        ignoredDeliveryPickupEntities.entrySet().removeIf(e ->
+            e.getKey() == null
+                || (!isStillTracked.test(e.getKey()) && (nowTick - e.getValue()) >= safeAge)
+        );
+    }
+
     public boolean isIgnoringPickup(UUID itemEntityUuid) {
-        return itemEntityUuid != null && ignoredDeliveryPickupEntities.contains(itemEntityUuid);
+        return itemEntityUuid != null && ignoredDeliveryPickupEntities.containsKey(itemEntityUuid);
     }
 
     /**
@@ -840,10 +937,12 @@ public final class CompanionPlayer extends ServerPlayer {
             this.zza = 0.0F;
             this.yya = 0.0F;
             this.inputState.wantsJump = false;
+            this.inputState.jumpLandingVerified = false;
             this.setJumping(false);
         } else if (this.isPassenger()) {
             applyMountedIntent();
             this.inputState.wantsJump = false;
+            this.inputState.jumpLandingVerified = false;
         } else {
             if (this.hasMountedInput) {
                 clearMountedIntent();
@@ -857,6 +956,7 @@ public final class CompanionPlayer extends ServerPlayer {
             this.serverLevel().getChunkSource().move(this);
         }
         this.inputState.wantsJump = false;
+        this.inputState.jumpLandingVerified = false;
 
         // Advance sustained item use timeout (doTick() already called Player.tick() -> updatingUsingItem()).
         if (this.inputState.sustainedUseActive) {
@@ -936,6 +1036,98 @@ public final class CompanionPlayer extends ServerPlayer {
         return false;
     }
 
+    private boolean isCellPassableAndSafe(BlockPos p) {
+        if (!level().hasChunkAt(p)) {
+            return false;
+        }
+        BlockState st = level().getBlockState(p);
+        return !isEdgeHazardState(st) && st.getCollisionShape(level(), p).isEmpty();
+    }
+
+    private boolean isProjectedMotionSafe(
+        double inertiaX,
+        double inertiaZ,
+        double vx,
+        double vz,
+        boolean activeInput
+    ) {
+        double[] scales = {0.5, 1.0, 1.5};
+        for (double scale : scales) {
+            double px = getX() + (inertiaX + vx) * scale;
+            double pz = getZ() + (inertiaZ + vz) * scale;
+            if (activeInput) {
+                if (hasLethalOrDeepDropAhead(px, pz)) {
+                    return false;
+                }
+            } else if (!hasSafeFootprint(px, pz)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean hasLiveVerifiedJumpArc(double vx, double vz) {
+        boolean takeoffSafe = hasSafeFootprint(getX(), getZ());
+        if (!takeoffSafe) {
+            BlockPos cur = blockPosition();
+            BlockPos below = cur.below();
+            if (level().hasChunkAt(cur) && level().hasChunkAt(below)) {
+                BlockState curSt = level().getBlockState(cur);
+                BlockState belowSt = level().getBlockState(below);
+                takeoffSafe = !isEdgeHazardState(curSt) && !isEdgeHazardState(belowSt)
+                    && (!curSt.getCollisionShape(level(), cur).isEmpty()
+                        || !belowSt.getCollisionShape(level(), below).isEmpty());
+            }
+        }
+        BlockPos cur = blockPosition();
+        boolean headroomClear = isCellPassableAndSafe(cur.above()) && isCellPassableAndSafe(cur.above(2));
+        if (!takeoffSafe || !headroomClear) {
+            return false;
+        }
+        double horiz = Math.hypot(vx, vz);
+        if (horiz <= 0.003) {
+            return AutonomousInputState.shouldAllowVerifiedJump(true, takeoffSafe, headroomClear, true);
+        }
+        double dirX = vx / horiz;
+        double dirZ = vz / horiz;
+        boolean landingSafe = true;
+        for (double d : new double[]{0.6, 1.0}) {
+            if (!isSafeJumpLandingColumn(getX() + dirX * d, getZ() + dirZ * d)) {
+                landingSafe = false;
+                break;
+            }
+        }
+        return AutonomousInputState.shouldAllowVerifiedJump(true, takeoffSafe, headroomClear, landingSafe);
+    }
+
+    private boolean isSafeJumpLandingColumn(double lx, double lz) {
+        int bx = Mth.floor(lx);
+        int bz = Mth.floor(lz);
+        int baseY = Mth.floor(getY() + 0.01);
+        for (int dy = 1; dy >= -3; dy--) {
+            BlockPos feet = new BlockPos(bx, baseY + dy, bz);
+            BlockPos below = feet.below();
+            BlockPos head = feet.above();
+            if (!level().hasChunkAt(feet) || !level().hasChunkAt(below) || !level().hasChunkAt(head)) {
+                return false;
+            }
+            BlockState feetSt = level().getBlockState(feet);
+            BlockState headSt = level().getBlockState(head);
+            BlockState belowSt = level().getBlockState(below);
+            if (isEdgeHazardState(feetSt) || isEdgeHazardState(headSt) || isEdgeHazardState(belowSt)) {
+                return false;
+            }
+            boolean feetPass = feetSt.getCollisionShape(level(), feet).isEmpty();
+            boolean headPass = headSt.getCollisionShape(level(), head).isEmpty();
+            boolean belowSupport = !belowSt.getCollisionShape(level(), below).isEmpty()
+                || belowSt.getFluidState().is(FluidTags.WATER);
+            if (feetPass && headPass && (belowSupport || feetSt.getFluidState().is(FluidTags.WATER))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void applyVanillaMovementInput() {
         double vx = inputState.hasMovementInput ? inputState.desiredVelX : 0.0;
         double vz = inputState.hasMovementInput ? inputState.desiredVelZ : 0.0;
@@ -943,19 +1135,44 @@ public final class CompanionPlayer extends ServerPlayer {
         boolean onLadder = this.onClimbable();
         boolean inWater = this.isInWater();
         boolean inLava = this.isInLava();
+        if (!inWater) {
+            inputState.wantsSwimUp = false;
+        }
+        if (!onLadder) {
+            inputState.wantsClimbUp = false;
+            inputState.wantsClimbDown = false;
+        }
         Vec3 inertia = getDeltaMovement();
         boolean hasHorizMotion = horiz > 0.003 || inertia.horizontalDistanceSqr() > 0.0004;
-        double projX = getX() + inertia.x + vx * 1.5;
-        double projZ = getZ() + inertia.z + vz * 1.5;
         boolean evalEdge = onGround() && !onLadder && !inWater && !inLava && hasHorizMotion;
-        boolean safeFootprint = !evalEdge || inputState.hasMovementInput || hasSafeFootprint(projX, projZ);
-        boolean lethalOrDeep = evalEdge && inputState.hasMovementInput && !inputState.wantsJump
-            && hasLethalOrDeepDropAhead(projX, projZ);
+        boolean jumpAllowed = inputState.hasMovementInput && inputState.wantsJump;
+        boolean jumpCancelled = false;
+        if (onGround() && !onLadder && !inWater && !inLava && jumpAllowed) {
+            if (!inputState.jumpLandingVerified && !hasLiveVerifiedJumpArc(vx, vz)) {
+                inputState.wantsJump = false;
+                jumpAllowed = false;
+                jumpCancelled = true;
+            }
+        }
+        boolean combinedSafe = !evalEdge || isProjectedMotionSafe(inertia.x, inertia.z, vx, vz, inputState.hasMovementInput);
+        boolean safeFootprint = !evalEdge || inputState.hasMovementInput || combinedSafe;
+        boolean lethalOrDeep = evalEdge && inputState.hasMovementInput && !jumpAllowed && !combinedSafe;
         boolean edgeBrake = AutonomousInputState.shouldApplyEdgeBrake(
             onGround(), onLadder, inWater, inLava,
-            inputState.hasMovementInput, inputState.wantsJump, hasHorizMotion,
+            inputState.hasMovementInput, jumpAllowed, hasHorizMotion,
             safeFootprint, lethalOrDeep
-        );
+        ) || jumpCancelled;
+        if (evalEdge && inputState.hasMovementInput && !jumpAllowed && !combinedSafe) {
+            boolean xOnlySafe = Math.abs(vx) > 0.003
+                && isProjectedMotionSafe(inertia.x, inertia.z, vx, 0.0, true);
+            boolean zOnlySafe = Math.abs(vz) > 0.003
+                && isProjectedMotionSafe(inertia.x, inertia.z, 0.0, vz, true);
+            double[] clamped = AutonomousInputState.clampHazardousHorizontalMotion(vx, vz, false, xOnlySafe, zOnlySafe);
+            vx = clamped[0];
+            vz = clamped[1];
+            horiz = Math.hypot(vx, vz);
+            edgeBrake = true;
+        }
 
         boolean usingItem = this.isUsingItem();
         int foodLevel = this.getFoodData().getFoodLevel();
@@ -1026,7 +1243,7 @@ public final class CompanionPlayer extends ServerPlayer {
         } else {
             boolean sneakActive = edgeBrake || (inputState.hasMovementInput && inputState.wantsSneak);
             this.setShiftKeyDown(sneakActive);
-            this.setJumping(inputState.hasMovementInput && inputState.wantsJump && !sneakActive);
+            this.setJumping(jumpAllowed && !sneakActive);
             this.setSprinting(inputState.hasMovementInput && canSprint && !sneakActive && this.zza > 0.1F);
         }
     }
@@ -1038,11 +1255,8 @@ public final class CompanionPlayer extends ServerPlayer {
         if (stack == null || stack.isEmpty()) return null;
         // Face target before dropping
         float[] dropAngles = anglesToward(this.getEyePosition(), new Vec3(targetPos.x, targetPos.y + 0.5, targetPos.z));
-        this.setYRot(dropAngles[0]);
-        this.setYHeadRot(dropAngles[0]);
-        this.setYBodyRot(dropAngles[0]);
-        this.setXRot(dropAngles[1]);
-        this.inputState.facing.recordDirect(this.tickCount, dropAngles[0], dropAngles[1], FacingOwner.DROP);
+        stepFacingToward(dropAngles[0], dropAngles[1], FacingOwner.DROP);
+        lockFacingForTick(FacingOwner.DROP);
 
         ItemEntity dropped = this.drop(stack, false, true);
         if (dropped != null) {

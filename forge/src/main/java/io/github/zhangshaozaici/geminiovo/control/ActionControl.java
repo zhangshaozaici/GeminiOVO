@@ -43,6 +43,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -209,8 +210,35 @@ public final class ActionControl {
         List<String> blockingOps,
         @Nullable String nextAction,
         @Nullable HarvestLoopPlanner.HarvestSummary harvestSummary,
-        @Nullable String stepId
+        @Nullable String stepId,
+        long capturedAtTick,
+        long receiptVersion
     ) {
+        public JobQuerySnapshot(
+            String jobId,
+            String requestId,
+            String worldId,
+            int planRev,
+            JobStatus status,
+            @Nullable PauseReason pauseReason,
+            String detail,
+            JobReceiptView receipt,
+            DecisionTraceView decisionTrace,
+            TaskMetricsView metrics,
+            int completedSteps, int totalSteps, int deliveryTarget,
+            @Nullable String queuedReason,
+            List<String> blockingOps,
+            @Nullable String nextAction,
+            @Nullable HarvestLoopPlanner.HarvestSummary harvestSummary,
+            @Nullable String stepId
+        ) {
+            this(
+                jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, harvestSummary, stepId,
+                -1L, 0L
+            );
+        }
+
         public JobQuerySnapshot(
             String jobId,
             String requestId,
@@ -229,7 +257,7 @@ public final class ActionControl {
         ) {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
-                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L
             );
         }
 
@@ -252,7 +280,7 @@ public final class ActionControl {
                 queueStatus == null ? null : queueStatus.queuedReason(),
                 queueStatus == null ? List.of() : queueStatus.blockingOps(),
                 queueStatus == null ? null : queueStatus.nextAction(),
-                null, null
+                null, null, -1L, 0L
             );
         }
     }
@@ -282,6 +310,11 @@ public final class ActionControl {
 
         @Nullable private UUID companionUuid = null;
         @Nullable private CachedSnapshot cached = null;
+        private long scanCount = 0L;
+
+        public long getScanCount() {
+            return scanCount;
+        }
 
         public void clear() {
             companionUuid = null;
@@ -292,6 +325,50 @@ public final class ActionControl {
             return getOrBuild(companion, -1L);
         }
 
+        public static boolean canReuseSameTick(
+            @Nullable CachedSnapshot cached,
+            @Nullable UUID cachedUuid,
+            @Nullable UUID requestUuid,
+            int timesChanged,
+            long currentTick
+        ) {
+            return currentTick >= 0L
+                && cached != null
+                && Objects.equals(cachedUuid, requestUuid)
+                && cached.timesChanged() == timesChanged
+                && cached.tick() == currentTick;
+        }
+
+        public CachedSnapshot getOrCompute(
+            @Nullable UUID uuid,
+            int timesChanged,
+            long currentTick,
+            java.util.function.LongSupplier fingerprintSupplier,
+            java.util.function.Function<Long, CachedSnapshot> rebuild
+        ) {
+            if (canReuseSameTick(cached, companionUuid, uuid, timesChanged, currentTick)) {
+                return cached;
+            }
+            scanCount++;
+            long fp = fingerprintSupplier.getAsLong();
+            if (cached != null
+                && Objects.equals(companionUuid, uuid)
+                && cached.timesChanged() == timesChanged
+                && cached.fingerprint() == fp) {
+                if (currentTick >= 0L && cached.tick() != currentTick) {
+                    cached = new CachedSnapshot(
+                        cached.counts(), cached.tags(), cached.timesChanged(), cached.fingerprint(),
+                        cached.mainCounts(), cached.offhandCounts(), cached.freeMainSlots(),
+                        cached.partialStackSpaceByPlainItem(), cached.anyTaggedStack(), currentTick
+                    );
+                }
+                return cached;
+            }
+            cached = rebuild.apply(fp);
+            companionUuid = uuid;
+            return cached;
+        }
+
         public CachedSnapshot getOrBuild(@Nullable CompanionPlayer companion, long currentTick) {
             if (companion == null) {
                 return new CachedSnapshot(Map.of(), Map.of(), -1, 0L, Map.of(), Map.of(), 36, Map.of(), false, currentTick);
@@ -299,54 +376,53 @@ public final class ActionControl {
             UUID uuid = companion.getUUID();
             var inv = companion.getInventory();
             int timesChanged = inv.getTimesChanged();
-            long fp = computeFingerprint(inv.items, inv.offhand);
-            if (cached != null
-                && Objects.equals(companionUuid, uuid)
-                && cached.timesChanged() == timesChanged
-                && cached.fingerprint() == fp) {
-                return cached;
-            }
-            Map<String, Integer> counts = new HashMap<>();
-            Map<String, Integer> mainCounts = new HashMap<>();
-            Map<String, Integer> offhandCounts = new HashMap<>();
-            Map<String, Set<String>> tags = new HashMap<>();
-            Map<String, Integer> partialSpace = new HashMap<>();
-            boolean anyTagged = false;
-            int freeMainSlots = 0;
-            List<ItemStack> main = inv.items;
-            for (int i = 0; i < main.size(); i++) {
-                ItemStack st = main.get(i);
-                if (st == null || st.isEmpty()) {
-                    if (i < 36) freeMainSlots++;
-                    continue;
+            return getOrCompute(
+                uuid,
+                timesChanged,
+                currentTick,
+                () -> computeFingerprint(inv.items, inv.offhand),
+                fp -> {
+                    Map<String, Integer> counts = new HashMap<>();
+                    Map<String, Integer> mainCounts = new HashMap<>();
+                    Map<String, Integer> offhandCounts = new HashMap<>();
+                    Map<String, Set<String>> tags = new HashMap<>();
+                    Map<String, Integer> partialSpace = new HashMap<>();
+                    boolean anyTagged = false;
+                    int freeMainSlots = 0;
+                    List<ItemStack> main = inv.items;
+                    for (int i = 0; i < main.size(); i++) {
+                        ItemStack st = main.get(i);
+                        if (st == null || st.isEmpty()) {
+                            if (i < 36) freeMainSlots++;
+                            continue;
+                        }
+                        String itemId = PacketEvidenceBus.itemIdOf(st);
+                        int cnt = st.getCount();
+                        counts.merge(itemId, cnt, Integer::sum);
+                        mainCounts.merge(itemId, cnt, Integer::sum);
+                        boolean tagged = st.hasTag();
+                        if (tagged) anyTagged = true;
+                        if (i < 36 && !tagged && st.getDamageValue() == 0 && cnt < st.getMaxStackSize()) {
+                            partialSpace.merge(itemId, st.getMaxStackSize() - cnt, Integer::sum);
+                        }
+                        recordTags(st, itemId, tags);
+                    }
+                    for (ItemStack st : inv.offhand) {
+                        if (st == null || st.isEmpty()) continue;
+                        String itemId = PacketEvidenceBus.itemIdOf(st);
+                        int cnt = st.getCount();
+                        counts.merge(itemId, cnt, Integer::sum);
+                        offhandCounts.merge(itemId, cnt, Integer::sum);
+                        if (st.hasTag()) anyTagged = true;
+                        recordTags(st, itemId, tags);
+                    }
+                    return new CachedSnapshot(
+                        Map.copyOf(counts), Map.copyOf(tags), timesChanged, fp,
+                        Map.copyOf(mainCounts), Map.copyOf(offhandCounts), freeMainSlots,
+                        Map.copyOf(partialSpace), anyTagged, currentTick
+                    );
                 }
-                String itemId = PacketEvidenceBus.itemIdOf(st);
-                int cnt = st.getCount();
-                counts.merge(itemId, cnt, Integer::sum);
-                mainCounts.merge(itemId, cnt, Integer::sum);
-                boolean tagged = st.hasTag();
-                if (tagged) anyTagged = true;
-                if (i < 36 && !tagged && st.getDamageValue() == 0 && cnt < st.getMaxStackSize()) {
-                    partialSpace.merge(itemId, st.getMaxStackSize() - cnt, Integer::sum);
-                }
-                recordTags(st, itemId, tags);
-            }
-            for (ItemStack st : inv.offhand) {
-                if (st == null || st.isEmpty()) continue;
-                String itemId = PacketEvidenceBus.itemIdOf(st);
-                int cnt = st.getCount();
-                counts.merge(itemId, cnt, Integer::sum);
-                offhandCounts.merge(itemId, cnt, Integer::sum);
-                if (st.hasTag()) anyTagged = true;
-                recordTags(st, itemId, tags);
-            }
-            cached = new CachedSnapshot(
-                Map.copyOf(counts), Map.copyOf(tags), timesChanged, fp,
-                Map.copyOf(mainCounts), Map.copyOf(offhandCounts), freeMainSlots,
-                Map.copyOf(partialSpace), anyTagged, currentTick
             );
-            companionUuid = uuid;
-            return cached;
         }
 
         private static long computeFingerprint(List<ItemStack> main, List<ItemStack> offhand) {
@@ -399,14 +475,21 @@ public final class ActionControl {
     private final InventorySnapshotCache inventorySnapshotCache = new InventorySnapshotCache();
 
     @Nullable private PacketEvidenceBus evidenceBus = null;
+    @Nullable private java.util.function.ToLongBiFunction<String, JobReceiptView> receiptVersionSupplier = null;
+    private final Map<String, LocalReceiptVersion> localReceiptVersions = new HashMap<>();
     @Nullable private Map<String, Integer> lastObservedInventoryCounts = null;
+    private long inventoryChangeSeq = 0L;
+    private long menuChangeSeq = 0L;
     private long lastObservedFurnaceMenuGen = -1L;
     private String lastObservedFurnaceState = "";
     @Nullable private CraftingAndSmelting.SmeltingLayout lastWakeSmeltLayout = null;
     @Nullable private AbstractContainerMenu lastWakeSmeltMenu = null;
     private int lastWakeSmeltContainerId = -1;
     private int lastWakeSmeltSlotCount = -1;
+    private long lastServerTick = 0L;
     @Nullable private String activeJobId = null;
+
+    private record LocalReceiptVersion(JobReceiptView lastRef, long version) {}
     private boolean stopped = false;
     private long stopGeneration = 0L;
     private String stopReason = "";
@@ -490,6 +573,24 @@ public final class ActionControl {
         executor.setRuntimeContext(evidenceBus, this::isStopped);
     }
 
+    public void setReceiptVersionSupplier(@Nullable java.util.function.ToLongBiFunction<String, JobReceiptView> supplier) {
+        this.receiptVersionSupplier = supplier;
+    }
+
+    private long computeReceiptVersion(String jobId, JobReceiptView receipt) {
+        java.util.function.ToLongBiFunction<String, JobReceiptView> sup = this.receiptVersionSupplier;
+        if (sup != null) {
+            return sup.applyAsLong(jobId, receipt);
+        }
+        LocalReceiptVersion prev = localReceiptVersions.get(jobId);
+        if (prev != null && prev.lastRef() == receipt) {
+            return prev.version();
+        }
+        long next = prev == null ? receipt.operations().size() : Math.max(prev.version() + 1L, receipt.operations().size());
+        localReceiptVersions.put(jobId, new LocalReceiptVersion(receipt, next));
+        return next;
+    }
+
     public synchronized boolean hasInFlightWriteStep() {
         return executor.hasInFlightWriteStep();
     }
@@ -518,6 +619,8 @@ public final class ActionControl {
         TaskMetricsView metrics = new TaskMetricsView(
             entry.modelWakeups, entry.mcpRoundtrips, Math.max(0L, durationMs), "unmeasured", "unmeasured"
         );
+        JobReceiptView receipt = entry.state.taskReceipt(journal.buildJobReceipt(entry.jobId));
+        long receiptVersion = computeReceiptVersion(entry.jobId, receipt);
         JobQuerySnapshot snap = new JobQuerySnapshot(
             entry.jobId,
             entry.requestId,
@@ -526,7 +629,7 @@ public final class ActionControl {
             entry.state.getStatus(),
             entry.state.getPauseReason(),
             entry.state.getDetail(),
-            entry.state.taskReceipt(journal.buildJobReceipt(entry.jobId)),
+            receipt,
             entry.state.toDecisionTrace(),
             metrics,
             entry.state.getCompletedSteps(), entry.state.getSteps().size(), entry.state.getDeliveryTarget(),
@@ -535,7 +638,9 @@ public final class ActionControl {
             entry.queueStatusSummary().nextAction(),
             entry.lastHarvestSummary,
             entry.state.getStepIndex() >= 0 && entry.state.getStepIndex() < entry.state.getSteps().size()
-                ? entry.state.getSteps().get(entry.state.getStepIndex()).id() : null
+                ? entry.state.getSteps().get(entry.state.getStepIndex()).id() : null,
+            lastServerTick,
+            receiptVersion
         );
         publishedJobSnapshots.put(entry.jobId, snap);
         if (snap.receipt().pendingUnknownCount() > 0) {
@@ -711,10 +816,14 @@ public final class ActionControl {
             case COMPLETE -> {
                 if (executor.hasActiveStep()) executor.clearStep(companion, true);
                 else if (companion != null) companion.releaseAutonomousMovement();
+                if (companion != null && companion.isPassenger()) companion.releaseMountedSteering();
             }
             case YIELD -> {
                 executor.clearStep(companion, true);
-                if (companion != null) companion.releaseAutonomousMovement();
+                if (companion != null) {
+                    companion.releaseAutonomousMovement();
+                    if (companion.isPassenger()) companion.releaseMountedSteering();
+                }
             }
             case CANCEL_OR_INVALIDATE -> {
                 executor.clearStep(companion, true);
@@ -1014,14 +1123,23 @@ public final class ActionControl {
                 return new ModifyOutcome(false, "INVALID_PARAMS", budgetErr,
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
             }
+            int splitPoint = entry.state.getStepStarted()
+                ? Math.min(entry.state.getStepIndex() + 1, entry.state.getSteps().size())
+                : Math.min(entry.state.getStepIndex(), entry.state.getSteps().size());
+            Set<String> prefixIds = new HashSet<>();
+            collectStepIds(entry.state.getSteps().subList(0, splitPoint), prefixIds);
+
             PlanModifyResult res = PlanEngine.modifyTail(entry.state, expectedRev, canonicalTail);
             if (!res.getOk()) {
                 String msg = "REV_CONFLICT".equals(res.getErrorCode()) ? "Plan revision conflict" : "Cannot modify plan";
                 return new ModifyOutcome(false, res.getErrorCode(), msg, jobId,
                     entry.state.getPlanRev(), res.getPreservedCompletedSteps());
             }
-            entry.state = stripNonInternalStepOutputs(res.getState());
-            entry.confirmedStepOutputs.clear();
+            entry.confirmedStepOutputs.entrySet().removeIf(
+                e -> !prefixIds.contains(e.getKey()) || (e.getValue() != null && e.getValue().containsKey("menu_gen"))
+            );
+            entry.state = retainSafePrefixStepOutputs(res.getState(), prefixIds);
+            invalidateStaleStepOutputs(entry, companion, level, entry.state.getWorldId());
             executor.invalidatePreparedLookahead();
             syncDedup(entry);
             return new ModifyOutcome(true, null, "modified", jobId,
@@ -1059,6 +1177,7 @@ public final class ActionControl {
     private StopOutcome triggerStopLocked(String reason, long currentTick, @Nullable CompanionPlayer companion) {
         long startNs = System.nanoTime();
         String stopText = reason != null && !reason.isBlank() ? reason : "Stopped by owner";
+        this.lastServerTick = Math.max(this.lastServerTick, currentTick);
         this.stopped = true;
         this.stopGeneration++;
         this.stopReason = stopText;
@@ -1220,12 +1339,19 @@ public final class ActionControl {
 
     private boolean canYield(@Nullable CompanionPlayer companion) {
         // A finished executor may still have a result waiting for the planner on the next tick.
-        return (lastExecStatus == StepExecutionStatus.IDLE || lastExecStatus == StepExecutionStatus.IN_PROGRESS)
-            && !executor.hasAtomicMenuOrCursorWrite(companion) && !executor.hasInFlightWriteStep();
+        boolean statusYieldable = lastExecStatus == StepExecutionStatus.IDLE
+            || lastExecStatus == StepExecutionStatus.IN_PROGRESS
+            || (lastExecStatus == StepExecutionStatus.WAITING_FURNACE && executor.isPassivelyWaitingSmelt(companion));
+        return statusYieldable
+            && !executor.hasAtomicMenuOrCursorWrite(companion)
+            && !executor.hasInFlightWriteStep(companion);
     }
 
     private void yieldTo(JobEntry prev, JobEntry next, @Nullable CompanionPlayer companion) {
         prev.suspendedStep = executor.suspendForPreemption(companion);
+        if (companion != null && companion.isPassenger()) {
+            companion.releaseMountedSteering();
+        }
         prev.state = prev.state.recordDecision(
             JobStatus.QUEUED, null, "Yielded for preempting job " + next.jobId,
             prev.state.getStepIndex(), prev.state.getCompletedSteps(),
@@ -1298,6 +1424,7 @@ public final class ActionControl {
             it.remove();
             jobsByRequestId.remove(entry.requestId, entry);
             publishedJobSnapshots.remove(entry.jobId);
+            localReceiptVersions.remove(entry.jobId);
             journal.clearForJob(entry.jobId);
             if (entry.requestId != null) publishedJobIdByRequestId.remove(entry.requestId, entry.jobId);
             stoppedTodoJobIds.remove(entry.jobId);
@@ -1316,6 +1443,10 @@ public final class ActionControl {
     ) {
         boolean notifyPersist = false;
         synchronized (this) {
+            this.lastServerTick = currentTick;
+            if (companion != null && currentTick % 200L == 0L) {
+                companion.pruneIgnoredDeliveryPickups(journal::isDeliveryEntityTracked, 200);
+            }
             if (activeJobId == null) {
                 if (!stopped && companion != null && companion.isAlive()) {
                     promoteNextEligibleJob();
@@ -1340,7 +1471,7 @@ public final class ActionControl {
             final int maxChainIterations = 16;
             final int maxNonBlockingSteps = PlanEngine.MAX_SAME_TICK_CHAIN_STEPS;
             int nonBlockingStepsIssued = 0;
-            boolean writeIssuedThisTick = false;
+            boolean writeCompletedThisTick = executor.shouldDeferWorldWrite(currentTick);
 
             for (int chainIter = 0; chainIter < maxChainIterations; chainIter++) {
                 PlanState curState = entry.state;
@@ -1353,13 +1484,19 @@ public final class ActionControl {
                 }
 
                 curState = entry.state;
+                PlanStepDto currentPlanStep = (curState.getStepIndex() >= 0 && curState.getStepIndex() < curState.getSteps().size())
+                    ? curState.getSteps().get(curState.getStepIndex()) : null;
+                if (currentPlanStep != null && shouldStopSameTickChain(
+                    currentPlanStep.type(), lastExecStatus, executor.shouldDeferWorldWrite(currentTick))) {
+                    writeCompletedThisTick = true;
+                }
                 boolean containerAccessAllowed = curState.getStepStarted()
-                    || curState.getStepIndex() >= curState.getSteps().size()
-                    || isContainerAccessAllowedForStep(curState.getSteps().get(curState.getStepIndex()), level);
+                    || currentPlanStep == null
+                    || isContainerAccessAllowedForStep(currentPlanStep, level);
 
                 InventorySnapshotCache.CachedSnapshot invSnap = inventorySnapshotCache.getOrBuild(companion, currentTick);
                 Map<String, Integer> immutableInv = invSnap.counts();
-                Set<String> eventTags = collectWakeEventTags(companion, immutableInv);
+                Set<String> eventTags = collectWakeEventTags(companion, immutableInv, stepWantsMenuWake(currentPlanStep));
 
                 int remBreak = Math.max(0, curState.getBudget().breakBudget() - journal.getBreakBudgetUsed(entry.jobId) - entry.pathClearBlocksUsed);
                 int remPlace = Math.max(0, curState.getBudget().placeBudget() - journal.getPlaceBudgetUsed(entry.jobId));
@@ -1369,6 +1506,8 @@ public final class ActionControl {
                 int freeSlots = invSnap.freeMainSlots();
                 float mainHandDur = computeMainHandDurabilityRatio(companion);
                 JobReceiptView latestReceipt = curState.taskReceipt(journal.buildJobReceipt(entry.jobId));
+                boolean ownerPresent = boundOwner != null && !boundOwner.isRemoved();
+                boolean ownerSameDim = ownerPresent && companion != null && boundOwner.serverLevel() == companion.serverLevel();
 
                 PlanTickInput input = new PlanTickInput(
                     worldId,
@@ -1377,7 +1516,7 @@ public final class ActionControl {
                     companion != null && companion.isAlive(),
                     companion != null && !companion.isRemoved(),
                     companion != null ? BlockPosDto.from(companion.blockPosition()) : null,
-                    boundOwner != null && !boundOwner.isRemoved(),
+                    ownerPresent,
                     boundOwner != null ? BlockPosDto.from(boundOwner.blockPosition()) : null,
                     executor.getOpenContainerPos(),
                     lastExecStatus,
@@ -1403,7 +1542,10 @@ public final class ActionControl {
                     freeSlots,
                     mainHandDur,
                     compHealth,
-                    compFood
+                    compFood,
+                    ownerSameDim,
+                    inventoryChangeSeq,
+                    menuChangeSeq
                 );
 
                 PlanTickOutput output = PlanEngine.tick(curState, input);
@@ -1420,12 +1562,6 @@ public final class ActionControl {
                 if (decision instanceof PlanDecision.IssueAction issue) {
                     if (companion != null && !stopped) {
                         PlanStepDto nextStep = issue.getStep();
-                        ActionRegistry.ActionSpec spec = ActionRegistry.get(nextStep.type());
-                        if (spec != null && spec.mutatesAnyWrite()) {
-                            writeIssuedThisTick = true;
-                        } else {
-                            nonBlockingStepsIssued++;
-                        }
                         executor.startStep(entry.jobId, entry.state.getPlanRev(), nextStep, level, companion, currentTick);
                         ActionExecutor.TickOutcome firstTick = executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
                         entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
@@ -1434,8 +1570,12 @@ public final class ActionControl {
                         lastExecDetail = firstTick.detail();
                         lastExecOpId = firstTick.opId();
                         publishJobSnapshot(entry);
+                        if (shouldStopSameTickChain(nextStep.type(), lastExecStatus, executor.shouldDeferWorldWrite(currentTick))) {
+                            writeCompletedThisTick = true;
+                            break;
+                        }
+                        nonBlockingStepsIssued++;
                         if (lastExecStatus == StepExecutionStatus.SUCCEEDED
-                            && !writeIssuedThisTick
                             && nonBlockingStepsIssued < maxNonBlockingSteps
                             && !stopped) {
                             continue;
@@ -1444,8 +1584,14 @@ public final class ActionControl {
                     break;
                 } else if (decision instanceof PlanDecision.WaitTick wt) {
                     if (yieldIfRequested(entry, companion)) break;
-                    if ("wait_started".equals(wt.getReason()) && companion != null) {
-                        companion.releaseAutonomousMovement();
+                    if (("wait_started".equals(wt.getReason()) || "advance_next_step".equals(wt.getReason()))
+                        && companion != null) {
+                        if ("wait_started".equals(wt.getReason())) {
+                            companion.releaseAutonomousMovement();
+                        }
+                        if (companion.isPassenger()) {
+                            companion.releaseMountedSteering();
+                        }
                     }
                     if ("step_in_progress".equals(wt.getReason()) && companion != null && !stopped && entry.state.getStepStarted()) {
                         int lookaheadIndex = entry.state.getStepIndex() + 1;
@@ -1458,7 +1604,11 @@ public final class ActionControl {
                             executor.invalidatePreparedLookahead();
                         }
                     }
-                    if (PlanEngine.isChainableWait(wt) && !stopped && !writeIssuedThisTick && nonBlockingStepsIssued < maxNonBlockingSteps) {
+                    if (PlanEngine.isChainableWait(wt)
+                        && !stopped
+                        && !writeCompletedThisTick
+                        && !executor.shouldDeferWorldWrite(currentTick)
+                        && nonBlockingStepsIssued < maxNonBlockingSteps) {
                         continue;
                     }
                     break;
@@ -1507,20 +1657,59 @@ public final class ActionControl {
         }
     }
 
-    private Set<String> collectWakeEventTags(@Nullable CompanionPlayer companion, Map<String, Integer> currentInv) {
+    public static boolean shouldStopSameTickChain(
+        @Nullable String stepType,
+        StepExecutionStatus status,
+        boolean worldWriteDeferred
+    ) {
+        if (worldWriteDeferred) {
+            return true;
+        }
+        if (status != StepExecutionStatus.SUCCEEDED || stepType == null) {
+            return false;
+        }
+        ActionRegistry.ActionSpec spec = ActionRegistry.get(stepType);
+        return spec != null && spec.mutatesAnyWrite();
+    }
+
+    private static boolean stepWantsMenuWake(@Nullable PlanStepDto step) {
+        if (step == null || !"wait".equals(step.type()) || step.wakeOn() == null || step.wakeOn().isBlank()) {
+            return false;
+        }
+        String wake = step.wakeOn().toLowerCase(Locale.ROOT);
+        return wake.contains("menu_data_changed") || wake.contains("furnace_output_ready");
+    }
+
+    private Set<String> collectWakeEventTags(
+        @Nullable CompanionPlayer companion,
+        Map<String, Integer> currentInv,
+        boolean inspectMenuForWake
+    ) {
         Set<String> tags = new HashSet<>(pendingWakeEventTags);
         pendingWakeEventTags.clear();
 
         if (lastObservedInventoryCounts != null) {
+            boolean anyInvChanged = false;
             Set<String> keys = new HashSet<>(lastObservedInventoryCounts.keySet());
             keys.addAll(currentInv.keySet());
             for (String itemId : keys) {
                 if (!Objects.equals(lastObservedInventoryCounts.getOrDefault(itemId, 0), currentInv.getOrDefault(itemId, 0))) {
                     tags.add("inventory_changed:" + itemId);
+                    anyInvChanged = true;
                 }
+            }
+            if (anyInvChanged) {
+                inventoryChangeSeq++;
             }
         }
         lastObservedInventoryCounts = currentInv;
+
+        if (!inspectMenuForWake) {
+            if (companion == null || companion.containerMenu == null || companion.containerMenu == companion.inventoryMenu) {
+                clearWakeSmeltCache();
+            }
+            return Set.copyOf(tags);
+        }
 
         if (companion != null && companion.containerMenu != null && companion.containerMenu != companion.inventoryMenu) {
             AbstractContainerMenu menu = companion.containerMenu;
@@ -1554,6 +1743,7 @@ public final class ActionControl {
                     : (snap.inputCount() + ":" + snap.inputItemId() + ":" + snap.fuelCount() + ":" + snap.resultCount() + ":" + snap.resultItemId());
                 if (sameMenu && !state.equals(lastObservedFurnaceState)) {
                     tags.add("menu_data_changed");
+                    menuChangeSeq++;
                 }
                 lastObservedFurnaceMenuGen = gen;
                 lastObservedFurnaceState = state;
@@ -1602,12 +1792,36 @@ public final class ActionControl {
         eventPublisher.publish("plan_queued", ev);
     }
 
-    private static PlanState stripNonInternalStepOutputs(PlanState state) {
+    private static void collectStepIds(List<PlanStepDto> steps, Set<String> out) {
+        if (steps == null || steps.isEmpty()) return;
+        for (PlanStepDto s : steps) {
+            if (s == null) continue;
+            if (s.id() != null && !s.id().isBlank()) out.add(s.id());
+            if ("branch".equals(s.type())) {
+                collectStepIds(s.thenSteps(), out);
+                collectStepIds(s.elseSteps(), out);
+            } else if ("loop".equals(s.type())) {
+                collectStepIds(s.bodySteps(), out);
+            }
+        }
+    }
+
+    private static PlanState retainSafePrefixStepOutputs(PlanState state, Set<String> prefixIds) {
         Map<String, Map<String, String>> existing = state.getStepOutputs();
         if (existing.isEmpty()) return state;
         Map<String, Map<String, String>> kept = new LinkedHashMap<>();
         for (var e : existing.entrySet()) {
-            if (e.getKey().startsWith("__")) kept.put(e.getKey(), e.getValue());
+            String key = e.getKey();
+            Map<String, String> val = e.getValue();
+            if (key.startsWith("__")) {
+                int colon = key.indexOf(':');
+                String ownerId = colon >= 0 ? key.substring(colon + 1) : "";
+                if (ownerId.isEmpty() || prefixIds.contains(ownerId)) {
+                    kept.put(key, val);
+                }
+            } else if (prefixIds.contains(key) && (val == null || !val.containsKey("menu_gen"))) {
+                kept.put(key, val);
+            }
         }
         return kept.size() == existing.size() ? state : state.withStepOutputs(Map.copyOf(kept));
     }
@@ -1617,7 +1831,7 @@ public final class ActionControl {
     ) {
         if (entry.confirmedStepOutputs.isEmpty() && entry.state.getStepOutputs().isEmpty()) return;
         BlockPosDto openPos = executor.getOpenContainerPos();
-        String curDim = AccessPolicy.dimensionIdOf(level);
+        String curDim = level != null ? AccessPolicy.dimensionIdOf(level) : null;
         Set<String> invalidated = new HashSet<>();
         for (var e : entry.confirmedStepOutputs.entrySet()) {
             Map<String, String> out = e.getValue();
@@ -1627,7 +1841,7 @@ public final class ActionControl {
                 continue;
             }
             String outDim = out.get("dimension_id");
-            if (outDim != null && !outDim.isBlank() && !outDim.equals(curDim)) {
+            if (curDim != null && outDim != null && !outDim.isBlank() && !outDim.equals(curDim)) {
                 invalidated.add(e.getKey());
                 continue;
             }

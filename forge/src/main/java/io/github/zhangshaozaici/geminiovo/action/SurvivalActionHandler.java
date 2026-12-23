@@ -26,6 +26,7 @@ import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Pose;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.projectile.Projectile;
@@ -216,6 +217,9 @@ final class SurvivalActionHandler {
             PathFollower.FollowStatus fs = exec.pathFollower.startOrContinue(level, companion, ownerPos, range, sprint);
             exec.drainPathFollowerCounters();
             if (fs == PathFollower.FollowStatus.ARRIVED) {
+                if (companion.isPassenger()) {
+                    companion.releaseMountedSteering();
+                }
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, "Reached bound owner"));
             }
             if (fs == PathFollower.FollowStatus.BLOCKED) {
@@ -227,6 +231,9 @@ final class SurvivalActionHandler {
         long elapsed = Math.max(0L, currentTick - startTick);
         if (elapsed >= maxWait) {
             companion.releaseAutonomousMovement();
+            if (companion.isPassenger()) {
+                companion.releaseMountedSteering();
+            }
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED,
                 "Followed bound owner for " + elapsed + " tick(s)"));
         }
@@ -235,6 +242,9 @@ final class SurvivalActionHandler {
         if (dist <= range && dy <= 1.5) {
             exec.pathFollower.clearRouteForTransition(level, companion);
             companion.releaseAutonomousMovement();
+            if (companion.isPassenger()) {
+                companion.releaseMountedSteering();
+            }
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
                 "Staying near bound owner (" + elapsed + "/" + maxWait + " ticks)");
         }
@@ -247,11 +257,17 @@ final class SurvivalActionHandler {
             }
             if (fs == PathFollower.FollowStatus.ARRIVED) {
                 companion.releaseAutonomousMovement();
+                if (companion.isPassenger()) {
+                    companion.releaseMountedSteering();
+                }
             }
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
                 "Following bound owner (" + elapsed + "/" + maxWait + " ticks)");
         }
         companion.releaseAutonomousMovement();
+        if (companion.isPassenger()) {
+            companion.releaseMountedSteering();
+        }
         return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
             "Holding near bound owner (" + elapsed + "/" + maxWait + " ticks)");
     }
@@ -950,6 +966,7 @@ final class SurvivalActionHandler {
         session.confirmedHits++;
         session.consecutiveUnconfirmedHits = 0;
         st.combatHitsIssued = session.confirmedHits;
+        companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
         String opId = exec.recordOp("attack_entity", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
         boolean goneOrDead = !target.isAlive() || target.isRemoved();
         boolean fled = !goneOrDead && target.distanceTo(companion) > 20.0;
@@ -1227,30 +1244,43 @@ final class SurvivalActionHandler {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, "Companion is not riding any entity"));
         }
         boolean isBoat = vehicle instanceof Boat;
-        boolean safeLanding = EntityAndSurvivalInteractions.findSafeDismountLanding(level, vehicle.blockPosition(), isBoat) != null;
-        if (!safeLanding && isBoat) {
-            Vec3 vanillaSpot = vehicle.getDismountLocationForPassenger(companion);
-            BlockPos spotPos = BlockPos.containing(vanillaSpot);
-            if (level.hasChunkAt(spotPos) && level.hasChunkAt(spotPos.below()) && level.hasChunkAt(spotPos.above())) {
-                BlockState below = level.getBlockState(spotPos.below());
-                BlockState feet = level.getBlockState(spotPos);
-                BlockState head = level.getBlockState(spotPos.above());
-                safeLanding = EntityAndSurvivalInteractions.isSafeBoatWaterLanding(
-                    EntityAndSurvivalInteractions.isHazardBlock(below),
-                    feet.getFluidState().is(FluidTags.WATER),
-                    below.getFluidState().is(FluidTags.WATER),
-                    feet.getCollisionShape(level, spotPos).isEmpty(),
-                    EntityAndSurvivalInteractions.isHazardBlock(feet),
-                    head.getCollisionShape(level, spotPos.above()).isEmpty(),
-                    EntityAndSurvivalInteractions.isHazardBlock(head)
-                );
-            }
+        Vec3 vanillaSpot = vehicle.getDismountLocationForPassenger(companion);
+        BlockPos spotPos = BlockPos.containing(vanillaSpot);
+        boolean actualLandingSafe = false;
+        if (level.hasChunkAt(spotPos) && level.hasChunkAt(spotPos.below()) && level.hasChunkAt(spotPos.above())) {
+            BlockState below = level.getBlockState(spotPos.below());
+            BlockState feet = level.getBlockState(spotPos);
+            BlockState head = level.getBlockState(spotPos.above());
+            boolean belowSolid = !below.getCollisionShape(level, spotPos.below()).isEmpty();
+            boolean feetPassable = feet.getCollisionShape(level, spotPos).isEmpty();
+            boolean headPassable = head.getCollisionShape(level, spotPos.above()).isEmpty();
+            boolean noWallSuffocation = level.noCollision(
+                companion,
+                companion.getDimensions(Pose.STANDING).makeBoundingBox(vanillaSpot).deflate(1e-3)
+            );
+            boolean solidLanding = EntityAndSurvivalInteractions.isSafeLandingClearance(
+                belowSolid, EntityAndSurvivalInteractions.isHazardBlock(below),
+                feetPassable, EntityAndSurvivalInteractions.isHazardBlock(feet),
+                headPassable, EntityAndSurvivalInteractions.isHazardBlock(head)
+            );
+            boolean waterLanding = isBoat && EntityAndSurvivalInteractions.isSafeBoatWaterLanding(
+                EntityAndSurvivalInteractions.isHazardBlock(below),
+                feet.getFluidState().is(FluidTags.WATER),
+                below.getFluidState().is(FluidTags.WATER),
+                feetPassable, EntityAndSurvivalInteractions.isHazardBlock(feet),
+                headPassable, EntityAndSurvivalInteractions.isHazardBlock(head)
+            );
+            actualLandingSafe = noWallSuffocation && (solidLanding || waterLanding);
         }
-        if (!safeLanding) {
+        if (!actualLandingSafe) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                "No safe landing spot found to dismount"));
+                "Actual dismount landing spot is unsafe"));
         }
         EntityAndSurvivalInteractions.ActionStatusResult res = EntityAndSurvivalInteractions.performDismount(companion);
+        if (res.ok()) {
+            companion.releaseMountedSteering();
+            companion.releaseAutonomousMovement();
+        }
         String opId = exec.recordOp("dismount", res.ok() ? EffectsState.CONFIRMED : EffectsState.NONE,
             1, res.ok() ? 1 : 0, res.detail(), currentTick);
         return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapEntityStatus(res.status()), res.detail(), opId));

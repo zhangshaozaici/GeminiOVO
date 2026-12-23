@@ -651,6 +651,7 @@ final class MenuActionHandler {
 
             if (existingOut > 0 && inputTargetCount == 0) {
                 st.smeltPhase = "cooking";
+                st.smeltBaselineOutputCount = existingOut;
                 st.smeltWaitStartTick = currentTick;
                 st.actionIssued = true;
                 if (smeltLayout != null && preSnap != null) {
@@ -695,10 +696,72 @@ final class MenuActionHandler {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
                     "Furnace load completed with no input remaining", opId));
             }
+            st.smeltBaselineOutputCount = (postLoad != null
+                && ActionExecutor.outputMatchesExpected(postLoad.resultItemId(), st.expectedSmeltOutputItemId))
+                ? postLoad.resultCount() : 0;
             st.smeltPhase = "cooking";
             st.smeltWaitStartTick = currentTick;
             st.actionIssued = true;
             return new TickOutcome(StepExecutionStatus.WAITING_FURNACE, "Furnace loaded; waiting for cooking completion", opId);
+        }
+
+        if ("reopen_cooking".equals(st.smeltPhase)) {
+            if (exec.isStoppedSupplier.getAsBoolean()) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stopped before reopening furnace"));
+            }
+            if (st.activeSmeltPos == null) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Missing furnace position on smelt resume"));
+            }
+            if (exec.accessPolicy.checkContainerAccess(level, st.activeSmeltPos) != AccessPolicy.ContainerAccess.ALLOWED) {
+                return exec.denyMenuAccess(companion, "Furnace at " + st.activeSmeltPos.key() + " is no longer authorized");
+            }
+            TickOutcome approach = exec.maybeRunAtomicApproach(
+                level, companion, step, st.activeSmeltPos, TargetReachPolicy.ActionKind.CONTAINER, null, null
+            );
+            if (approach != null) return approach;
+            clearSmeltLayoutCache();
+            MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, st.activeSmeltPos, exec.evidenceBus);
+            if (!openRes.ok()) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                    "Failed to reopen furnace at " + st.activeSmeltPos.key() + " after preemption: " + openRes.detail()));
+            }
+            if (!exec.recordOpenContainer(st.activeSmeltPos, level, companion)) {
+                exec.closeOpenContainer(companion);
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Furnace menu tracking mismatch on resume"));
+            }
+            long reopenedGen = exec.evidenceBus != null ? exec.evidenceBus.getCurrentMenuGeneration() : 0L;
+            if (!exec.isOpenMenuAuthorizedForClick(level, companion, st.activeSmeltPos, reopenedGen)) {
+                return exec.denyMenuAccess(companion, "Reopened furnace menu is not authorized");
+            }
+            CraftingAndSmelting.SmeltingLayout reopenedLayout = resolveSmeltLayoutForCurrentWindow(companion, reopenedGen, null);
+            CraftingAndSmelting.FurnaceStatusSnapshot reopenedSnap = CraftingAndSmelting.inspectFurnace(companion, reopenedLayout);
+            if (reopenedLayout == null || reopenedSnap == null) {
+                clearSmeltLayoutCache();
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                    "Reopened block at " + st.activeSmeltPos.key() + " is no longer a valid smelting menu"));
+            }
+            if (reopenedSnap.resultCount() > 0
+                && !ActionExecutor.outputMatchesExpected(reopenedSnap.resultItemId(), st.expectedSmeltOutputItemId)) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                    "Furnace output changed while preempted (found " + reopenedSnap.resultItemId()
+                        + ", expected " + st.expectedSmeltOutputItemId + ", collected=" + st.smeltCollectedTotal + ")"));
+            }
+            if (reopenedSnap.inputCount() == 0 && reopenedSnap.resultCount() < st.smeltBaselineOutputCount) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
+                    "Furnace contents were removed while preempted (collected=" + st.smeltCollectedTotal
+                        + "/" + st.activeSmeltRequestedCount + ")"));
+            }
+            if (reopenedSnap.inputCount() == 0 && reopenedSnap.resultCount() == 0 && !reopenedSnap.isLit()) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
+                    "Furnace is empty after preemption without reloading raw input (collected=" + st.smeltCollectedTotal
+                        + "/" + st.activeSmeltRequestedCount + ")"));
+            }
+            st.borrowedWorkstation = companion.containerMenu;
+            st.smeltPhase = "cooking";
+            st.smeltReopenedAfterPreemption = true;
+            st.actionIssued = true;
+            return new TickOutcome(StepExecutionStatus.WAITING_FURNACE,
+                "Reopened furnace at " + st.activeSmeltPos.key() + "; resuming cooking wait");
         }
 
         // cooking phase
@@ -712,7 +775,7 @@ final class MenuActionHandler {
         if (st.activeSmeltPos != null && !st.activeSmeltPos.equals(exec.openContainerPos)) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Furnace target changed while smelting"));
         }
-        long expectedGen = (step.expectedMenuGen() != null && step.expectedMenuGen() > 0L)
+        long expectedGen = (!st.smeltReopenedAfterPreemption && step.expectedMenuGen() != null && step.expectedMenuGen() > 0L)
             ? step.expectedMenuGen() : exec.openContainerMenuGen;
         if (expectedGen > 0L && currentMenuGen != expectedGen) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
@@ -797,9 +860,11 @@ final class MenuActionHandler {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
                 "Companion inventory has 0 free capacity for " + status.resultItemId()));
         }
+        long expectedCollectGen = (!st.smeltReopenedAfterPreemption && step.expectedMenuGen() != null)
+            ? step.expectedMenuGen() : 0L;
         CraftingAndSmelting.MenuDeltaExecutionResult collect = CraftingAndSmelting.executeSmeltCollectClick(
             level, companion, exec.accessPolicy, st.activeSmeltPos,
-            step.expectedMenuGen() != null ? step.expectedMenuGen() : 0L,
+            expectedCollectGen,
             currentMenuGen, st.expectedSmeltOutputItemId, remainingNeeded, exec.isStoppedSupplier
         );
         if (collect.status() == CraftingAndSmelting.ResultStatus.NO_OP) {
@@ -859,9 +924,19 @@ final class MenuActionHandler {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
                 "Only " + totalAvail + "/" + requestedCount + " " + label + " available to drop"));
         }
-        Vec3 dropTarget = companion.position().add(companion.getLookAngle().scale(1.5));
+        StepExecutionState st = exec.stepState;
+        Vec3 dropTarget = st.dropAimTarget != null
+            ? st.dropAimTarget
+            : companion.position().add(companion.getLookAngle().scale(1.5));
+        st.dropAimTarget = dropTarget;
         companion.releaseAutonomousMovement();
         companion.stepFacingToward(dropTarget, CompanionPlayer.FacingOwner.DROP);
+        if (!companion.isFacingWithin(dropTarget, 15.0F) && st.dropAimWaitTicks < 10) {
+            st.dropAimWaitTicks++;
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Turning toward drop target");
+        }
+        st.dropAimWaitTicks = 0;
+        st.dropAimTarget = null;
         int droppedTotal = 0;
         for (ConcreteAllocation alloc : allocs) {
             int delta = dropMatchingItemsFromCompanion(companion, alloc.itemId(), alloc.count(), dropTarget, false, null, currentTick);
@@ -946,13 +1021,21 @@ final class MenuActionHandler {
                 return finishDelivery(companion, label, st.allocationConfirmedTotal, st.allocationRequestedTotal);
             }
             ConcreteAllocation alloc = st.pendingAllocations.get(st.pendingAllocationIndex);
+            Vec3 dropTarget = boundOwner.position();
+            companion.stepFacingToward(dropTarget, CompanionPlayer.FacingOwner.DROP);
+            if (!companion.isFacingWithin(dropTarget, 15.0F) && st.dropAimWaitTicks < 10) {
+                st.dropAimWaitTicks++;
+                return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Turning toward bound owner before drop");
+            }
+            st.dropAimWaitTicks = 0;
             st.activeResolvedItemId = alloc.itemId();
             st.activeResolvedCount = alloc.count();
             st.deliveryBaselineDelivered = exec.journal != null
                 ? exec.journal.getConfirmedDeliveredForJob(st.activeJobId, alloc.itemId()) : 0;
             st.deliveryEntityUuids.clear();
+            st.deliveryBatchOpIds.clear();
             int actualDropped = dropMatchingItemsFromCompanion(
-                companion, alloc.itemId(), alloc.count(), boundOwner.position(), true, step.id(), currentTick
+                companion, alloc.itemId(), alloc.count(), dropTarget, true, step.id(), currentTick
             );
             st.deliveryWaitStartTick = currentTick;
             st.actionIssued = true;
@@ -976,13 +1059,14 @@ final class MenuActionHandler {
         }
 
         int deliveredThisAlloc = exec.journal != null
-            ? Math.max(0, exec.journal.getConfirmedDeliveredForJob(st.activeJobId, st.activeResolvedItemId) - st.deliveryBaselineDelivered)
+            ? exec.journal.getConfirmedDeliveredForOps(st.activeJobId, st.deliveryBatchOpIds)
             : 0;
         if (deliveredThisAlloc >= st.activeResolvedCount) {
             st.allocationConfirmedTotal += deliveredThisAlloc;
             st.pendingAllocationIndex++;
             st.actionIssued = false;
             st.deliveryEntityUuids.clear();
+            st.deliveryBatchOpIds.clear();
             if (st.pendingAllocationIndex < st.pendingAllocations.size()) {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
                     "Confirmed owner received " + deliveredThisAlloc + " " + st.activeResolvedItemId + "; continuing");
@@ -1050,10 +1134,13 @@ final class MenuActionHandler {
                 }
                 if (trackDelivery && exec.journal != null) {
                     UUID entityUuid = droppedEntity.getUUID();
-                    exec.journal.beginDeliveryOp(
+                    String opId = exec.journal.beginDeliveryOp(
                         exec.stepState.activeJobId, stepId == null ? "" : stepId,
                         itemId, removed, removed, entityUuid, currentTick
                     );
+                    if (opId != null && !opId.isBlank()) {
+                        exec.stepState.deliveryBatchOpIds.add(opId);
+                    }
                     exec.stepState.deliveryEntityUuids.add(entityUuid);
                 }
                 totalDropped += removed;

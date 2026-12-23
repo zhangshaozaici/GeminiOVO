@@ -8,12 +8,15 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.OperationReceiptVi
 import javax.annotation.Nullable;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -314,6 +317,42 @@ public final class OperationJournal {
             return state.deliveredCount;
         }
         return state.deliveredByItem.getOrDefault(PacketEvidenceBus.normalizeItemId(itemId), 0);
+    }
+
+    public synchronized int getConfirmedDeliveredForOps(String jobId, @Nullable Collection<String> opIds) {
+        if (jobId == null || jobId.isBlank() || opIds == null || opIds.isEmpty()) {
+            return 0;
+        }
+        JobState state = jobs.get(jobId);
+        if (state == null) {
+            return 0;
+        }
+        Set<String> targetIds = new HashSet<>();
+        for (String opId : opIds) {
+            if (opId != null && !opId.isBlank()) {
+                targetIds.add(opId);
+            }
+        }
+        if (targetIds.isEmpty()) {
+            return 0;
+        }
+        Set<String> counted = new HashSet<>();
+        int total = 0;
+        for (OperationReceiptView op : state.recentOps) {
+            if (targetIds.contains(op.opId()) && counted.add(op.opId())) {
+                total += Math.max(0, op.deliveredCount());
+            }
+        }
+        for (DeliveryRef ref : deliveryByEntity.values()) {
+            if (jobId.equals(ref.jobId) && targetIds.contains(ref.opId) && counted.add(ref.opId)) {
+                total += Math.max(0, ref.delivered);
+            }
+        }
+        return total;
+    }
+
+    public synchronized boolean isDeliveryEntityTracked(@Nullable UUID entityUuid) {
+        return entityUuid != null && deliveryByEntity.containsKey(entityUuid);
     }
 
     public synchronized void recordBreakUsed(String jobId, int delta) {

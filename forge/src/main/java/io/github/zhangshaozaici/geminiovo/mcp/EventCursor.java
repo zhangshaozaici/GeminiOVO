@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.mcp;
 
+import javax.annotation.Nullable;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -35,6 +36,33 @@ public final class EventCursor {
 
     public static boolean isAttentionType(String type) {
         return type != null && ATTENTION_TYPES.contains(type);
+    }
+
+    public static boolean isAttentionEvent(@Nullable EventItem item) {
+        if (item == null) {
+            return false;
+        }
+        return isAttentionType(item.type()) || isDecisionRequiredSelfRescue(item);
+    }
+
+    private static boolean isDecisionRequiredSelfRescue(EventItem item) {
+        if (!"self_rescue".equals(item.type())) {
+            return false;
+        }
+        Map<String, Object> fields = item.fields();
+        if (fields == null || fields.isEmpty()) {
+            return false;
+        }
+        return Boolean.TRUE.equals(fields.get("requires_decision"))
+            || Boolean.TRUE.equals(fields.get("decision_required"))
+            || Boolean.TRUE.equals(fields.get("attention"));
+    }
+
+    private static boolean isJobScopedAttentionType(String type) {
+        return type != null
+            && ((type.startsWith("plan_") && !"plan_stopped".equals(type))
+                || "delivery_updated".equals(type)
+                || "late_evidence".equals(type));
     }
 
     public record EventItem(
@@ -86,7 +114,7 @@ public final class EventCursor {
         Map<String, Object> safeFields = fields == null ? Map.of() : new LinkedHashMap<>(fields);
         EventItem item = new EventItem(seq, type, tick, Instant.now().toString(), safeFields);
         buffer.add(item);
-        if (ATTENTION_TYPES.contains(type)) {
+        if (isAttentionEvent(item)) {
             latestAttentionSeq = seq;
         }
         while (buffer.size() > MAX_BUFFER) {
@@ -131,15 +159,20 @@ public final class EventCursor {
         return poll(afterSeq, waitSeconds, "attention", true, jobId);
     }
 
-    private boolean readyForJob(long afterSeq, String jobId) {
+    private boolean readyForJob(long afterSeq, @Nullable String jobId) {
         if (latestAttentionSeq <= afterSeq) return false;
         if (jobId == null) return true;
         for (int i = buffer.size() - 1; i >= 0; i--) {
             EventItem item = buffer.get(i);
             if (item.seq() <= afterSeq) break;
-            if (!isAttentionType(item.type())) continue;
-            if (!item.type().startsWith("plan_") || "plan_stopped".equals(item.type())
-                || jobId.equals(item.fields().get("job_id"))) return true;
+            if (!isAttentionEvent(item)) continue;
+            if ("plan_stopped".equals(item.type()) || !isJobScopedAttentionType(item.type())) return true;
+            Object rawEvJobId = item.fields().get("job_id");
+            if (rawEvJobId instanceof String evJobId && !evJobId.isBlank()) {
+                if (jobId.equals(evJobId)) return true;
+            } else {
+                return true;
+            }
         }
         return false;
     }
@@ -252,7 +285,7 @@ public final class EventCursor {
             }
         }
         if (lastIndexByKey.isEmpty()) {
-            return items;
+            return summary ? coalesceCompanionHurtRuns(items) : items;
         }
         List<EventItem> out = new ArrayList<>(items.size());
         for (int i = 0; i < items.size(); i++) {
@@ -262,7 +295,86 @@ public final class EventCursor {
                 out.add(item);
             }
         }
+        return summary ? coalesceCompanionHurtRuns(out) : out;
+    }
+
+    private static final double CRITICAL_HURT_HEALTH = 6.0;
+
+    private static List<EventItem> coalesceCompanionHurtRuns(List<EventItem> items) {
+        if (items.size() <= 1) {
+            return items;
+        }
+        List<EventItem> out = new ArrayList<>(items.size());
+        int i = 0;
+        while (i < items.size()) {
+            EventItem first = items.get(i);
+            String source = hurtSourceIfCoalescible(first);
+            if (source == null) {
+                out.add(first);
+                i++;
+                continue;
+            }
+            double totalDamage = hurtDamage(first);
+            double minHealth = hurtHealth(first);
+            int j = i + 1;
+            while (j < items.size()) {
+                EventItem next = items.get(j);
+                String nextSource = hurtSourceIfCoalescible(next);
+                if (!source.equals(nextSource)) {
+                    break;
+                }
+                totalDamage += hurtDamage(next);
+                double nextHealth = hurtHealth(next);
+                if (nextHealth < minHealth) {
+                    minHealth = nextHealth;
+                }
+                j++;
+            }
+            if (j - i == 1) {
+                out.add(first);
+            } else {
+                EventItem last = items.get(j - 1);
+                Map<String, Object> mergedFields = new LinkedHashMap<>(last.fields());
+                mergedFields.put("coalesced_count", j - i);
+                mergedFields.put("first_tick", first.tick());
+                mergedFields.put("last_tick", last.tick());
+                mergedFields.put("total_damage", totalDamage);
+                mergedFields.put("min_health", minHealth);
+                out.add(new EventItem(last.seq(), last.type(), last.tick(), last.timestamp(), mergedFields));
+            }
+            i = j;
+        }
         return out;
+    }
+
+    @Nullable
+    private static String hurtSourceIfCoalescible(@Nullable EventItem item) {
+        if (item == null || !"companion_hurt".equals(item.type())) {
+            return null;
+        }
+        Map<String, Object> fields = item.fields();
+        if (fields == null) {
+            return null;
+        }
+        Object rawSource = fields.get("source");
+        if (!(rawSource instanceof String source) || source.isBlank()) {
+            return null;
+        }
+        double health = hurtHealth(item);
+        if (!Double.isFinite(health) || health <= CRITICAL_HURT_HEALTH) {
+            return null;
+        }
+        return source;
+    }
+
+    private static double hurtHealth(EventItem item) {
+        Object rawHealth = item.fields().get("health");
+        return rawHealth instanceof Number n ? n.doubleValue() : Double.NaN;
+    }
+
+    private static double hurtDamage(EventItem item) {
+        Object rawAmount = item.fields().get("amount");
+        return rawAmount instanceof Number n ? n.doubleValue() : 0.0;
     }
 
     private static String coalescibleKey(EventItem item, boolean summary) {
@@ -289,9 +401,7 @@ public final class EventCursor {
         if (effects != null && "unknown".equalsIgnoreCase(String.valueOf(effects))) {
             return null;
         }
-        if (Boolean.TRUE.equals(fields.get("requires_decision"))
-            || Boolean.TRUE.equals(fields.get("decision_required"))
-            || Boolean.TRUE.equals(fields.get("attention"))) {
+        if (isDecisionRequiredSelfRescue(item)) {
             return null;
         }
         return type + "\0" + jobId;

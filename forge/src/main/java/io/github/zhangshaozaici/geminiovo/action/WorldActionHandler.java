@@ -51,6 +51,7 @@ final class WorldActionHandler {
     // WorldActionHandler-exclusive state (kept out of shared ActionExecutor.StepExecutionState)
     private int aimWaitTicks = 0;
     private int placeLeanTicks = 0;
+    private int supportRelocateTicks = 0;
     @Nullable private HarvestLoopPlanner.HarvestSession harvestSession = null;
     @Nullable private HarvestLoopPlanner.ScannedTarget activeHarvestTarget = null;
     private int relocationBudgetWaits;
@@ -89,6 +90,7 @@ final class WorldActionHandler {
         }
         this.aimWaitTicks = 0;
         this.placeLeanTicks = 0;
+        this.supportRelocateTicks = 0;
         this.harvestSession = null;
         this.activeHarvestTarget = null;
         this.relocationBudgetWaits = 0;
@@ -236,6 +238,14 @@ final class WorldActionHandler {
         return StepExecutionStatus.IN_PROGRESS;
     }
 
+    static boolean canEmitCleanSkippableMiss(
+        boolean actionIssued,
+        boolean traversalMutatedThisStep,
+        boolean stopped
+    ) {
+        return !actionIssued && !traversalMutatedThisStep && !stopped;
+    }
+
     TickOutcome executeBreakBlock(
         ServerLevel level,
         CompanionPlayer companion,
@@ -287,8 +297,18 @@ final class WorldActionHandler {
                 }
             }
             if (!skipIfAir && "skip".equals(step.onFail()) && level.getBlockState(pos.toBlockPos()).isAir()) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SKIPPABLE_TARGET_MISS,
-                    "Target block at " + pos.key() + " disappeared before break"));
+                if (canEmitCleanSkippableMiss(st.actionIssued, st.traversalMutatedThisStep, exec.isStoppedSupplier.getAsBoolean())) {
+                    return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SKIPPABLE_TARGET_MISS,
+                        "Target block at " + pos.key() + " disappeared before break"));
+                }
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                    "Target block at " + pos.key() + " disappeared after traversal/action side effects; cannot cleanly skip"));
+            }
+            if (autoApproach && WorldInteractions.wouldBreakRemoveOwnSupport(level, companion, pos.toBlockPos())) {
+                TickOutcome stepOff = maybeStepOffSupportBlock(level, companion, pos);
+                if (stepOff != null) return stepOff;
+            } else {
+                this.supportRelocateTicks = 0;
             }
             int remainingBudget = exec.remainingBreakBudgetSupplier.getAsInt();
             WorldInteractions.PrecheckResult pre = WorldInteractions.checkBreakPreconditions(
@@ -341,6 +361,7 @@ final class WorldActionHandler {
             return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail()));
         }
         exec.markWorldWrite(currentTick);
+        companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
         exec.recordBreakUsed(1);
         String opId = exec.recordOp("break_block", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
         return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
@@ -457,6 +478,7 @@ final class WorldActionHandler {
         );
         if (res.ok()) {
             exec.markWorldWrite(currentTick);
+            companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
             exec.recordPlaceUsed(1);
             String opId = exec.recordOp("place_block", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
@@ -565,6 +587,7 @@ final class WorldActionHandler {
         }
         if (res.ok()) {
             exec.markWorldWrite(currentTick);
+            companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
             boolean changed = res.status() == WorldInteractions.Status.COMPLETED_ACTION;
             String opId = exec.recordOp("use_block", changed ? EffectsState.CONFIRMED : EffectsState.NONE,
                 1, changed ? 1 : 0, res.detail(), currentTick);
@@ -838,6 +861,58 @@ final class WorldActionHandler {
     }
 
     @Nullable
+    private TickOutcome maybeStepOffSupportBlock(
+        ServerLevel level,
+        CompanionPlayer companion,
+        BlockPosDto targetPos
+    ) {
+        if (this.supportRelocateTicks >= 20) {
+            return null;
+        }
+        BlockPos base = companion.blockPosition();
+        BlockPos targetMc = targetPos.toBlockPos();
+        int[][] offsets = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1}};
+        BlockPos best = null;
+        double bestDistSq = -1.0;
+        double maxReachSq = WorldInteractions.MAX_INTERACT_REACH * WorldInteractions.MAX_INTERACT_REACH;
+        for (int[] off : offsets) {
+            BlockPos cand = base.offset(off[0], 0, off[1]);
+            BlockPos below = cand.below();
+            BlockPos head = cand.above();
+            if (below.equals(targetMc)) continue;
+            if (!level.hasChunkAt(cand) || !level.hasChunkAt(below) || !level.hasChunkAt(head)) continue;
+            BlockState belowSt = level.getBlockState(below);
+            BlockState feetSt = level.getBlockState(cand);
+            BlockState headSt = level.getBlockState(head);
+            if (belowSt.getCollisionShape(level, below).isEmpty()) continue;
+            if (!feetSt.getCollisionShape(level, cand).isEmpty() || !headSt.getCollisionShape(level, head).isEmpty()) continue;
+            if (io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot.isHazardBlock(belowSt)
+                || io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot.isHazardBlock(feetSt)
+                || io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot.isHazardBlock(headSt)) {
+                continue;
+            }
+            double targetDistSq = cand.distToCenterSqr(targetMc.getX() + 0.5, targetMc.getY() + 0.5, targetMc.getZ() + 0.5);
+            if (targetDistSq > maxReachSq) continue;
+            if (targetDistSq > bestDistSq) {
+                bestDistSq = targetDistSq;
+                best = cand;
+            }
+        }
+        if (best == null) {
+            return null;
+        }
+        this.supportRelocateTicks++;
+        double dx = (best.getX() + 0.5) - companion.getX();
+        double dz = (best.getZ() + 0.5) - companion.getZ();
+        double dist = Math.max(0.05, Math.hypot(dx, dz));
+        double speed = Math.min(0.14, dist);
+        companion.setMovementMotion((dx / dist) * speed, (dz / dist) * speed, false, false, true, false, false, false);
+        companion.stepFacingToward(Vec3.atCenterOf(targetMc), CompanionPlayer.FacingOwner.AIM);
+        return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
+            "Stepping off support block " + targetPos.key() + " before breaking");
+    }
+
+    @Nullable
     private TickOutcome maybeLeanOutForPlace(
         ServerLevel level,
         CompanionPlayer companion,
@@ -969,6 +1044,7 @@ final class WorldActionHandler {
         aimWaitTicks = 0;
         if (res.status() == WorldInteractions.Status.COMPLETED_ACTION) {
             exec.markWorldWrite(currentTick);
+            companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
             exec.recordBreakUsed(1);
             String recordedOpId = exec.recordOp("break_block", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
             this.harvestSession.recordOpConfirmed(trackingOpId);

@@ -193,7 +193,12 @@ public final class PathFollower {
     private int tailRepairAttempts = 0;
     private int tailRepairHits = 0;
     private int fullReplanCount = 0;
+    private long externalTick = Long.MIN_VALUE;
     private String lastReason = "";
+
+    public void setExternalTick(long tick) {
+        this.externalTick = tick;
+    }
 
     public int getTailRepairAttempts() {
         return tailRepairAttempts;
@@ -285,7 +290,10 @@ public final class PathFollower {
         return local;
     }
 
-    private static long resolveTick(ServerLevel level) {
+    private long resolveTick(ServerLevel level) {
+        if (externalTick >= 0L) {
+            return externalTick;
+        }
         return level.getServer() != null ? level.getServer().getTickCount() : level.getGameTime();
     }
 
@@ -1241,7 +1249,25 @@ public final class PathFollower {
         double vx = dist > 0.001 ? (dx / dist) * Math.min(speed, dist) : 0.0;
         double vz = dist > 0.001 ? (dz / dist) * Math.min(speed, dist) : 0.0;
         if (action == WaypointAction.JUMP) {
-            needJump = companion.isGrounded();
+            boolean takeoffSafe = isJumpTakeoffSafe(level, companion);
+            boolean headroomClear = isJumpHeadroomClear(level, companion, nextWp);
+            boolean landingSafe = isJumpLandingSafe(level, nextWp);
+            if (CompanionPlayer.AutonomousInputState.shouldAllowVerifiedJump(true, takeoffSafe, headroomClear, landingSafe)) {
+                needJump = companion.isGrounded();
+                companion.setJumpLandingVerified(needJump);
+            } else {
+                needJump = false;
+                companion.setJumpLandingVerified(false);
+                if (companion.isGrounded()) {
+                    lastReason = "Jump landing unsafe or unloaded at " + nextWp.key();
+                    abortClearIfActive(companion);
+                    companion.releaseAutonomousMovement();
+                    resetRouteState();
+                    return FollowStatus.MOVING;
+                }
+            }
+        } else {
+            companion.setJumpLandingVerified(false);
         }
 
         AimAngles moveAim = resolveMoveAimAngles(
@@ -1510,10 +1536,18 @@ public final class PathFollower {
 
             if (!isPillarHeightCleared(companion.getY(), wp.y())) {
                 boolean readyJump = companion.isGrounded() && canStartPillarJump(companion.getXRot());
-                output.move(companion, new Motion(vx, vz, readyJump, false, false, false, false, false, pillarAim.yaw(), pillarAim.pitch()));
+                boolean pillarHeadClear = level.hasChunkAt(wp.toBlockPos())
+                    && level.hasChunkAt(wp.toBlockPos().above())
+                    && !TerrainSnapshot.isHazardBlock(level.getBlockState(wp.toBlockPos()))
+                    && !TerrainSnapshot.isHazardBlock(level.getBlockState(wp.toBlockPos().above()))
+                    && isPassableCellInLevel(level, wp.toBlockPos(), level.getBlockState(wp.toBlockPos()))
+                    && isPassableCellInLevel(level, wp.toBlockPos().above(), level.getBlockState(wp.toBlockPos().above()));
+                companion.setJumpLandingVerified(readyJump && pillarHeadClear);
+                output.move(companion, new Motion(vx, vz, readyJump && pillarHeadClear, false, false, false, false, false, pillarAim.yaw(), pillarAim.pitch()));
                 stallTicks = 0;
                 return FollowStatus.MOVING;
             }
+            companion.setJumpLandingVerified(false);
             output.move(companion, new Motion(vx, vz, false, false, false, false, false, false, pillarAim.yaw(), pillarAim.pitch()));
             TargetReachPolicy.HitCandidate livePillarLook = TargetReachPolicy.resolveLookHitLive(
                 level, companion, TargetReachPolicy.ActionKind.PLACE, placeDto, supportDto, Direction.UP,
@@ -1738,6 +1772,75 @@ public final class PathFollower {
         }
         BlockState state = level.getBlockState(below);
         return !TerrainSnapshot.isHazardBlock(state) && !state.getCollisionShape(level, below).isEmpty();
+    }
+
+    private static boolean isJumpTakeoffSafe(ServerLevel level, CompanionPlayer companion) {
+        BlockPos cur = companion.blockPosition();
+        BlockPos below = cur.below();
+        if (!level.hasChunkAt(cur) || !level.hasChunkAt(below)) {
+            return false;
+        }
+        BlockState curState = level.getBlockState(cur);
+        BlockState belowState = level.getBlockState(below);
+        if (TerrainSnapshot.isHazardBlock(curState) || TerrainSnapshot.isHazardBlock(belowState)) {
+            return false;
+        }
+        return !curState.getCollisionShape(level, cur).isEmpty()
+            || !belowState.getCollisionShape(level, below).isEmpty();
+    }
+
+    private static boolean isJumpHeadroomClear(ServerLevel level, CompanionPlayer companion, BlockPosDto nextWp) {
+        BlockPos compAbove1 = companion.blockPosition().above();
+        BlockPos compAbove2 = compAbove1.above();
+        if (!level.hasChunkAt(compAbove1) || !level.hasChunkAt(compAbove2)) {
+            return false;
+        }
+        if (!isPassableCellInLevel(level, compAbove1, level.getBlockState(compAbove1))
+            || !isPassableCellInLevel(level, compAbove2, level.getBlockState(compAbove2))) {
+            return false;
+        }
+        BlockPos nextFeet = nextWp.toBlockPos();
+        BlockPos nextHead = nextFeet.above();
+        if (!level.hasChunkAt(nextFeet) || !level.hasChunkAt(nextHead)) {
+            return false;
+        }
+        BlockState feetState = level.getBlockState(nextFeet);
+        boolean lowSupport = isLowSupportInLevel(level, nextFeet, feetState);
+        if ((!lowSupport && !isPassableCellInLevel(level, nextFeet, feetState))
+            || !isPassableCellInLevel(level, nextHead, level.getBlockState(nextHead))) {
+            return false;
+        }
+        if (lowSupport) {
+            BlockPos nextAbove2 = nextFeet.above(2);
+            if (!level.hasChunkAt(nextAbove2)
+                || !isPassableCellInLevel(level, nextAbove2, level.getBlockState(nextAbove2))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isJumpLandingSafe(ServerLevel level, BlockPosDto nextWp) {
+        BlockPos feet = nextWp.toBlockPos();
+        BlockPos head = feet.above();
+        BlockPos below = feet.below();
+        if (!level.hasChunkAt(feet) || !level.hasChunkAt(head) || !level.hasChunkAt(below)) {
+            return false;
+        }
+        BlockState feetState = level.getBlockState(feet);
+        BlockState headState = level.getBlockState(head);
+        BlockState belowState = level.getBlockState(below);
+        if (TerrainSnapshot.isHazardBlock(feetState)
+            || TerrainSnapshot.isHazardBlock(headState)
+            || TerrainSnapshot.isHazardBlock(belowState)) {
+            return false;
+        }
+        if (isLowSupportInLevel(level, feet, feetState)) {
+            return isPassableCellInLevel(level, head, headState);
+        }
+        return isPassableCellInLevel(level, feet, feetState)
+            && isPassableCellInLevel(level, head, headState)
+            && !belowState.getCollisionShape(level, below).isEmpty();
     }
 
     /**

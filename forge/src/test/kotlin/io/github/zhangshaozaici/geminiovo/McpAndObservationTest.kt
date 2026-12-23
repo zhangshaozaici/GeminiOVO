@@ -1000,4 +1000,74 @@ class McpAndObservationTest {
         assertEquals(1L, tracker.versionFor("j1", r2Copy))
         assertEquals(2L, tracker.identityHitCount)
     }
+
+    @Test
+    fun `EventCursor coalesces consecutive same-source hurt only in summary breaks on source or critical health and wakes on decision self_rescue`() {
+        val cursor = EventCursor()
+        repeat(20) { i ->
+            cursor.publish(
+                "companion_hurt",
+                100L + i,
+                mapOf("source" to "onFire", "amount" to 0.5, "health" to (20.0 - i * 0.5))
+            )
+        }
+
+        val full = cursor.poll(0L, 0.0, "immediate", false)
+        assertEquals(20L, full.cursor())
+        assertEquals(20, full.events().size)
+        assertEquals(100L, full.events().first()["tick"])
+        assertEquals(119L, full.events().last()["tick"])
+
+        val summary = cursor.poll(0L, 0.0, "immediate", true)
+        assertEquals(20L, summary.cursor())
+        assertEquals(1, summary.events().size)
+        val merged = summary.events().single()
+        assertEquals("companion_hurt", merged["type"])
+        assertEquals("onFire", merged["source"])
+        assertEquals(20, merged["coalesced_count"])
+        assertEquals(100L, merged["first_tick"])
+        assertEquals(119L, merged["last_tick"])
+        assertEquals(10.0, merged["total_damage"])
+        assertEquals(10.5, merged["min_health"])
+        assertEquals(10.5, merged["health"])
+        assertEquals(0.5, merged["amount"])
+
+        // Source change and critical health <= 6.0 / <= 0.0 break coalescing runs
+        val split = EventCursor()
+        split.publish("companion_hurt", 1L, mapOf("source" to "onFire", "amount" to 1.0, "health" to 12.0))
+        split.publish("companion_hurt", 2L, mapOf("source" to "onFire", "amount" to 1.0, "health" to 11.0))
+        split.publish("companion_hurt", 3L, mapOf("source" to "mob", "amount" to 2.0, "health" to 9.0))
+        split.publish("companion_hurt", 4L, mapOf("source" to "mob", "amount" to 2.0, "health" to 7.0))
+        split.publish("companion_hurt", 5L, mapOf("source" to "mob", "amount" to 1.0, "health" to 6.0))
+        split.publish("companion_hurt", 6L, mapOf("source" to "mob", "amount" to 2.0, "health" to 4.0))
+        split.publish("companion_hurt", 7L, mapOf("source" to "mob", "amount" to 4.0, "health" to 0.0))
+
+        val splitSummary = split.poll(0L, 0.0, "immediate", true)
+        assertEquals(7L, splitSummary.cursor())
+        assertEquals(5, splitSummary.events().size)
+        assertEquals(2, splitSummary.events()[0]["coalesced_count"])
+        assertEquals("onFire", splitSummary.events()[0]["source"])
+        assertEquals(2, splitSummary.events()[1]["coalesced_count"])
+        assertEquals("mob", splitSummary.events()[1]["source"])
+        assertEquals(6.0, splitSummary.events()[2]["health"])
+        assertNull(splitSummary.events()[2]["coalesced_count"])
+        assertEquals(4.0, splitSummary.events()[3]["health"])
+        assertEquals(0.0, splitSummary.events()[4]["health"])
+
+        // Decision-requiring self_rescue wakes attention poll and is never coalesced
+        for (flag in listOf("requires_decision", "decision_required", "attention")) {
+            val wakeCursor = EventCursor()
+            assertFalse(EventCursor.isAttentionEvent(EventCursor.EventItem(1L, "self_rescue", 1L, "t", mapOf("job_id" to "j1"))))
+            val waiter = CompletableFuture.supplyAsync { wakeCursor.poll(0L, 5.0, "attention", true) }
+            Thread.sleep(20)
+            wakeCursor.publish("self_rescue", 2L, mapOf("job_id" to "j1", "note" to "routine"))
+            assertFalse(waiter.isDone, "Routine self_rescue without decision flag must not wake attention poll")
+            wakeCursor.publish("self_rescue", 3L, mapOf("job_id" to "j1", flag to true, "note" to "need_help"))
+            val woken = waiter.get(2, TimeUnit.SECONDS)
+            assertEquals(2L, woken.cursor())
+            assertEquals(2, woken.events().size)
+            assertEquals("need_help", woken.events().last()["note"])
+            assertTrue(EventCursor.isAttentionEvent(EventCursor.EventItem(3L, "self_rescue", 3L, "t", mapOf(flag to true))))
+        }
+    }
 }

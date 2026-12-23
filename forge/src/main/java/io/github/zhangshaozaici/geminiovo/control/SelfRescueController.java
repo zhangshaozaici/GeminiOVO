@@ -24,6 +24,7 @@ import net.minecraft.world.level.block.state.BlockState;
 
 import javax.annotation.Nullable;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -61,10 +62,24 @@ public final class SelfRescueController {
         double hostileDetectRadius,
         int recentDamageWindowTicks,
         int eatCooldownTicks,
-        int retreatBurstTicks
+        int retreatBurstTicks,
+        int safeRecoveryTicksRequired
     ) {
+        public RescuePolicy(
+            float lowHealthEatThreshold,
+            int lowFoodEatThreshold,
+            int lowAirSwimThreshold,
+            double hostileDetectRadius,
+            int recentDamageWindowTicks,
+            int eatCooldownTicks,
+            int retreatBurstTicks
+        ) {
+            this(lowHealthEatThreshold, lowFoodEatThreshold, lowAirSwimThreshold,
+                hostileDetectRadius, recentDamageWindowTicks, eatCooldownTicks, retreatBurstTicks, 2);
+        }
+
         public static RescuePolicy defaults() {
-            return new RescuePolicy(14.0F, 12, 150, 6.0, 60, 40, 30);
+            return new RescuePolicy(14.0F, 12, 150, 6.0, 60, 40, 30, 2);
         }
     }
 
@@ -84,8 +99,32 @@ public final class SelfRescueController {
         boolean inFireBlock,
         boolean hasRecentHostileDamage,
         boolean hasNearbyHostile,
-        boolean isCurrentlyEating
-    ) {}
+        boolean isCurrentlyEating,
+        boolean inWall
+    ) {
+        public HazardSnapshot(
+            boolean stopped,
+            boolean alive,
+            float health,
+            float maxHealth,
+            int foodLevel,
+            boolean canEat,
+            boolean hasEdibleInInventory,
+            boolean inWater,
+            int airSupply,
+            int maxAirSupply,
+            boolean inLava,
+            boolean onFire,
+            boolean inFireBlock,
+            boolean hasRecentHostileDamage,
+            boolean hasNearbyHostile,
+            boolean isCurrentlyEating
+        ) {
+            this(stopped, alive, health, maxHealth, foodLevel, canEat, hasEdibleInInventory,
+                inWater, airSupply, maxAirSupply, inLava, onFire, inFireBlock,
+                hasRecentHostileDamage, hasNearbyHostile, isCurrentlyEating, false);
+        }
+    }
 
     public record RescueDecision(
         RescueKind kind,
@@ -146,6 +185,13 @@ public final class SelfRescueController {
     private int savedHotbarBeforeEat = -1;
     private long lastHurtTick = Long.MIN_VALUE / 2;
     @Nullable private BlockPosDto lastThreatPos = null;
+    private long lastEnvHurtTick = Long.MIN_VALUE / 2;
+    @Nullable private String lastEnvSource = null;
+    private long inWallHurtTick = Long.MIN_VALUE / 2;
+    private int consecutiveInWallTicks = 0;
+    private int consecutiveSafeTicks = 0;
+    private boolean trappedHazardNeedsDecision = false;
+    @Nullable private BlockPosDto lastRetreatTarget = null;
     private long lastEatAttemptTick = Long.MIN_VALUE / 2;
     private long retreatUntilTick = -1L;
 
@@ -200,13 +246,86 @@ public final class SelfRescueController {
         return activeKind != RescueKind.NONE && activeKind != RescueKind.YIELDED_STOPPED;
     }
 
+    @Nullable
+    public BlockPosDto getLastThreatPos() {
+        return lastThreatPos;
+    }
+
+    public long getLastEnvHurtTick() {
+        return lastEnvHurtTick;
+    }
+
+    public boolean needsDecisionForTrappedHazard() {
+        return trappedHazardNeedsDecision;
+    }
+
+    public boolean isInImmediateDanger(ServerLevel level, CompanionPlayer companion) {
+        if (level == null || companion == null || !companion.isAlive() || companion.isRemoved()) {
+            return false;
+        }
+        BlockPos feet = companion.blockPosition();
+        BlockState feetState = level.hasChunkAt(feet) ? level.getBlockState(feet) : null;
+        boolean inLava = companion.isInLava() || (feetState != null && feetState.getFluidState().is(FluidTags.LAVA));
+        boolean inFireBlock = feetState != null && TerrainSnapshot.isHazardBlock(feetState)
+            && !feetState.getFluidState().is(FluidTags.LAVA);
+        boolean inWater = companion.isInWater() || companion.isEyeInFluid(FluidTags.WATER);
+        if (inLava || inFireBlock || companion.isInWall()) {
+            return true;
+        }
+        if (inWater && companion.getAirSupply() <= policy.lowAirSwimThreshold()) {
+            return true;
+        }
+        if (companion.isOnFire() && !inWater) {
+            return true;
+        }
+        if (lastThreatPos != null) {
+            return true;
+        }
+        return companion.getHealth() <= policy.lowHealthEatThreshold()
+            && findNearestHostile(level, companion, policy.hostileDetectRadius()) != null;
+    }
+
+    public static boolean isRetreatKind(@Nullable RescueKind kind) {
+        return kind == RescueKind.RETREAT_HAZARD
+            || kind == RescueKind.RETREAT_HOSTILE
+            || kind == RescueKind.SWIM_UP;
+    }
+
+    public static boolean shouldHoldRecovery(
+        @Nullable RescueKind currentActiveKind,
+        boolean evaluatedSafe,
+        int consecutiveSafeTicksAfterInc,
+        int requiredSafeTicks
+    ) {
+        if (!evaluatedSafe || !isRetreatKind(currentActiveKind)) {
+            return false;
+        }
+        return consecutiveSafeTicksAfterInc < Math.max(1, requiredSafeTicks);
+    }
+
     /**
      * Records a damage event from ServerRuntime.onCompanionHurt so hostile/hazard retreats trigger promptly.
+     * Non-hostile environmental damage never clears a prior hostile threat.
      */
     public void recordCompanionHurt(long currentTick, @Nullable BlockPosDto threatPos, boolean hostileSource) {
-        if (!hostileSource || threatPos == null) {
-            clearThreat();
-        } else {
+        recordCompanionHurt(currentTick, threatPos, hostileSource, hostileSource ? null : "environment");
+    }
+
+    public void recordCompanionHurt(
+        long currentTick,
+        @Nullable BlockPosDto threatPos,
+        boolean hostileSource,
+        @Nullable String envSource
+    ) {
+        if (!hostileSource) {
+            this.lastEnvHurtTick = currentTick;
+            this.lastEnvSource = envSource;
+            if (envSource != null && envSource.toLowerCase(Locale.ROOT).contains("inwall")) {
+                this.inWallHurtTick = currentTick;
+            }
+            return;
+        }
+        if (threatPos != null) {
             this.lastHurtTick = currentTick;
             this.lastThreatPos = threatPos;
             this.retreatUntilTick = Math.max(this.retreatUntilTick, currentTick + policy.retreatBurstTicks());
@@ -239,6 +358,9 @@ public final class SelfRescueController {
         }
         if (snap.inLava() || snap.inFireBlock()) {
             return new RescueDecision(RescueKind.RETREAT_HAZARD, true, "Retreating from lava/fire block");
+        }
+        if (snap.inWall()) {
+            return new RescueDecision(RescueKind.RETREAT_HAZARD, true, "Escaping wall suffocation");
         }
         if (snap.inWater() && snap.airSupply() <= policy.lowAirSwimThreshold()) {
             return new RescueDecision(RescueKind.SWIM_UP, true, "Swimming up to recover air supply");
@@ -297,6 +419,8 @@ public final class SelfRescueController {
         boolean hadEating = this.rescueStartedEating;
         this.rescueControlsMovement = false;
         this.activeKind = RescueKind.NONE;
+        this.consecutiveSafeTicks = 0;
+        this.lastRetreatTarget = null;
         if (companion != null) {
             if (hadEating && companion.isUsingItem()) {
                 companion.clearSustainedItemUse();
@@ -385,19 +509,44 @@ public final class SelfRescueController {
         @Nullable RescueClearContext clearContext,
         long currentTick
     ) {
+        return tick(
+            level, companion, accessPolicy, isOwnerStopped, inFlightMenuClick,
+            suppressDefensiveEat, inCombat, false, clearContext, currentTick
+        );
+    }
+
+    public RescueResult tick(
+        ServerLevel level,
+        CompanionPlayer companion,
+        AccessPolicy accessPolicy,
+        boolean isOwnerStopped,
+        boolean inFlightMenuClick,
+        boolean suppressDefensiveEat,
+        boolean inCombat,
+        boolean blockHandWrites,
+        @Nullable RescueClearContext clearContext,
+        long currentTick
+    ) {
         if (isOwnerStopped) {
+            this.consecutiveInWallTicks = 0;
+            this.trappedHazardNeedsDecision = false;
             cancelActiveRescue(companion);
             this.activeKind = RescueKind.YIELDED_STOPPED;
             return new RescueResult(RescueKind.YIELDED_STOPPED, false, "Yielded immediately to owner stop lock", null);
         }
         if (companion == null || !companion.isAlive() || companion.isRemoved()) {
+            this.consecutiveInWallTicks = 0;
+            this.trappedHazardNeedsDecision = false;
             cancelActiveRescue(companion);
             return new RescueResult(RescueKind.NONE, false, "Companion not alive", null);
         }
         if (inFlightMenuClick) {
+            this.trappedHazardNeedsDecision = isInImmediateDanger(level, companion);
             return new RescueResult(RescueKind.NONE, false, "Deferred self-rescue: in-flight menu click", null);
         }
-        if (suppressDefensiveEat && this.activeKind == RescueKind.EAT_FOOD) {
+        boolean effectiveSuppressEat = suppressDefensiveEat || blockHandWrites;
+        RescueClearContext effectiveClearContext = blockHandWrites ? RescueClearContext.DISALLOWED : clearContext;
+        if (suppressDefensiveEat && !blockHandWrites && this.activeKind == RescueKind.EAT_FOOD) {
             cancelActiveRescue(companion);
         }
 
@@ -407,6 +556,12 @@ public final class SelfRescueController {
         boolean inFireBlock = feetState != null && TerrainSnapshot.isHazardBlock(feetState)
             && !feetState.getFluidState().is(FluidTags.LAVA);
         boolean inWater = companion.isInWater() || companion.isEyeInFluid(FluidTags.WATER);
+        if (companion.isInWall()) {
+            consecutiveInWallTicks++;
+        } else {
+            consecutiveInWallTicks = 0;
+        }
+        boolean suffocating = consecutiveInWallTicks >= 2 || (currentTick - inWallHurtTick <= 20L);
 
         if (currentTick - lastHurtTick > policy.recentDamageWindowTicks() && currentTick >= retreatUntilTick) {
             clearThreat();
@@ -439,28 +594,50 @@ public final class SelfRescueController {
             inFireBlock,
             recentHostileDamage,
             nearbyHostile != null,
-            rescueStartedEating && companion.isUsingItem()
+            rescueStartedEating && companion.isUsingItem(),
+            suffocating
         );
 
-        RescueDecision decision = evaluate(snap, policy, suppressDefensiveEat, inCombat);
+        RescueDecision decision = evaluate(snap, policy, effectiveSuppressEat, inCombat);
         if (decision.kind() == RescueKind.NONE) {
+            if (isRetreatKind(this.activeKind)) {
+                consecutiveSafeTicks++;
+                if (shouldHoldRecovery(this.activeKind, true, consecutiveSafeTicks, policy.safeRecoveryTicksRequired())) {
+                    return new RescueResult(
+                        this.activeKind, true,
+                        "Holding rescue recovery (" + consecutiveSafeTicks + "/" + Math.max(1, policy.safeRecoveryTicksRequired()) + ")",
+                        lastRetreatTarget,
+                        new Motion(0.0, 0.0, false, false, false, false, false, false, companion.getYRot(), companion.getXRot())
+                    );
+                }
+            }
+            this.trappedHazardNeedsDecision = false;
             cancelActiveRescue(companion);
             return new RescueResult(
                 RescueKind.NONE, false,
-                suppressDefensiveEat ? "Deferred defensive eat: explicit eat plan active" : "",
+                effectiveSuppressEat ? "Deferred defensive eat: explicit eat plan active" : "",
                 null
             );
         }
+        this.consecutiveSafeTicks = 0;
 
         return switch (decision.kind()) {
-            case SWIM_UP -> executeSwimUp(level, companion, decision.reason());
-            case RETREAT_HAZARD, RETREAT_HOSTILE -> executeRetreat(level, companion, accessPolicy, threatPos, decision.kind(), decision.reason(), clearContext);
-            case EAT_FOOD -> executeDefensiveEat(level, companion, isOwnerStopped, currentTick, decision.reason());
+            case SWIM_UP -> {
+                this.trappedHazardNeedsDecision = false;
+                yield executeSwimUp(level, companion, decision.reason());
+            }
+            case RETREAT_HAZARD, RETREAT_HOSTILE -> executeRetreat(level, companion, accessPolicy, threatPos, decision.kind(), decision.reason(), effectiveClearContext);
+            case EAT_FOOD -> {
+                this.trappedHazardNeedsDecision = false;
+                yield executeDefensiveEat(level, companion, isOwnerStopped, currentTick, decision.reason());
+            }
             case YIELDED_STOPPED -> {
+                this.trappedHazardNeedsDecision = false;
                 cancelActiveRescue(companion);
                 yield new RescueResult(RescueKind.YIELDED_STOPPED, false, decision.reason(), null);
             }
             case NONE -> {
+                this.trappedHazardNeedsDecision = false;
                 cancelActiveRescue(companion);
                 yield new RescueResult(RescueKind.NONE, false, "", null);
             }
@@ -540,6 +717,7 @@ public final class SelfRescueController {
                         this.rescueControlsMovement = false;
                     }
                     this.activeKind = kind;
+                    this.trappedHazardNeedsDecision = false;
                     return new RescueResult(
                         kind, true, reason + " (clearing escape block at " + clearIntent.pos().key() + ")",
                         null, null, clearIntent
@@ -547,8 +725,11 @@ public final class SelfRescueController {
                 }
             }
             cancelActiveRescue(companion);
+            this.trappedHazardNeedsDecision = true;
             return noRetreatResult(kind, reason);
         }
+        this.trappedHazardNeedsDecision = false;
+        this.lastRetreatTarget = target;
         boolean wasRescueEating = this.rescueStartedEating;
         if (companion.isUsingItem()) {
             companion.clearSustainedItemUse();
@@ -746,18 +927,19 @@ public final class SelfRescueController {
         BlockPosDto threatPos
     ) {
         BlockPos origin = companion.blockPosition();
+        boolean preferWaterToExtinguish = companion.isOnFire() || companion.isInLava();
         int[][] dirs = {
             {1, 0}, {-1, 0}, {0, 1}, {0, -1},
             {1, 1}, {-1, 1}, {1, -1}, {-1, -1}
         };
-        List<RetreatCandidate> candidates = new java.util.ArrayList<>();
+        BlockPosDto bestPos = null;
+        double bestScore = Double.NEGATIVE_INFINITY;
         for (int radius = 2; radius <= 4; radius++) {
             for (int[] dir : dirs) {
                 for (int dy : new int[]{0, 1, -1}) {
                     BlockPos cand = origin.offset(dir[0] * radius, dy, dir[1] * radius);
                     boolean loaded = level.hasChunkAt(cand) && level.hasChunkAt(cand.below()) && level.hasChunkAt(cand.above());
                     if (!loaded) {
-                        candidates.add(new RetreatCandidate(BlockPosDto.from(cand), false, false, false, 0.0));
                         continue;
                     }
                     BlockState below = level.getBlockState(cand.below());
@@ -766,12 +948,24 @@ public final class SelfRescueController {
                     boolean belowSolid = !below.getCollisionShape(level, cand.below()).isEmpty();
                     boolean feetPassable = feet.getCollisionShape(level, cand).isEmpty();
                     boolean headPassable = head.getCollisionShape(level, cand.above()).isEmpty();
+                    boolean feetWater = feet.getFluidState().is(FluidTags.WATER);
+                    boolean belowWater = below.getFluidState().is(FluidTags.WATER);
                     boolean safe = EntityAndSurvivalInteractions.isSafeLandingClearance(
                         belowSolid, TerrainSnapshot.isHazardBlock(below),
                         feetPassable, TerrainSnapshot.isHazardBlock(feet),
                         headPassable, TerrainSnapshot.isHazardBlock(head)
                     );
-                    if (safe && !companion.isInWater() && !companion.isInLava()) {
+                    boolean isSafeWater = false;
+                    if (!safe && preferWaterToExtinguish) {
+                        isSafeWater = EntityAndSurvivalInteractions.isSafeBoatWaterLanding(
+                            TerrainSnapshot.isHazardBlock(below),
+                            feetWater, belowWater,
+                            feetPassable, TerrainSnapshot.isHazardBlock(feet),
+                            headPassable, TerrainSnapshot.isHazardBlock(head)
+                        );
+                        safe = isSafeWater;
+                    }
+                    if (safe && !isSafeWater && !companion.isInWater() && !companion.isInLava()) {
                         safe = safeRetreatPath(level, companion, cand);
                     }
                     if (safe) {
@@ -788,19 +982,47 @@ public final class SelfRescueController {
                             safe = false;
                         }
                     }
-                    // Self-rescue never breaks or modifies blocks; keep protected-block flag false since we only walk.
+                    if (!safe) {
+                        continue;
+                    }
                     double dx = cand.getX() - threatPos.x();
                     double dz = cand.getZ() - threatPos.z();
-                    double distSq = dx * dx + dz * dz;
-                    if (safe && accessPolicy != null && accessPolicy.isBlockProtectedForModify(level, BlockPosDto.from(cand))) {
-                        // Prefer cells outside protected zones when equal/safe alternatives exist.
-                        distSq *= 0.9;
+                    double score = dx * dx + dz * dz;
+                    if (isSafeWater || (preferWaterToExtinguish && feetWater)) {
+                        score += 50.0;
                     }
-                    candidates.add(new RetreatCandidate(BlockPosDto.from(cand), true, safe, false, distSq));
+                    if (isAdjacentToFireOrLava(level, cand) || isAdjacentToFireOrLava(level, cand.above())) {
+                        score -= 100.0;
+                    }
+                    BlockPos above2 = cand.above(2);
+                    if (level.hasChunkAt(above2) && TerrainSnapshot.isHazardBlock(level.getBlockState(above2))) {
+                        score -= 50.0;
+                    }
+                    if (accessPolicy != null && accessPolicy.isBlockProtectedForModify(level, BlockPosDto.from(cand))) {
+                        // Prefer cells outside protected zones when equal/safe alternatives exist.
+                        score *= 0.9;
+                    }
+                    if (bestPos == null || score > bestScore) {
+                        bestPos = BlockPosDto.from(cand);
+                        bestScore = score;
+                    }
                 }
             }
         }
-        return chooseBestRetreatCandidate(candidates);
+        return bestPos;
+    }
+
+    private static boolean isAdjacentToFireOrLava(ServerLevel level, BlockPos pos) {
+        for (Direction d : new Direction[]{Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST}) {
+            BlockPos adj = pos.relative(d);
+            if (!level.hasChunkAt(adj)) {
+                continue;
+            }
+            if (TerrainSnapshot.isHazardBlock(level.getBlockState(adj))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean safeRetreatPath(ServerLevel level, CompanionPlayer companion, BlockPos target) {
