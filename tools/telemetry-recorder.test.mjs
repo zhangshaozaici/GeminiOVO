@@ -658,3 +658,28 @@ test("server-separated recorder_mcp_calls never double-subtracts and late delive
   assert.equal(lastReceipt.receipt.operations[0].late_evidence_applied, true);
 });
 
+
+test("a dedicated per-world usage export meters the host without copying prompts or recycling stale turns", async t => {
+  for (const stale of [false, true]) {
+    const dir = workspace(t);
+    const endpoint = path.join(dir, "runtime-endpoint.json");
+    const url = await createSimpleMcpServer(t).listen();
+    fs.writeFileSync(endpoint, JSON.stringify({ url, token: privateText, instance_id: "sample", world_id: "local" }));
+    const usage = path.join(dir, "usage.json");
+    const { done } = start(t, dir, "--usage", usage, "--overlap", "inclusive");
+    await until(() => read(dir, "recorder.log").includes("first_sample"), "missing first sample");
+    fs.writeFileSync(usage, JSON.stringify([{ timestamp_ms: stale ? 1 : Date.now(),
+      input_tokens: 100, cache_read_tokens: 60, output_tokens: 12, cost_usd: 0.03, prompt: privateText }]));
+    fs.unlinkSync(endpoint);
+    assert.equal((await done).code, 0);
+    const text = read(dir, fs.readdirSync(dir).find(f => f.endsWith(".summary.json")));
+    assert.ok(!text.includes(privateText));
+    const summary = JSON.parse(text);
+    assert.equal(summary.token_input, stale ? "unmeasured" : 100);
+    assert.equal(summary.cache_read_tokens, stale ? "unmeasured" : 60);
+    assert.equal(summary.token_output, stale ? "unmeasured" : 12);
+    assert.equal(summary.host_cost_usd, stale ? "unmeasured" : 0.03);
+    assert.equal(summary.unavailable_metrics.includes("token_input"), stale);
+    assert.equal(summary.host_metering, stale ? "outside_session" : "measured");
+  }
+});

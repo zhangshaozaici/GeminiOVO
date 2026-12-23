@@ -18,6 +18,7 @@ function parseArgs(argv) {
   const opts = {
     outDir: process.env.GEMINI_OVO_TELEMETRY_DIR?.trim() || path.join(repoRoot, "logs", "telemetry"),
     intervalMs: 2000,
+    usagePath: null, overlapMode: null,
     waitTimeoutSec: null,
     quiet: false,
     watch: false,
@@ -27,9 +28,12 @@ function parseArgs(argv) {
     if (arg === "--out" && i + 1 < argv.length) opts.outDir = path.resolve(argv[++i]);
     else if (arg === "--interval" && i + 1 < argv.length) opts.intervalMs = Math.max(500, Number(argv[++i]) || 2000);
     else if (arg === "--wait-timeout" && i + 1 < argv.length) opts.waitTimeoutSec = Math.max(0, Number(argv[++i]) || 0);
+    else if (arg === "--usage" && i + 1 < argv.length) opts.usagePath = path.resolve(argv[++i]);
+    else if (arg === "--overlap" && i + 1 < argv.length) opts.overlapMode = argv[++i];
     else if (arg === "--quiet") opts.quiet = true;
     else if (arg === "--watch") opts.watch = true;
   }
+  if (opts.usagePath && opts.watch) throw Error("--usage requires a single world, omit --watch");
   if (opts.waitTimeoutSec === null) {
     const idle = Number(process.env.GEMINI_OVO_TELEMETRY_IDLE_SECONDS);
     opts.waitTimeoutSec = opts.watch ? (Number.isFinite(idle) && idle > 0 ? idle : 1800) : 0;
@@ -38,6 +42,8 @@ function parseArgs(argv) {
 }
 
 const opts = parseArgs(process.argv.slice(2));
+// Keep the standalone recorder portable when host metering has not been requested.
+const alignHostUsageFile = opts.usagePath ? (await import("./host-usage-align.mjs")).alignHostUsageFile : null;
 // Diagnostics contain only local state names and error codes. Never log a URL, token, or RPC body.
 function log(message, error = false) {
   const line = `${new Date().toISOString()} pid=${process.pid} ${message}\n`;
@@ -311,6 +317,24 @@ const TRACKED_NUMERIC_METRICS = [
 ];
 const HOST_UNMEASURED_KEYS = ["token_input", "token_output", "cache_read_tokens", "host_cost_usd"];
 
+// A recorder does not own the model process. Only an explicit, timestamped, single-session export can meter it.
+function readHostUsage(start, end) {
+  if (!opts.usagePath) return { status: "unmeasured" };
+  try {
+    const { host_usage: usage } = alignHostUsageFile({ usagePath: opts.usagePath, overlapMode: opts.overlapMode });
+    if (!usage.turns_count || usage.overlap_conflict || usage.rejected_records_count ||
+        new Set(usage.turns.map(t => t.turn_index)).size !== usage.turns_count) return { status: "invalid_export" };
+    for (const turn of usage.turns) {
+      const ms = turn.timestamp_ms ?? Date.parse(turn.timestamp);
+      if (!Number.isFinite(ms) || ms < start.getTime() || ms > end.getTime()) return { status: "outside_session" };
+    }
+    return { status: Number.isFinite(usage.totals.total_tokens) ? "measured" : "incomplete",
+      totals: usage.totals, turns: usage.turns_count };
+  } catch {
+    return { status: "invalid_export" };
+  }
+}
+
 function createRecording(ep) {
   const start = new Date();
   const base = formatStamp(start) + "_" + crypto.randomBytes(4).toString("hex");
@@ -525,10 +549,12 @@ function createRecording(ep) {
     }
     const totalDelivered = eventPolls === 0 ? null : (missingDelivered ? null : delivered);
     const totalDeficit = eventPolls === 0 ? null : (missingDeficit ? null : deficit);
-    const tokenInput = latest.token_input ?? "unmeasured";
-    const tokenOutput = latest.token_output ?? "unmeasured";
-    const cacheReadTokens = latest.cache_read_tokens ?? "unmeasured";
-    const hostCostUsd = latest.host_cost_usd ?? "unmeasured";
+    const host = readHostUsage(start, end);
+    if (opts.usagePath && host.status !== "measured") log("host_usage " + host.status, true);
+    const tokenInput = host.totals?.total_input_tokens ?? latest.token_input ?? "unmeasured";
+    const tokenOutput = host.totals?.output_tokens ?? latest.token_output ?? "unmeasured";
+    const cacheReadTokens = host.totals?.cache_read_tokens ?? latest.cache_read_tokens ?? "unmeasured";
+    const hostCostUsd = host.totals?.cost_usd ?? latest.host_cost_usd ?? "unmeasured";
     const unavailable = new Set();
     if (metricsSamples === 0) unavailable.add("metrics");
     for (const key of TRACKED_NUMERIC_METRICS) {
@@ -569,6 +595,7 @@ function createRecording(ep) {
       agent_mcp_roundtrips_est: latest.agent_mcp_roundtrips_est ?? null,
       mcp_roundtrip_source: latest.mcp_roundtrip_source ?? "unavailable",
       model_wakeups: latest.model_wakeups ?? null,
+      host_metering: host.status, host_turns: host.turns ?? "unmeasured",
       token_input: tokenInput, token_output: tokenOutput,
       cache_read_tokens: cacheReadTokens, host_cost_usd: hostCostUsd,
       ndjson_file: path.basename(ndjson),
