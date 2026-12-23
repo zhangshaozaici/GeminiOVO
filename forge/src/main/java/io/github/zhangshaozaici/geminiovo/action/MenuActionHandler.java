@@ -467,7 +467,10 @@ final class MenuActionHandler {
                 yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                     "Menu closed or replaced after click; reacquire baseline (" + clickRes.detail() + ")", opId));
             }
-            case WAITING_DELAYED_RESULT -> new TickOutcome(StepExecutionStatus.IN_PROGRESS, clickRes.detail());
+            case WAITING_DELAYED_RESULT -> {
+                exec.stepState.actionIssued = true;
+                yield new TickOutcome(StepExecutionStatus.IN_PROGRESS, clickRes.detail());
+            }
             case NO_EXPECTED_CHANGE -> {
                 String opId = exec.recordOp("menu_click", EffectsState.NONE, 1, 0, clickRes.detail(), currentTick);
                 yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, clickRes.detail(), opId));

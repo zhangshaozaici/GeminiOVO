@@ -97,6 +97,7 @@ public final class ActionControl {
         public List<String> blockingOps = List.of();
         @Nullable public String nextAction = null;
         @Nullable public HarvestLoopPlanner.HarvestSummary lastHarvestSummary = null;
+        @Nullable private ActionExecutor.SuspendedStep suspendedStep;
 
         public QueueStatusSummary queueStatusSummary() {
             if (queuedReason == null && blockingOps.isEmpty() && nextAction == null) {
@@ -862,24 +863,12 @@ public final class ActionControl {
             if (isPreempt) {
                 JobEntry prev = activeJobId != null ? jobsById.get(activeJobId) : null;
                 if (prev != null && !prev.state.getStatus().isSettled()) {
-                    if (isActiveStepUnsafeToPreempt(prev)
-                        || (companion != null && companion.containerMenu != null && !companion.containerMenu.getCarried().isEmpty())) {
+                    if (!canYield(companion)) {
                         preemptedJobIds.addFirst(jobId);
-                        updateQueueState(entry, QUEUED_REASON_DEFERRED_PREEMPT, NEXT_ACTION_WAIT_TURN, true);
+                        updateQueueState(entry, QUEUED_REASON_DEFERRED_PREEMPT, NEXT_ACTION_WAIT_TURN);
                         outcomeMessage = "deferred_preempt_write_in_flight";
                     } else {
-                        cleanupStepTransition(TransitionKind.YIELD, companion);
-                        executor.closeOpenContainer(companion);
-                        prev.state = prev.state.recordDecision(
-                            JobStatus.QUEUED, null, "Yielded for preempting job " + jobId,
-                            prev.state.getStepIndex(), prev.state.getCompletedSteps(),
-                            prev.state.getExecutedActionCount(), prev.state.getTicksElapsed(),
-                            false, -1L, prev.state.getSteps(), prev.state.getLoopIterations(), "yield_preempt"
-                        );
-                        syncDedup(prev);
-                        preemptedJobIds.addFirst(prev.jobId);
-                        updateQueueState(prev, QUEUED_REASON_BUSY, NEXT_ACTION_WAIT_TURN, true);
-                        activateJob(jobId, null);
+                        yieldTo(prev, entry, companion);
                         outcomeMessage = "preempted";
                     }
                 } else {
@@ -891,7 +880,7 @@ public final class ActionControl {
                 outcomeMessage = "accepted";
             } else {
                 queuedJobIds.addLast(jobId);
-                updateQueueState(entry, QUEUED_REASON_BUSY, NEXT_ACTION_WAIT_TURN, true);
+                updateQueueState(entry, QUEUED_REASON_BUSY, NEXT_ACTION_WAIT_TURN);
                 outcomeMessage = "accepted";
             }
 
@@ -904,12 +893,20 @@ public final class ActionControl {
 
     private void activateJob(String jobId, @Nullable CompanionPlayer clearCompanion) {
         activeJobId = jobId;
+        JobEntry activated = jobsById.get(jobId);
+        activated.queuedReason = null;
+        activated.nextAction = null;
+        activated.blockingOps = List.of();
         lastExecStatus = StepExecutionStatus.IDLE;
         lastExecDetail = "";
         lastExecOpId = null;
         executor.invalidatePreparedLookahead();
         if (clearCompanion != null) {
             executor.clearStep(clearCompanion);
+        }
+        if (activated.suspendedStep != null) {
+            executor.resumeAfterPreemption(jobId, activated.suspendedStep);
+            activated.suspendedStep = null;
         }
     }
 
@@ -1218,20 +1215,35 @@ public final class ActionControl {
         return changed;
     }
 
-    private boolean isActiveStepUnsafeToPreempt(JobEntry prev) {
-        if (executor.hasInFlightWriteStep()) {
-            return true;
-        }
-        if (!prev.state.getStepStarted()) {
-            return false;
-        }
-        int idx = prev.state.getStepIndex();
-        if (idx < 0 || idx >= prev.state.getSteps().size()) {
-            return false;
-        }
-        String type = prev.state.getSteps().get(idx).type();
-        ActionRegistry.ActionSpec spec = ActionRegistry.get(type);
-        return spec != null && spec.unsafeToPreempt();
+    private boolean canYield(@Nullable CompanionPlayer companion) {
+        // A finished executor may still have a result waiting for the planner on the next tick.
+        return (lastExecStatus == StepExecutionStatus.IDLE || lastExecStatus == StepExecutionStatus.IN_PROGRESS)
+            && !executor.hasAtomicMenuOrCursorWrite(companion) && !executor.hasInFlightWriteStep();
+    }
+
+    private void yieldTo(JobEntry prev, JobEntry next, @Nullable CompanionPlayer companion) {
+        prev.suspendedStep = executor.suspendForPreemption(companion);
+        prev.state = prev.state.recordDecision(
+            JobStatus.QUEUED, null, "Yielded for preempting job " + next.jobId,
+            prev.state.getStepIndex(), prev.state.getCompletedSteps(),
+            prev.state.getExecutedActionCount(), prev.state.getTicksElapsed(),
+            prev.state.getStepStarted(), prev.state.getStepStartTick(),
+            prev.state.getSteps(), prev.state.getLoopIterations(), "yield_preempt"
+        );
+        preemptedJobIds.addFirst(prev.jobId);
+        updateQueueState(prev, QUEUED_REASON_BUSY, NEXT_ACTION_WAIT_TURN);
+        syncDedup(prev);
+        activateJob(next.jobId, null);
+        syncDedup(next);
+    }
+
+    private boolean yieldIfRequested(JobEntry entry, @Nullable CompanionPlayer companion) {
+        if (stopped || preemptedJobIds.isEmpty()) return false;
+        JobEntry next = jobsById.get(preemptedJobIds.getFirst());
+        if (next == null || !QUEUED_REASON_DEFERRED_PREEMPT.equals(next.queuedReason) || !canYield(companion)) return false;
+        preemptedJobIds.removeFirst();
+        yieldTo(entry, next, companion);
+        return true;
     }
 
     private boolean promoteNextEligibleJob() {
@@ -1252,7 +1264,6 @@ public final class ActionControl {
             next.settledAtMs = -1L;
             activateJob(nextId, null);
             syncDedup(next);
-            updateQueueState(next, null, null, true);
             return true;
         }
         return false;
@@ -1429,6 +1440,7 @@ public final class ActionControl {
                     }
                     break;
                 } else if (decision instanceof PlanDecision.WaitTick wt) {
+                    if (yieldIfRequested(entry, companion)) break;
                     if ("wait_started".equals(wt.getReason()) && companion != null) {
                         companion.releaseAutonomousMovement();
                     }
@@ -1565,26 +1577,25 @@ public final class ActionControl {
     }
 
     private void clearJobVolatileState(JobEntry entry) {
+        entry.suspendedStep = null;
         entry.confirmedStepOutputs.clear();
         entry.queuedReason = null;
         entry.blockingOps = List.of();
         entry.nextAction = null;
     }
 
-    private void updateQueueState(JobEntry entry, @Nullable String reason, @Nullable String nextAction, boolean emitEvent) {
-        String prevReason = entry.queuedReason;
-        String normReason = (reason == null || reason.isBlank()) ? null : reason;
-        String normNextAction = normReason == null ? null : nextAction;
-        entry.queuedReason = normReason;
+    private void updateQueueState(JobEntry entry, String reason, String nextAction) {
+        if (Objects.equals(entry.queuedReason, reason)) return;
+        entry.queuedReason = Objects.requireNonNull(reason);
         entry.blockingOps = List.of();
-        entry.nextAction = normNextAction;
-        if (!emitEvent || Objects.equals(prevReason, normReason)) return;
+        entry.nextAction = nextAction;
+        publishJobSnapshot(entry);
         Map<String, Object> ev = new LinkedHashMap<>();
         ev.put("job_id", entry.jobId);
         ev.put("status", entry.state.getStatus().wire());
-        ev.put("queued_reason", normReason);
+        ev.put("queued_reason", reason);
         ev.put("blocking_ops", List.of());
-        ev.put("next_action", normNextAction);
+        ev.put("next_action", nextAction);
         eventPublisher.publish("plan_queued", ev);
     }
 

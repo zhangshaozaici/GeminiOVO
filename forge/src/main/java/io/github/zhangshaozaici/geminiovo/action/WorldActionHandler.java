@@ -74,6 +74,15 @@ final class WorldActionHandler {
         this.exec = exec;
     }
 
+    ActionExecutor.SuspendedStep suspend(StepExecutionState state) {
+        return new ActionExecutor.SuspendedStep(state.activeStep, state.stepDispatchedTick, harvestSession, harvestDimId);
+    }
+
+    void resume(ActionExecutor.SuspendedStep saved) {
+        harvestSession = saved.harvest();
+        harvestDimId = saved.dimension();
+    }
+
     void resetState() {
         if (this.harvestSession != null) {
             exec.lastHarvestSummary = this.harvestSession.summary();
