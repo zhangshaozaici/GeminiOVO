@@ -990,7 +990,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("dimension", Map.of("type", "string"));
         observeProps.put("kind", Map.of("type", "string", "enum", List.of("items", "blocks", "recipes", "tags")));
         observeProps.put("query", Map.of("type", "string"));
-        observeProps.put("name", Map.of("type", "string"));
         observeProps.put("mod_id", Map.of("type", "string"));
         observeProps.put("tag", Map.of("type", "string"));
         observeProps.put("detail", Map.of("type", "string", "enum", List.of("summary", "full")));
@@ -1007,7 +1006,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("request_id", Map.of("type", "string")), List.of()),
             toolDef("companion_status", "Read current companion survival state, binding, stop lock, Kotlin engine, and optional runtime metrics.",
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
-            toolDef("observe", "Read-only observation of world, inventory, allowed container, menu, catalog, actions metadata, memory, or recipes. Never loads unloaded chunks.",
+            toolDef("observe", "Observe a small scope. inventory omits slot rules unless include_menu=true or detail=full. actions lists types, query names one action. recipes accepts query/limit/offset for browsing or recipe_id for a single check.",
                 observeProps, List.of("scope")),
             toolDef("plan_submit", "Submit bounded steps once with request_id and explicit budgets. Set wait_s and after to include events, cursor and brief_state.job on completion, interruption or timeout. Check status and delivery, never replay on timeout.",
                 Map.of(
@@ -1364,7 +1363,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 int clampedRadius = Math.max(1, Math.min(rawRadius, 32));
                 yield "center=" + center.key() + "|r=" + clampedRadius;
             }
-            case "inventory" -> "item=" + normExactFilter;
+            case "inventory" -> "item=" + normExactFilter + "|menu=" + includeInventoryMenu(args);
             case "recipes" -> normalizeRecipesQueryKey(args, normExactFilter);
             case "blocks" -> {
                 int rawRadius = args != null && args.has("radius") && !args.get("radius").isJsonNull()
@@ -1417,7 +1416,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 int limit = rawLimit <= 0 ? EnvironmentMemory.DEFAULT_QUERY_LIMIT : Math.min(rawLimit, EnvironmentMemory.MAX_QUERY_LIMIT);
                 yield "dim=" + dimFilter + "|item=" + memItem + "|lim=" + limit + "|memRev=" + memoryRevision;
             }
-            case "actions" -> "q=" + normalizeObserveLower(optString(args, "query"));
+            case "actions" -> "q=" + normalizeObserveLower(optString(args, "query"))
+                + "|summary=" + summarizeActions(args);
             case "all" -> {
                 BlockPosDto targetPos = blockPos != null ? blockPos : openContainerPos;
                 int rawRadius = args != null && args.has("radius") && !args.get("radius").isJsonNull()
@@ -1425,11 +1425,33 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 int clampedRadius = Math.max(1, Math.min(rawRadius, 32));
                 yield "pos=" + (targetPos == null ? "null" : targetPos.key())
                     + "|center=" + center.key() + "|r=" + clampedRadius
-                    + "|item=" + normExactFilter
+                    + "|item=" + normExactFilter + "|menu=" + includeInventoryMenu(args)
                     + "|" + normalizeRecipesQueryKey(args, normExactFilter);
             }
             default -> "unknown:" + scope;
         };
+    }
+
+    static boolean includeInventoryMenu(@Nullable JsonObject args) {
+        return "full".equals(normalizeObserveLower(optString(args, "detail")))
+            || (args != null && args.has("include_menu") && !args.get("include_menu").isJsonNull()
+                && args.get("include_menu").getAsBoolean());
+    }
+
+    static boolean summarizeActions(@Nullable JsonObject args) {
+        String detail = normalizeObserveLower(optString(args, "detail"));
+        return "summary".equals(detail) || (!"full".equals(detail) && normalizeObserveLower(optString(args, "query")).isEmpty());
+    }
+
+    record RecipePageRequest(String query, int offset, int limit) {
+        static RecipePageRequest from(@Nullable JsonObject args) {
+            int limit = args != null && args.has("limit") && !args.get("limit").isJsonNull()
+                ? args.get("limit").getAsInt() : 8;
+            int offset = args != null && args.has("offset") && !args.get("offset").isJsonNull()
+                ? args.get("offset").getAsInt() : 0;
+            return new RecipePageRequest(normalizeObserveLower(optString(args, "query")), Math.max(0, offset),
+                limit <= 0 ? 8 : Math.min(limit, WorldObservation.MAX_CATALOG_LIMIT));
+        }
     }
 
     private static String normalizeRecipesQueryKey(@Nullable JsonObject args, String normExactFilter) {
@@ -1445,7 +1467,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             + "|itag=" + (itemTag == null ? "" : itemTag.trim())
             + "|ptype=" + normalizeObserveLower(preferredType)
             + "|cnt=" + reqCount
-            + "|wsr=" + wsRadius;
+            + "|wsr=" + wsRadius + "|page=" + RecipePageRequest.from(args);
     }
 
     private static String normalizeObserveLower(@Nullable String s) {
@@ -1543,7 +1565,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("dimension", targetDimId);
         out.put("observed_at_tick", serverTickCount);
         out.put("snapshot_version", observationStore.currentVersion());
-        List<ItemView> fullInventorySnapshot = null;
 
         if ("container".equals(scope) || "all".equals(scope)) {
             BlockPosDto targetPos = blockPos != null ? blockPos : actionExecutor.getOpenContainerPos();
@@ -1610,12 +1631,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
 
         if ("inventory".equals(scope) || "all".equals(scope)) {
-            fullInventorySnapshot = CompanionLifecycle.snapshotInventory(comp);
-            List<ItemView> invView = (itemFilter == null || itemFilter.isBlank())
-                ? fullInventorySnapshot
-                : fullInventorySnapshot.stream().filter(it -> itemFilter.equals(it.itemId())).toList();
-            out.put("inventory", itemsToMaps(invView));
-            if (comp != null && !comp.isRemoved()) {
+            out.put("inventory", itemsToMaps(worldObservation.observeInventory(comp, itemFilter)));
+            if (includeInventoryMenu(args) && comp != null && !comp.isRemoved()) {
                 WorldObservation.InventoryMenuView selfMenuView = worldObservation.observeSelfInventoryMenu(
                     comp, evidenceBus, actionExecutor.getMenuSession()
                 );
@@ -1624,62 +1641,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
 
         if ("recipes".equals(scope) || "all".equals(scope)) {
-            List<Map<String, Object>> recs = new ArrayList<>();
-            for (var r : worldObservation.observeRecipes(server, itemFilter)) {
-                recs.add(Map.of(
-                    "recipe_id", r.recipeId(),
-                    "type", r.type(),
-                    "result_item_id", r.resultItemId(),
-                    "result_count", r.resultCount()
-                ));
-            }
-            out.put("recipes", recs);
-
-            String recipeId = optString(args, "recipe_id");
-            String itemTag = optString(args, "item_tag");
-            String preferredType = optString(args, "preferred_type");
-            int reqCount = args.has("requested_count") && !args.get("requested_count").isJsonNull()
-                ? Math.max(1, args.get("requested_count").getAsInt()) : 1;
-            int wsRadius = args.has("workstation_radius") && !args.get("workstation_radius").isJsonNull()
-                ? args.get("workstation_radius").getAsInt() : 8;
-            Map<String, Integer> unreservedInv = null;
-            if (comp != null && !comp.isRemoved()) {
-                List<ItemView> invSnap = fullInventorySnapshot != null
-                    ? fullInventorySnapshot : CompanionLifecycle.snapshotInventory(comp);
-                Map<String, Integer> rawInv = new HashMap<>();
-                for (var iv : invSnap) {
-                    rawInv.merge(iv.itemId(), iv.count(), Integer::sum);
-                }
-                unreservedInv = Map.copyOf(rawInv);
-            }
-            WorldObservation.RecipeQueryResult rq = worldObservation.observeRecipes(
-                targetLevel, comp, recipeId, itemFilter, itemTag, preferredType, reqCount, unreservedInv, wsRadius
-            );
-            List<Map<String, Object>> missingList = new ArrayList<>(rq.missingIngredients().size());
-            for (var mi : rq.missingIngredients()) {
-                Map<String, Object> mm = new LinkedHashMap<>();
-                mm.put("description", mi.description());
-                mm.put("required", mi.required());
-                mm.put("available", mi.available());
-                mm.put("deficit", mi.deficit());
-                mm.put("candidate_item_ids", mi.candidateItemIds());
-                missingList.add(mm);
-            }
-            Map<String, Object> rc = new LinkedHashMap<>();
-            rc.put("recipe_exists", rq.recipeExists());
-            rc.put("recipe_id", rq.recipeId());
-            rc.put("recipe_type", rq.recipeType());
-            rc.put("output_item_id", rq.outputItemId());
-            rc.put("output_count", rq.outputCount());
-            rc.put("batches", rq.batches());
-            rc.put("ingredients_ready", rq.ingredientsReady());
-            rc.put("missing_ingredients", missingList);
-            rc.put("workstation_required", rq.workstationRequired());
-            rc.put("craftable_here", rq.craftableHere());
-            rc.put("nearby_workstation_pos", rq.nearbyWorkstationPos() == null ? null : posToMap(rq.nearbyWorkstationPos()));
-            rc.put("cooking_time", rq.cookingTime());
-            rc.put("experience", rq.experience());
-            out.put("recipe_check", rc);
+            addRecipeObservation(out, args, targetLevel, comp, itemFilter);
         }
 
         if ("blocks".equals(scope)) {
@@ -1862,10 +1824,64 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
 
         if ("actions".equals(scope)) {
-            out.put("actions", ActionRegistry.describeActions(optString(args, "query")));
+            out.put("actions", ActionRegistry.describeActions(optString(args, "query"), summarizeActions(args)));
         }
 
         return out;
+    }
+
+    private void addRecipeObservation(Map<String, Object> out, JsonObject args, ServerLevel targetLevel,
+                                      @Nullable CompanionPlayer comp, @Nullable String itemFilter) {
+        String recipeId = optString(args, "recipe_id");
+        String itemTag = optString(args, "item_tag");
+        boolean exact = recipeId != null && !recipeId.isBlank();
+        boolean tagged = itemTag != null && !itemTag.isBlank();
+        if (!exact && !tagged) {
+            RecipePageRequest page = RecipePageRequest.from(args);
+            var results = worldObservation.recipePage(server, itemFilter, page.query(), page.offset(), page.limit());
+            out.put("recipes", results.entries().stream().map(r -> Map.of(
+                "recipe_id", r.recipeId(), "type", r.type(),
+                "result_item_id", r.resultItemId(), "result_count", r.resultCount()
+            )).toList());
+            out.put("recipes_truncated", results.hasMore());
+            if (results.hasMore()) out.put("next_offset", page.offset() + results.entries().size());
+            if (itemFilter == null || itemFilter.isBlank()) return;
+        }
+
+        // A precise lookup must not also enumerate unrelated definitions or snapshot the inventory twice.
+        String preferredType = optString(args, "preferred_type");
+        int reqCount = args.has("requested_count") && !args.get("requested_count").isJsonNull()
+            ? Math.max(1, args.get("requested_count").getAsInt()) : 1;
+        int wsRadius = args.has("workstation_radius") && !args.get("workstation_radius").isJsonNull()
+            ? args.get("workstation_radius").getAsInt() : 8;
+        WorldObservation.RecipeQueryResult rq = worldObservation.observeRecipes(
+            targetLevel, comp, recipeId, itemFilter, itemTag, preferredType, reqCount, null, wsRadius
+        );
+        List<Map<String, Object>> missingList = new ArrayList<>(rq.missingIngredients().size());
+        for (var mi : rq.missingIngredients()) {
+            Map<String, Object> mm = new LinkedHashMap<>();
+            mm.put("description", mi.description());
+            mm.put("required", mi.required());
+            mm.put("available", mi.available());
+            mm.put("deficit", mi.deficit());
+            mm.put("candidate_item_ids", mi.candidateItemIds());
+            missingList.add(mm);
+        }
+        Map<String, Object> rc = new LinkedHashMap<>();
+        rc.put("recipe_exists", rq.recipeExists());
+        rc.put("recipe_id", rq.recipeId());
+        rc.put("recipe_type", rq.recipeType());
+        rc.put("output_item_id", rq.outputItemId());
+        rc.put("output_count", rq.outputCount());
+        rc.put("batches", rq.batches());
+        rc.put("ingredients_ready", rq.ingredientsReady());
+        rc.put("missing_ingredients", missingList);
+        rc.put("workstation_required", rq.workstationRequired());
+        rc.put("craftable_here", rq.craftableHere());
+        rc.put("nearby_workstation_pos", rq.nearbyWorkstationPos() == null ? null : posToMap(rq.nearbyWorkstationPos()));
+        rc.put("cooking_time", rq.cookingTime());
+        rc.put("experience", rq.experience());
+        out.put("recipe_check", rc);
     }
 
     // Admission and submission stay on the server thread. Only the HTTP caller may block.

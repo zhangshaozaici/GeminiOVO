@@ -422,6 +422,10 @@ public final class ActionRegistry {
     }
 
     public static Map<String, Object> describeActions(@Nullable String query) {
+        return describeActions(query, false);
+    }
+
+    public static Map<String, Object> describeActions(@Nullable String query, boolean summary) {
         String normalized = (query == null || query.isBlank()) ? null : query.trim().toLowerCase(Locale.ROOT);
         List<ActionSpec> selected = new ArrayList<>();
         if (normalized == null) {
@@ -444,6 +448,10 @@ public final class ActionRegistry {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("type", spec.type());
             item.put("category", spec.category());
+            if (summary) {
+                entries.add(item);
+                continue;
+            }
             item.put("description", spec.toolDescription());
             item.put("required_params", meta == null ? List.of() : meta.requiredParams());
             item.put("optional_params", meta == null ? List.of() : meta.optionalParams());
