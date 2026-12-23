@@ -303,7 +303,13 @@ function range() {
 const receiptCounts = ["taken_count", "put_count", "dropped_count", "delivered_count",
   "pending_unknown_count", "deficit_count"];
 const settlementEvents = new Set(["plan_completed", "plan_blocked", "plan_paused",
-  "plan_stopped", "plan_failed", "delivery_updated", "late_evidence"]);
+  "plan_stopped", "plan_failed", "plan_invalidated", "delivery_updated", "late_evidence"]);
+const TRACKED_NUMERIC_METRICS = [
+  "tick_median_ms", "tick_p95_ms", "max_main_thread_stall_ms", "stop_latency_ms",
+  "memory_used_mb", "loaded_chunks_count", "physics_advance_count",
+  "model_wakeups", "mcp_roundtrips", "recorder_mcp_calls",
+];
+const HOST_UNMEASURED_KEYS = ["token_input", "token_output", "cache_read_tokens", "host_cost_usd"];
 
 function createRecording(ep) {
   const start = new Date();
@@ -317,7 +323,9 @@ function createRecording(ep) {
   const events = Object.create(null), rescues = Object.create(null);
   const jobs = new Map(), pending = new Map(), aliases = new Map();
   const median = range(), p95 = range(), stall = range(), stopLatency = range(), mem = range(), chunks = range();
-  let cursor = 0, ownCalls = 0, metricsSamples = 0, briefChanges = 0, resyncCount = 0, missingReceipts = 0;
+  const sawMetrics = new Set();
+  let cursor = 0, ownCalls = 0, metricsSamples = 0, eventPolls = 0, briefChanges = 0;
+  let resyncCount = 0, missingReceipts = 0, disconnects = 0, missingReceiptField = false;
   let lastBrief = "", latest = {};
   function alias(job) {
     if (!job) return null;
@@ -329,6 +337,7 @@ function createRecording(ep) {
 
   function recordEvents(payload) {
     if (!Array.isArray(payload.events) || !Number.isSafeInteger(payload.cursor)) throw fault("invalid_events");
+    eventPolls++;
     if (payload.resync_required) {
       resyncCount++;
       write("resync_required", { previous_cursor: cursor, ...numbers(payload, ["earliest_seq", "cursor"]) });
@@ -345,9 +354,13 @@ function createRecording(ep) {
       increment(events, type);
       if (type === "self_rescue") {
         event.kind = label(ev.kind);
+        if (ev.requires_decision === true || ev.decision_required === true) event.requires_decision = true;
         increment(rescues, event.kind);
       }
-      if (type === "plan_stopped") stopLatency.add(ev.stop_latency_ms);
+      if (type === "plan_stopped" && Number.isFinite(ev.stop_latency_ms)) {
+        stopLatency.add(ev.stop_latency_ms);
+        sawMetrics.add("stop_latency_ms");
+      }
       if (ev.status) event.status = label(ev.status);
       if (ev.pause_reason) event.pause_reason = label(ev.pause_reason);
       write("event", { event });
@@ -367,7 +380,10 @@ function createRecording(ep) {
 
   function recordReceipt(id, trigger, response) {
     const job = response.job ?? response;
-    const receipt = job.receipt ?? {};
+    const hasReceipt = Boolean(job.receipt && typeof job.receipt === "object" && !Array.isArray(job.receipt));
+    const receipt = hasReceipt ? job.receipt : null;
+    const hasOps = Boolean(receipt && Array.isArray(receipt.operations));
+    if (!hasReceipt || !hasOps) missingReceiptField = true;
     const delivery = job.delivery ? numbers(job.delivery, ["target", "received", "remaining", "pending"]) : null;
     const harvest = job.harvest ?? job.harvest_summary;
     const status = label(job.status);
@@ -375,24 +391,33 @@ function createRecording(ep) {
       trigger, job_id: alias(id), status, pause_reason: job.pause_reason ? label(job.pause_reason) : null,
       ...numbers(job, ["plan_rev", "receipt_version", "captured_at_tick", "completed_steps", "total_steps"]),
       delivery,
-      receipt: { ...numbers(receipt, receiptCounts), effects: label(receipt.effects),
-        operations: (receipt.operations ?? []).map(op => ({
+      receipt: receipt ? { ...numbers(receipt, receiptCounts), effects: label(receipt.effects),
+        operations: hasOps ? receipt.operations.map(op => ({
           kind: label(op.kind), effects: label(op.effects), evidence_source: label(op.evidence_source),
+          late_evidence_applied: op.late_evidence_applied === true,
           ...numbers(op, [...receiptCounts, "issued_at_tick", "settled_at_tick"]),
-        })) },
+        })) : null } : null,
       harvest_summary: harvest ? { ...numbers(harvest, ["matched", "confirmed", "skipped", "remaining", "failed"]),
         stop_reason: label(harvest.stop_reason), truncated: harvest.truncated === true } : null,
       decision_trace: numbers(job.decision_trace, ["kotlin_decision_count"]),
       duration_ms: Number.isFinite(job.metrics?.task_duration_ms) ? job.metrics.task_duration_ms : null,
     };
     write("job_receipt", entry);
-    jobs.set(id, { status, delivered: delivery?.received ?? entry.receipt.delivered_count ?? 0,
-      deficit: entry.receipt.deficit_count ?? 0 });
+    const delivered = delivery && Number.isFinite(delivery.received)
+      ? delivery.received
+      : (hasReceipt && Number.isFinite(entry.receipt.delivered_count) ? entry.receipt.delivered_count : null);
+    const deficit = hasReceipt && Number.isFinite(entry.receipt.deficit_count) ? entry.receipt.deficit_count : null;
+    jobs.set(id, { status, delivered, deficit });
   }
 
   function recordMetrics(status) {
     const m = status.metrics;
     if (!m || typeof m !== "object") throw fault("missing_metrics");
+    for (const key of TRACKED_NUMERIC_METRICS) {
+      if (Number.isFinite(m[key])) sawMetrics.add(key);
+    }
+    const hasLookahead = Boolean(m.lookahead && typeof m.lookahead === "object" && !Array.isArray(m.lookahead));
+    if (hasLookahead) sawMetrics.add("lookahead");
     median.add(m.tick_median_ms);
     p95.add(m.tick_p95_ms);
     stall.add(m.max_main_thread_stall_ms);
@@ -400,24 +425,48 @@ function createRecording(ep) {
     mem.add(m.memory_used_mb);
     chunks.add(m.loaded_chunks_count);
     metricsSamples++;
+    const serverSeparated = Number.isFinite(m.mcp_roundtrips) && Number.isFinite(m.recorder_mcp_calls);
+    const totalMcp = serverSeparated
+      ? (Number.isFinite(m.total_mcp_calls) ? m.total_mcp_calls : m.mcp_roundtrips + m.recorder_mcp_calls)
+      : (Number.isFinite(m.mcp_roundtrips) ? m.mcp_roundtrips : null);
+    const agentExact = serverSeparated ? m.mcp_roundtrips : null;
+    const agentEst = serverSeparated
+      ? m.mcp_roundtrips
+      : (Number.isFinite(m.mcp_roundtrips) ? Math.max(0, m.mcp_roundtrips - ownCalls) : null);
+    const mcpSource = serverSeparated
+      ? "server_separated"
+      : (Number.isFinite(m.mcp_roundtrips) ? "client_estimated" : "unavailable");
     latest = {
       ...numbers(m, ["tick_median_ms", "tick_p95_ms", "max_main_thread_stall_ms",
         "stop_latency_ms", "stop_latency_ticks", "memory_used_mb", "loaded_chunks_count",
         "physics_advance_count", "model_wakeups", "task_duration_ms"]),
       last_tick_intent_owner: label(m.last_tick_intent_owner),
-      lookahead: m.lookahead ? numbers(m.lookahead, ["attempts", "hits", "invalidations", "wasted_path_expansions"]) : null,
-      raw_total_mcp_roundtrips: Number.isFinite(m.mcp_roundtrips) ? m.mcp_roundtrips : null,
+      lookahead: hasLookahead ? numbers(m.lookahead, ["attempts", "hits", "invalidations", "wasted_path_expansions"]) : null,
+      raw_total_mcp_roundtrips: totalMcp,
+      recorder_mcp_calls_server: serverSeparated ? m.recorder_mcp_calls : null,
       recorder_own_mcp_calls: ownCalls,
-      agent_mcp_roundtrips_est: Number.isFinite(m.mcp_roundtrips) ? Math.max(0, m.mcp_roundtrips - ownCalls) : null,
-      // Forge counts wakeups, it does not meter the model host's tokens.
+      agent_mcp_roundtrips: agentExact,
+      agent_mcp_roundtrips_est: agentEst,
+      mcp_roundtrip_source: mcpSource,
+      // Forge counts wakeups, it does not meter the model host's tokens or cost.
       token_input: Number.isFinite(m.token_input) ? m.token_input : "unmeasured",
       token_output: Number.isFinite(m.token_output) ? m.token_output : "unmeasured",
       cache_read_tokens: Number.isFinite(m.cache_read_tokens) ? m.cache_read_tokens : "unmeasured",
+      host_cost_usd: Number.isFinite(m.host_cost_usd) ? m.host_cost_usd : "unmeasured",
     };
     write("metrics", { ...latest, ...numbers(status, ["health", "food_level"]),
       owner_bound: status.owner_bound === true, companion_present: status.companion_present === true,
       active_job_id: alias(status.active_job_id), stopped: status.stopped === true });
     if (metricsSamples === 1) log("first_sample " + path.basename(ndjson));
+  }
+
+  function recordDisconnect(code) {
+    disconnects++;
+    write("disconnect", { error_code: code, session_closed: true });
+  }
+
+  function recordReconnect() {
+    write("reconnect", {});
   }
 
   async function sample(live, sid) {
@@ -444,6 +493,9 @@ function createRecording(ep) {
         if (++item.attempts >= 3) {
           pending.delete(id);
           missingReceipts++;
+          write("missing_receipt", {
+            job_id: alias(id), trigger: item.trigger, attempts: item.attempts, error_code: errorCode(err),
+          });
         }
         log("receipt_retry " + alias(id) + " " + errorCode(err), true);
         continue;
@@ -457,32 +509,69 @@ function createRecording(ep) {
   function finish(reason) {
     const end = new Date();
     const duration = (end - start) / 1000;
+    for (const [id, item] of pending) {
+      write("missing_receipt", {
+        job_id: alias(id), trigger: item.trigger, attempts: item.attempts, error_code: "session_ended",
+      });
+    }
     const outcomes = Object.create(null);
-    let delivered = 0, deficit = 0;
+    let delivered = 0, deficit = 0, missingDelivered = false, missingDeficit = false;
     for (const job of jobs.values()) {
       increment(outcomes, job.status);
-      delivered += job.delivered;
-      deficit += job.deficit;
+      if (job.delivered === null) missingDelivered = true;
+      else delivered += job.delivered;
+      if (job.deficit === null) missingDeficit = true;
+      else deficit += job.deficit;
+    }
+    const totalDelivered = eventPolls === 0 ? null : (missingDelivered ? null : delivered);
+    const totalDeficit = eventPolls === 0 ? null : (missingDeficit ? null : deficit);
+    const tokenInput = latest.token_input ?? "unmeasured";
+    const tokenOutput = latest.token_output ?? "unmeasured";
+    const cacheReadTokens = latest.cache_read_tokens ?? "unmeasured";
+    const hostCostUsd = latest.host_cost_usd ?? "unmeasured";
+    const unavailable = new Set();
+    if (metricsSamples === 0) unavailable.add("metrics");
+    for (const key of TRACKED_NUMERIC_METRICS) {
+      if (!sawMetrics.has(key)) unavailable.add(key);
+    }
+    if (stopLatency.max === null) unavailable.add("stop_latency_ms");
+    if (!sawMetrics.has("lookahead")) unavailable.add("lookahead");
+    if (missingReceiptField) unavailable.add("receipt");
+    if (missingDelivered) unavailable.add("delivery");
+    if (missingDeficit) unavailable.add("deficit");
+    for (const [k, v] of [["token_input", tokenInput], ["token_output", tokenOutput],
+      ["cache_read_tokens", cacheReadTokens], ["host_cost_usd", hostCostUsd]]) {
+      if (v === "unmeasured") unavailable.add(k);
     }
     const la = latest.lookahead;
     const summary = {
       started_at: start.toISOString(), ended_at: end.toISOString(), duration_s: duration, end_reason: reason,
       ...versions, event_counts: events, self_rescue_counts: rescues,
-      hurt_count: events.companion_hurt ?? 0, death_count: events.companion_died ?? 0,
-      stop_count: events.plan_stopped ?? 0, max_stop_latency_ms: stopLatency.max,
+      hurt_count: eventPolls > 0 ? (events.companion_hurt ?? 0) : null,
+      death_count: eventPolls > 0 ? (events.companion_died ?? 0) : null,
+      stop_count: eventPolls > 0 ? (events.plan_stopped ?? 0) : null,
+      max_stop_latency_ms: stopLatency.max,
       tick_ms_summary: { samples: metricsSamples, median_avg: median.avg, median_max: median.max,
         p95_avg: p95.avg, p95_max: p95.max },
       max_stall_ms: stall.max, memory_mb_min_max: { min: mem.min, max: mem.max },
       loaded_chunks_min_max: { min: chunks.min, max: chunks.max },
       physics_advance_final: latest.physics_advance_count ?? null, brief_state_changes: briefChanges,
-      job_outcomes: outcomes, jobs_recorded: jobs.size, total_delivered: delivered, total_deficit: deficit,
+      job_outcomes: outcomes, jobs_recorded: jobs.size,
+      total_delivered: totalDelivered, total_deficit: totalDeficit,
       resync_count: resyncCount, missing_receipts: missingReceipts + pending.size,
+      disconnect_count: disconnects, unavailable_metrics: [...unavailable].sort(),
       lookahead_final: la ?? null,
       lookahead_hit_rate: la?.attempts > 0 && Number.isFinite(la.hits) ? Number((la.hits / la.attempts).toFixed(3)) : null,
-      recorder_own_mcp_calls: ownCalls, raw_total_mcp_roundtrips: latest.raw_total_mcp_roundtrips ?? null,
-      agent_mcp_roundtrips_est: latest.agent_mcp_roundtrips_est ?? null, model_wakeups: latest.model_wakeups ?? null,
-      token_input: latest.token_input ?? "unmeasured", token_output: latest.token_output ?? "unmeasured",
-      cache_read_tokens: latest.cache_read_tokens ?? "unmeasured", ndjson_file: path.basename(ndjson),
+      recorder_own_mcp_calls: ownCalls,
+      recorder_mcp_calls_server: latest.recorder_mcp_calls_server ?? null,
+      raw_total_mcp_roundtrips: latest.raw_total_mcp_roundtrips ?? null,
+      agent_mcp_roundtrips: latest.agent_mcp_roundtrips ?? null,
+      agent_mcp_roundtrips_est: latest.agent_mcp_roundtrips_est ?? null,
+      mcp_roundtrip_source: latest.mcp_roundtrip_source ?? "unavailable",
+      model_wakeups: latest.model_wakeups ?? null,
+      token_input: tokenInput, token_output: tokenOutput,
+      cache_read_tokens: cacheReadTokens, host_cost_usd: hostCostUsd,
+      ndjson_file: path.basename(ndjson),
     };
     write("session_end", { end_reason: reason, duration_s: duration });
     const target = path.join(opts.outDir, base + ".summary.json");
@@ -490,7 +579,7 @@ function createRecording(ep) {
     fs.renameSync(target + ".tmp", target);
     log("saved " + path.basename(target) + " " + reason);
   }
-  return { sample, finish };
+  return { sample, finish, recordDisconnect, recordReconnect };
 }
 
 async function main() {
@@ -525,8 +614,10 @@ async function main() {
           if (!sid) {
             sid = await connect(ep);
             connected = ep;
-            if (recording) log("reconnected");
-            else recording = createRecording(ep);
+            if (recording) {
+              recording.recordReconnect();
+              log("reconnected");
+            } else recording = createRecording(ep);
           }
           await recording.sample(ep, sid);
           failures = 0;
@@ -541,6 +632,7 @@ async function main() {
         lastError = code;
         failures++;
         if (!error.transientEndpoint || failures >= 3) {
+          if (recording && sid) recording.recordDisconnect(code);
           await closeSession(connected, sid);
           sid = null;
         }

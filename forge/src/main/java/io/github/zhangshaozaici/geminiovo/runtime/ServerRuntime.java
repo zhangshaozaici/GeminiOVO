@@ -226,6 +226,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final LazyMetricsCache lazyMetrics = new LazyMetricsCache();
     private volatile int cachedLoadedChunksCount = 0;
     private final AtomicLong totalMcpRoundtrips = new AtomicLong(0);
+    private final AtomicLong totalRecorderMcpCalls = new AtomicLong(0);
     private final AtomicLong totalModelWakeups = new AtomicLong(0);
     private volatile boolean running = false;
     private volatile boolean stateLoaded = false;
@@ -1142,9 +1143,27 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     @Override
     public Map<String, Object> callTool(String toolName, JsonObject args) {
-        totalMcpRoundtrips.incrementAndGet();
+        return callTool(toolName, args, false);
+    }
+
+    @Override
+    public Map<String, Object> callTool(String toolName, JsonObject args, boolean observerSession) {
+        if (observerSession) {
+            totalRecorderMcpCalls.incrementAndGet();
+        } else {
+            totalMcpRoundtrips.incrementAndGet();
+        }
         // get_events blocks on HTTP worker thread (never on game thread!)
         if ("get_events".equals(toolName)) {
+            if (observerSession) {
+                return dispatchGetEvents(
+                    eventCursor,
+                    args,
+                    () -> runOnServerThread(() -> handleCompanionStatus(new JsonObject())),
+                    () -> cachedBriefStateSnapshot,
+                    this::publishedJobSummary
+                );
+            }
             return handleGetEvents(args);
         }
         if ("companion_status".equals(toolName)) {
@@ -2724,30 +2743,79 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return new double[] {median, p95};
     }
 
-    private Map<String, Object> getOrBuildMetricsMap() {
-        return lazyMetrics.getOrBuild((copy, maxStall) -> {
-            double[] q = computeTickQuantiles(copy);
-            Runtime rt = Runtime.getRuntime();
-            double memUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0);
+    static Map<String, Object> buildMetricsMap(
+        @Nullable Double tickMedianMs,
+        @Nullable Double tickP95Ms,
+        @Nullable Double maxMainThreadStallMs,
+        double rawLastStopLatencyMs,
+        long rawLastStopLatencyTicks,
+        double memUsedMb,
+        int loadedChunksCount,
+        long modelWakeups,
+        long agentMcpRoundtrips,
+        long recorderMcpCalls,
+        long taskDurationMs,
+        String lastTickIntentOwner,
+        long physicsAdvanceCount,
+        Map<String, ?> lookahead
+    ) {
+        boolean hasStopLatency = Double.isFinite(rawLastStopLatencyMs) && rawLastStopLatencyMs > 0.0;
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("tick_median_ms", tickMedianMs == null ? null : round3(tickMedianMs));
+        m.put("tick_p95_ms", tickP95Ms == null ? null : round3(tickP95Ms));
+        m.put("max_main_thread_stall_ms", maxMainThreadStallMs == null ? null : round3(maxMainThreadStallMs));
+        m.put("stop_latency_ms", hasStopLatency ? round3(rawLastStopLatencyMs) : null);
+        m.put("stop_latency_ticks", hasStopLatency ? rawLastStopLatencyTicks : null);
+        m.put("memory_used_mb", round3(memUsedMb));
+        m.put("loaded_chunks_count", loadedChunksCount);
+        m.put("model_wakeups", modelWakeups);
+        m.put("mcp_roundtrips", agentMcpRoundtrips);
+        m.put("recorder_mcp_calls", recorderMcpCalls);
+        m.put("total_mcp_calls", agentMcpRoundtrips + recorderMcpCalls);
+        m.put("task_duration_ms", taskDurationMs);
+        m.put("last_tick_intent_owner", lastTickIntentOwner);
+        m.put("physics_advance_count", physicsAdvanceCount);
+        m.put("lookahead", lookahead);
+        m.put("token_input", "unmeasured");
+        m.put("token_output", "unmeasured");
+        m.put("cache_read_tokens", "unmeasured");
+        m.put("host_cost_usd", "unmeasured");
+        return m;
+    }
 
-            Map<String, Object> m = new LinkedHashMap<>();
-            m.put("tick_median_ms", round3(q[0]));
-            m.put("tick_p95_ms", round3(q[1]));
-            m.put("max_main_thread_stall_ms", round3(maxStall));
-            m.put("stop_latency_ms", round3(actionControl.getLastStopLatencyMs()));
-            m.put("stop_latency_ticks", actionControl.getLastStopLatencyTicks());
-            m.put("memory_used_mb", round3(memUsedMb));
-            m.put("loaded_chunks_count", cachedLoadedChunksCount);
-            m.put("model_wakeups", totalModelWakeups.get());
-            m.put("mcp_roundtrips", totalMcpRoundtrips.get());
-            m.put("task_duration_ms", actionControl.getLastOrActiveTaskDurationMs());
-            m.put("last_tick_intent_owner", lastTickIntentOwner.name().toLowerCase(Locale.ROOT));
-            m.put("physics_advance_count", physicsAdvanceCount.get());
-            m.put("lookahead", actionExecutor.getLookaheadMetricsSnapshot());
-            m.put("token_input", "unmeasured");
-            m.put("token_output", "unmeasured");
-            return m;
+    private Map<String, Object> getOrBuildMetricsMap() {
+        Map<String, Object> tickStats = lazyMetrics.getOrBuild((copy, maxStall) -> {
+            Map<String, Object> ts = new LinkedHashMap<>();
+            if (copy.length == 0) {
+                ts.put("tick_median_ms", null);
+                ts.put("tick_p95_ms", null);
+                ts.put("max_main_thread_stall_ms", null);
+            } else {
+                double[] q = computeTickQuantiles(copy);
+                ts.put("tick_median_ms", round3(q[0]));
+                ts.put("tick_p95_ms", round3(q[1]));
+                ts.put("max_main_thread_stall_ms", round3(maxStall));
+            }
+            return ts;
         });
+        Runtime rt = Runtime.getRuntime();
+        double memUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0);
+        return buildMetricsMap(
+            (Double) tickStats.get("tick_median_ms"),
+            (Double) tickStats.get("tick_p95_ms"),
+            (Double) tickStats.get("max_main_thread_stall_ms"),
+            actionControl.getLastStopLatencyMs(),
+            actionControl.getLastStopLatencyTicks(),
+            memUsedMb,
+            cachedLoadedChunksCount,
+            totalModelWakeups.get(),
+            totalMcpRoundtrips.get(),
+            totalRecorderMcpCalls.get(),
+            actionControl.getLastOrActiveTaskDurationMs(),
+            lastTickIntentOwner.name().toLowerCase(Locale.ROOT),
+            physicsAdvanceCount.get(),
+            actionExecutor.getLookaheadMetricsSnapshot()
+        );
     }
 
     private void writeRuntimeEndpointFile() throws IOException {
