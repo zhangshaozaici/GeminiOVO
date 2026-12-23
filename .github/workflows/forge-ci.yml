@@ -53,6 +53,7 @@ jobs:
         run: |
           node --check plugin/forge-mcp-bridge.mjs
           node -e "JSON.parse(require('node:fs').readFileSync('plugin/mcp_config.json', 'utf8'))"
+          node --test plugin/forge-mcp-bridge.test.mjs
       - name: Exercise the read-only telemetry recorder against a local MCP endpoint
         run: |
           node --check tools/telemetry-recorder.mjs
