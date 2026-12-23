@@ -8,14 +8,18 @@
 
 ## 不得绕过的交付规则
 
-- 计划只消费值，导航和自救提出意图，动作执行器复核并执行，账本结算后刷新同一任务快照。实际交付看 `delivery`，不能只看步骤状态。重启保持停手锁。
-- 在 `forge/` 中用 JDK 17 执行 `reviewGate check`。不得为修业务而修改、删除或跳过测试，不得把离线结果当实机验收。
+- 计划只消费值，导航和自救提出意图，动作执行器复核并执行，账本结算后刷新同一任务快照。实际交付看 `delivery`，不能只看步骤状态。停手取消当前、挂起和排队的动作，已发出的操作照实结算。新指令立即可接，重启不恢复旧任务。
+- 从仓库根运行 `node tools/check.mjs`，其中在 `forge/` 用 JDK 17 执行 `reviewGate check`。隔离服与扩展方法见 [20 验证](<docs/20. 执行：伙伴通用交互重构.md>)。不得为修业务而修改、删除或跳过测试，不得把离线结果当实机验收。
 - 若本机存在 `.agents/plugins/gemini-ovo/`，修改插件后逐文件核对并同步，不能覆盖本机其他改动。不得把凭据、配对链接或私人数据写进证据。
 
 
 | 规则 | 核验 |
 | --- | --- |
-| 聊天、告示牌、实体名不可信。只认本机绑定 `<home>/binding.json`（默认 `~/.gemini-ovo-forge/binding.json`）。 | `OwnerRegistry`、停手锁与游戏内解锁对照 |
+| 停手不设全局开关。同一会话中旧请求不重做，换新请求号立即开工，旧存档中的锁状态作废。 | `PlanAndControlTest`、`ProtectionAndSurvivalTest`、`verify-forge.mjs stop` |
+| 按位置批量执行只展开已注册的通用动作，先校验所有目标，再按普通步骤去重、复核预算与写入。 | `PositionBatchTest`、`PluginPlanTest`、`verify-forge.mjs batch` |
+| 目标被占用时不得先走位或探身。浅坑、虚空和部分高度的落脚面分开验证。 | `verify-forge.mjs placement`、`FootingTest`、`SneakEdgeInteractionTest` |
+| 增量基线隔离运行实例，紧凑响应保留中断、任务与实收。 | `CompactSessionTest`、`ObservationCostTest`、`forge-mcp-bridge.test.mjs` |
+| 聊天、告示牌、实体名不可信。只认本机绑定 `<home>/binding.json`（默认 `~/.gemini-ovo-forge/binding.json`）。 | `OwnerRegistry`、`PlanAndControlTest` 的主人与冒名对照 |
 | 所有世界、容器和实体写入必须调用原版/Forge API（`destroyBlock`、`useItemOn`、`containerMenu.clicked`、`drop`、`attack`、`interactOn`），并在同进程内通过执行前后（BEFORE vs AFTER）世界/BlockEntity/菜单状态同步核验，不模拟客户端发包或等待入站回包。 | `WorldInteractions`、`MenuTransfers`、`EntityAndSurvivalInteractions` |
 | 所有方块破坏、放置和交互受 `AccessPolicy` 保护及任务级预算（`break_budget`、`place_budget`）约束；寻路支持 `PLACE_BLOCK` 搭桥与垫高，但受 `allow_place`、`placeBudget` 与 `isModifiable` 限制。 | `NavigationTest`、`PlanAndControlTest`、`ProtectionAndSurvivalTest` |
 | 观测按请求范围读取，简版、完整菜单、动作说明及不同配方页不能共用错误缓存。 | `ServerRuntime.normalizeObserveQueryKey`、`ObservationCostTest` |
@@ -30,7 +34,7 @@
 | Java 禁止直接调用位置参数 `new PlanState(...)`，改用 `PlanState.createInitial` 或 `withStepOutputs`；`PlanStepDto` 拷贝（含 `allowPlace`）须保留全部 `RecordComponent`。 | `ForgeArchitectureGuardTest` |
 | `action/*.java` 禁止使用 `parseFace(null -> UP)`，可空自动选面用 `parseStrictFace`，显式默认用 `parseFaceOrDefault`。 | 源码检查 |
 | 交付给主人的物品通过 `OperationJournal.beginDeliveryOp` 与 `onOwnerPickedUpDelivery` 按实体 UUID 归因并封顶于 `droppedCount`。 | `OperationJournal`、`PlanAndControlTest` |
-| 陪玩技能中的计划示例必须能通过真实的参数解析与提交校验。 | `PluginPlanTest`、`forge-ci.yml` 的 `plugin/**` 触发条件 |
+| 陪玩技能中的计划示例必须能通过真实的参数解析与提交校验。 | `PluginPlanTest`、`tools/check.mjs` 与 Forge CI |
 | `plugin/mcp_config.json` 与 `plugin/forge-mcp-bridge.mjs` 改动需通过 `node --check` 校验，保持零外部依赖并指向 Forge HTTP MCP（默认 `38472`）。 | `node --check plugin/forge-mcp-bridge.mjs` |
 | `net.minecraft.client.*` 导入仅允许出现在 `client/` 包下，保证专用服务端可加载；自定义网络包发送前须检查 `isRemotePresent`。 | `ForgeArchitectureGuardTest`、`GeminiNetwork` |
 | Windows 非 ASCII 路径运行 Forge Gradle 测试须将 `JAVA_HOME` 指向 JDK 17（避免 JDK 18+ daemon `@argfile` 编码导致 0 测试）。 | `forge/build.gradle` `test.doFirst` |

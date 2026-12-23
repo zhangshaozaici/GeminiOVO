@@ -19,7 +19,7 @@ GeminiOVO is an in-process **Minecraft Java 1.20.1 (Forge 47.4.10)** survival co
 - **Node.js (optional)**: only needed when using `plugin/forge-mcp-bridge.mjs` to bridge stdio MCP clients to the Forge HTTP endpoint (zero dependencies, uses built-in `fetch`).
 
 ```powershell
-cd forge
+Set-Location forge
 $env:JAVA_HOME = "C:\path\to\jdk-17"
 .\gradlew.bat --no-daemon build
 ```
@@ -39,8 +39,8 @@ When a world starts, the mod writes the live endpoint URL and token to `~/.gemin
 | --- | --- |
 | `/geminiovo pair` / `pair reset` | Display pairing links & config JSON, or rotate the MCP token (bound owner only) |
 | `/geminiovo bind` | Bind the current player as the local owner in `<home>/binding.json` |
-| `/geminiovo status` | Show owner binding, companion presence, stop lock, and MCP URL |
-| `/geminiovo stop` / `resume` | Emergency stop (also broadcasts TTS stop) or explicit owner unlock |
+| `/geminiovo status` | Show owner binding, companion presence and MCP URL |
+| `/geminiovo stop` | Cancel active, suspended and queued work, and halt speech. New requests can start immediately |
 | `/geminiovo private <x y z>` / `unprivate <x y z>` | Protect or unprotect a chest (enforced symmetrically for double chests) |
 | `/geminiovo skin status\|reload\|reset\|set <path> [model]` | Inspect, reload, reset, or set a custom companion skin PNG |
 | `/geminiovo tts status\|on\|off\|voice <id>\|volume <val>\|test <text>\|stop\|restart` | Control optional client-side AnifLive-TTS playback |
@@ -50,22 +50,15 @@ When a world starts, the mod writes the live endpoint URL and token to `~/.gemin
 - **Skin Sync**: the server validates and syncs custom PNGs (`<home>/skin.png` and `<home>/skin.model`), falling back to the bundled `default_skin.png`. Custom packets are only sent to clients with the mod installed so vanilla LAN clients stay unaffected.
 - **Optional Client TTS**: connects to a local AnifLive-TTS HTTP service (default `http://127.0.0.1:9880`) configured in `<home>/tts.json`. Defaults contain no machine-specific paths or voice names: `autoStart` defaults to `true` only when `ANIFLIVE_TTS_DIR` is non-blank, otherwise degrades silently while preserving any existing `tts.json` on disk.
 
-## MCP Tools (12)
+## MCP Tools (11)
 
-`companion_join`, `companion_leave`, `companion_status`, `observe`, `plan_submit`, `plan_query`, `plan_modify`, `stop`, `resume`, `get_events`, `say`, and `protection`. Query action types and parameters dynamically with `observe(scope="actions")`. Operating rules live in [`plugin/rules/AGENTS.md`](plugin/rules/AGENTS.md) and [`plugin/skills/play-minecraft/SKILL.md`](plugin/skills/play-minecraft/SKILL.md).
+`companion_join`, `companion_leave`, `companion_status`, `observe`, `plan_submit`, `plan_query`, `plan_modify`, `stop`, `get_events`, `say`, and `protection`. Query action types and parameters dynamically with `observe(scope="actions")`. Operating rules live in [`plugin/rules/AGENTS.md`](plugin/rules/AGENTS.md) and [`plugin/skills/play-minecraft/SKILL.md`](plugin/skills/play-minecraft/SKILL.md).
 
-## Checks & Tests
+## Continuous play and verification
 
-Forge builds and checks use JDK 17. Node.js is only needed for the optional stdio bridge.
+Submit known positional actions with `for_each_pos`. Use `compact=true` for JSON text only and `wait_s=15` to receive the task result in the same call. Observe with `want_delta=true`, then pass the latest `snapshot_id` as `base_id` for the same query. A stop cancels outstanding work. A fresh request can start immediately, including after a restart.
 
-```powershell
-node --check plugin/forge-mcp-bridge.mjs
-cd forge
-$env:JAVA_HOME = "C:\path\to\jdk-17"
-.\gradlew.bat --no-daemon reviewGate check
-```
-
-See [AGENTS.md](AGENTS.md) and the [player interaction architecture](<docs/00. 顶层：伙伴通用交互.md>).
+From the repository root, use Node 24 and JDK 17 to run `node tools/check.mjs`. The [verification skill](.cursor/skills/verify-geminiovo/SKILL.md) describes the optional dedicated server run, required EULA consent, observable results and cleanup. See [contributing](CONTRIBUTING.md) to extend the tests.
 
 ## License
 

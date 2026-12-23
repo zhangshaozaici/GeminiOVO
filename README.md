@@ -23,7 +23,7 @@ Forge 构建与检查使用 JDK 17。离线检查不能证明实际游戏中的�
 - **Node.js（可选）**：玩家仅在使用 `plugin/forge-mcp-bridge.mjs` 将 stdio MCP 客户端桥接到 Forge HTTP 端点时需要（无第三方依赖，使用原生 `fetch`）。
 
 ```powershell
-cd forge
+Set-Location forge
 $env:JAVA_HOME = "C:\path\to\jdk-17"
 .\gradlew.bat --no-daemon build
 ```
@@ -37,7 +37,7 @@ $env:JAVA_HOME = "C:\path\to\jdk-17"
 - **支持 Streamable HTTP 的客户端**：在游戏内执行 `/geminiovo pair` 复制一键链接或 `mcpServers` JSON 配置。
 - **仅支持 stdio MCP 的客户端**：使用 [`plugin/mcp_config.json`](plugin/mcp_config.json) 和零依赖桥接脚本 [`plugin/forge-mcp-bridge.mjs`](plugin/forge-mcp-bridge.mjs) 转发至 `http://127.0.0.1:38472/mcp`。
 
-已挂载工具时直接调用 `companion_join`。直连客户端初始化后保留并回传 `MCP-Session-Id`。首个普通写请求取得写权。重开存档仍保持停止锁，只有绑定主人在游戏里明确解除后才能重新安排任务。
+已挂载工具时直接调用 `companion_join`。直连客户端初始化后保留并回传 `MCP-Session-Id`。首个普通写请求取得写权。停手会取消当前、挂起和排队任务。随后可直接下新指令，重开存档也不恢复旧任务。
 
 ## 常用游戏内命令
 
@@ -45,8 +45,8 @@ $env:JAVA_HOME = "C:\path\to\jdk-17"
 | --- | --- |
 | `/geminiovo pair` / `pair reset` | 查看配对链接与 JSON，或轮换令牌（仅绑定主人） |
 | `/geminiovo bind` | 将当前玩家绑定为本机主人（写入 `<home>/binding.json`） |
-| `/geminiovo status` | 查看主人绑定、伙伴在线状态、停手锁与 MCP 地址 |
-| `/geminiovo stop` / `resume` | 绑定主人急停（同步发送 TTS 停止）或显式解锁 |
+| `/geminiovo status` | 查看主人绑定、伙伴在线状态与 MCP 地址 |
+| `/geminiovo stop` | 绑定主人急停并中止语音，之后可立即提交新任务 |
 | `/geminiovo private <x y z>` / `unprivate <x y z>` | 标记或取消私有箱子（双箱对称生效） |
 | `/geminiovo skin status\|reload\|reset\|set <path> [model]` | 查看、重载、重置或设置自定义伙伴皮肤 PNG |
 | `/geminiovo tts status\|on\|off\|voice <id>\|volume <val>\|test <text>\|stop\|restart` | 管理可选客户端语音（AnifLive-TTS） |
@@ -56,20 +56,15 @@ $env:JAVA_HOME = "C:\path\to\jdk-17"
 - **皮肤**：服务端校验并同步自定义 PNG（`<home>/skin.png` 与 `<home>/skin.model`），内置默认皮肤 `default_skin.png`。仅向安装了本模组的客户端发送自定义网络包（原版局域网客户端不受影响）。
 - **语音（可选，纯客户端）**：对接本机 AnifLive-TTS HTTP 服务（默认 `http://127.0.0.1:9880`），配置位于 `<home>/tts.json`。仓库默认不硬编码本机路径或音色名：环境变量 `ANIFLIVE_TTS_DIR` 非空时默认开启 `autoStart`，为空时默认关闭并静默降级，已有用户 `tts.json` 会原样加载。
 
-## 核心 MCP 工具（12 个）
+## 核心 MCP 工具（11 个）
 
-`companion_join`、`companion_leave`、`companion_status`、`observe`、`plan_submit`、`plan_query`、`plan_modify`、`stop`、`resume`、`get_events`、`say`、`protection`。动作类型与参数通过 `observe(scope="actions")` 动态查询。驾驶规则见 [`plugin/rules/AGENTS.md`](plugin/rules/AGENTS.md) 与 [`plugin/skills/play-minecraft/SKILL.md`](plugin/skills/play-minecraft/SKILL.md)。
+`companion_join`、`companion_leave`、`companion_status`、`observe`、`plan_submit`、`plan_query`、`plan_modify`、`stop`、`get_events`、`say`、`protection`。动作类型与参数通过 `observe(scope="actions")` 动态查询。驾驶规则见 [`plugin/rules/AGENTS.md`](plugin/rules/AGENTS.md) 与 [`plugin/skills/play-minecraft/SKILL.md`](plugin/skills/play-minecraft/SKILL.md)。
 
-## 校验与测试
+## 连续行动与验证
 
-```powershell
-node --check plugin/forge-mcp-bridge.mjs
-cd forge
-$env:JAVA_HOME = "C:\path\to\jdk-17"
-.\gradlew.bat --no-daemon reviewGate check
-```
+对一组已确定的位置，`for_each_pos` 让相同动作按顺序执行。等待结果用 `wait_s=15` 和 `compact=true`。重复观察先用 `want_delta=true`，再将上次的 `snapshot_id` 作为 `base_id`。可运行的计划见[陪玩示例](plugin/skills/play-minecraft/SKILL.md)。
 
-研发约定见 [AGENTS.md](AGENTS.md)，具体职责见[交互架构](<docs/10. 架构：全局交互汇总与导读.md>)。
+在仓库根用 Node 24 和 JDK 17 运行 `node tools/check.mjs`。已同意当前环境的 Minecraft EULA 后可加入真实隔离服验证。见 [CI 与扩展](<docs/20. 执行：伙伴通用交互重构.md>)、[功能地图](.cursor/skills/verify-geminiovo/features/README.md)和[计量口径](<docs/17. 响应：连续执行与模型开销.md>)。
 
 ## 许可
 
