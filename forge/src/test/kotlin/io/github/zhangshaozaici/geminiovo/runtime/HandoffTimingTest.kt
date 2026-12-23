@@ -116,9 +116,6 @@ class HandoffTimingTest {
                 }
             }
         }
-
-        fun activeLookaheadCount(jobId: String): Long =
-            executor.lookaheadMetricsSnapshot["attempts"] ?: 0L
     }
 
     private fun makeHint(

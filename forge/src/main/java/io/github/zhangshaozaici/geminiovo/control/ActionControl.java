@@ -262,19 +262,6 @@ public final class ActionControl {
             tickDurationsNs.addLast(ns);
         }
 
-        void reset() {
-            totalChecks = 0L;
-            totalScans = 0L;
-            totalCellsOrEntitiesScanned = 0L;
-            maxSingleTickScanned = 0L;
-            totalDirtyEventsAccepted = 0L;
-            totalDirtyEventsDeduplicated = 0L;
-            totalDirtyEventsIgnoredPreReg = 0L;
-            totalPeriodicRechecks = 0L;
-            totalWakeups = 0L;
-            maxTickDurationNs = 0L;
-            tickDurationsNs.clear();
-        }
     }
 
     public static final String QUEUED_REASON_BUSY = "busy";
@@ -683,7 +670,6 @@ public final class ActionControl {
     private final Deque<String> preemptedJobIds = new ArrayDeque<>();
     private final List<String> stoppedTodoJobIds = new ArrayList<>();
     private final Map<String, CompanionStore.StoppedTodoRecord> persistedTodosByJobId = new LinkedHashMap<>();
-    private final Set<String> pendingWakeEventTags = new HashSet<>();
     private final InventorySnapshotCache inventorySnapshotCache = new InventorySnapshotCache();
 
     @Nullable private PacketEvidenceBus evidenceBus = null;
@@ -829,10 +815,6 @@ public final class ActionControl {
             localWatchStats.maxTickDurationNs,
             List.copyOf(localWatchStats.tickDurationsNs)
         );
-    }
-
-    public synchronized void resetLocalWatchTelemetry() {
-        localWatchStats.reset();
     }
 
     public synchronized void notifyLocalBlockChanged(@Nullable String dimensionId, @Nullable BlockPosDto pos) {
@@ -996,12 +978,6 @@ public final class ActionControl {
 
     public synchronized boolean hasInFlightWriteStep() {
         return executor.hasInFlightWriteStep();
-    }
-
-    public synchronized void publishWakeEventTag(String tag) {
-        if (tag != null && !tag.isBlank()) {
-            pendingWakeEventTags.add(tag.trim());
-        }
     }
 
     public void addStateChangeListener(Runnable listener) {
@@ -1248,32 +1224,6 @@ public final class ActionControl {
             }
         }
         return true;
-    }
-
-    public void clearForArenaReset(@Nullable CompanionPlayer companion) {
-        synchronized (this) {
-            executor.clearStep(companion, true);
-            executor.closeOpenContainer(companion);
-            activeJobId = null;
-            publishedActiveJobId = null;
-            queuedJobIds.clear();
-            preemptedJobIds.clear();
-            stoppedTodoJobIds.clear();
-            persistedTodosByJobId.clear();
-            pendingByJob.clear();
-            pendingWakeEventTags.clear();
-            clearLocalWatch();
-            internalLocalWatchStore.invalidateAll();
-            inventorySnapshotCache.clear();
-            lastObservedInventoryCounts = null;
-            clearWakeSmeltCache();
-            for (JobEntry j : jobsById.values()) {
-                clearJobVolatileState(j);
-                j.lastHarvestSummary = null;
-            }
-            clearLastExecStatus();
-        }
-        notifyStateChanged();
     }
 
     public SubmitOutcome submitPlan(
@@ -2483,8 +2433,7 @@ public final class ActionControl {
         Map<String, Integer> currentInv,
         boolean inspectMenuForWake
     ) {
-        Set<String> tags = new HashSet<>(pendingWakeEventTags);
-        pendingWakeEventTags.clear();
+        Set<String> tags = new HashSet<>();
 
         if (lastObservedInventoryCounts != null) {
             boolean anyInvChanged = false;

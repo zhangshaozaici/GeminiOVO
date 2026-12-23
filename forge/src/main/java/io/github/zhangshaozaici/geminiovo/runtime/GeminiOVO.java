@@ -118,12 +118,6 @@ public final class GeminiOVO {
         if (event.getEntity() instanceof CompanionPlayer cp
             && cp.isIgnoringPickup(event.getItem().getUUID())) {
             event.setCanceled(true);
-            return;
-        }
-        ServerRuntime runtime = activeRuntime;
-        if (runtime == null) return;
-        if (event.getEntity() instanceof ServerPlayer sp) {
-            runtime.handleBeforeItemPickup(sp, event.getItem());
         }
     }
 

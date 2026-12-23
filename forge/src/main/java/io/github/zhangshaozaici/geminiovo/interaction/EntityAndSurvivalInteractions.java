@@ -75,12 +75,6 @@ public final class EntityAndSurvivalInteractions {
         FAILED
     }
 
-    public record EntityCheckResult(Status status, String detail, @Nullable Entity entity) {
-        public boolean ok() {
-            return status == Status.OK && entity != null;
-        }
-    }
-
     public record FoodSelectResult(
         Status status,
         String detail,
@@ -940,21 +934,6 @@ public final class EntityAndSurvivalInteractions {
         return new EntityAimCheckResult(Status.OK, "", target, aim);
     }
 
-    public static EntityCheckResult checkAttackPreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        @Nullable ServerPlayer boundOwner,
-        @Nullable String entityUuid,
-        @Nullable String entityType,
-        double maxReach
-    ) {
-        EntityAimCheckResult res = checkAttackPreconditionsDetailed(
-            level, companion, accessPolicy, boundOwner, entityUuid, entityType, maxReach
-        );
-        return new EntityCheckResult(res.status(), res.detail(), res.ok() || res.status() == Status.IN_PROGRESS ? res.entity() : null);
-    }
-
     public static AttackOutcome performAttackDetailed(
         CompanionPlayer companion,
         Entity target,
@@ -1016,11 +995,6 @@ public final class EntityAndSurvivalInteractions {
         );
     }
 
-    public static ActionStatusResult performAttack(CompanionPlayer companion, Entity target) {
-        AttackOutcome out = performAttackDetailed(companion, target, target.getBoundingBox().getCenter());
-        return new ActionStatusResult(out.status(), out.detail());
-    }
-
     public static EntityAimCheckResult checkUseEntityPreconditionsDetailed(
         ServerLevel level,
         CompanionPlayer companion,
@@ -1052,21 +1026,6 @@ public final class EntityAndSurvivalInteractions {
             return new EntityAimCheckResult(Status.FAILED, aim.failureReason(), target, aim);
         }
         return new EntityAimCheckResult(Status.OK, "", target, aim);
-    }
-
-    public static EntityCheckResult checkUseEntityPreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        @Nullable String entityUuid,
-        @Nullable String entityType,
-        double maxReach,
-        boolean requireMountable
-    ) {
-        EntityAimCheckResult res = checkUseEntityPreconditionsDetailed(
-            level, companion, accessPolicy, entityUuid, entityType, maxReach, requireMountable
-        );
-        return new EntityCheckResult(res.status(), res.detail(), res.ok() ? res.entity() : null);
     }
 
     public static EntityInteractResult performInteractEntityDetailed(
@@ -1137,11 +1096,6 @@ public final class EntityAndSurvivalInteractions {
             Status.FAILED, false, false, false, false,
             "interactOn caused no change on " + entityTypeIdOf(target) + " (" + res + ")"
         );
-    }
-
-    public static ActionStatusResult performInteractEntity(CompanionPlayer companion, Entity target, InteractionHand hand) {
-        EntityInteractResult out = performInteractEntityDetailed(companion, target, hand, target.getBoundingBox().getCenter());
-        return new ActionStatusResult(out.status(), out.detail());
     }
 
     public static ActionStatusResult performDismount(CompanionPlayer companion) {

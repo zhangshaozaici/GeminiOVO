@@ -220,14 +220,6 @@ public final class EventCursor {
         notifyAll();
     }
 
-    public synchronized PollResult busyResult(long afterSeq) {
-        long current = currentCursorLocked();
-        long earliest = earliestSeqLocked();
-        boolean resyncRequired = isResyncRequiredLocked(afterSeq);
-        long busyCursor = afterSeq > current ? current : Math.max(0L, afterSeq);
-        return new PollResult(busyCursor, List.of(), resyncRequired, earliest, true, DEFAULT_RETRY_AFTER_MS);
-    }
-
     public PollResult poll(long afterSeq, double waitSeconds, String waitMode) {
         return poll(afterSeq, waitSeconds, waitMode, false);
     }

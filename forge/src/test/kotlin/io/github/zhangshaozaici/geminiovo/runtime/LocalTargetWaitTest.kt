@@ -633,6 +633,7 @@ class LocalTargetWaitTest {
         assertEquals(1, hStop.control.activeLocalWatchCount)
         hStop.control.triggerStop("owner stop", 11L, null)
         assertEquals(0, hStop.control.activeLocalWatchCount)
+        assertEquals(JobStatus.STOPPED, hStop.control.queryJob(sStop.jobId, null)!!.status())
         val scansAtStop = hStop.control.localWatchTelemetry.totalScans()
         for (t in 12L..25L) hStop.tick(t)
         assertEquals(scansAtStop, hStop.control.localWatchTelemetry.totalScans())

@@ -1118,14 +1118,6 @@ public final class ActionRegistry {
         );
     }
 
-    private static PlanStepDto withWakeOn(PlanStepDto s, @Nullable String wakeOn) {
-        return copyStep(
-            s, s.range(), s.sprint(), s.direction(), s.itemId(), s.count(), s.hand(), s.clickType(),
-            wakeOn, s.menuOrigin(), s.selfViewId(),
-            s.blockIds(), s.order(), s.autoApproach(), s.autoEquip(), s.skipIfAir(), s.onFail()
-        );
-    }
-
     private static PlanStepDto withMenuClickDefaults(
         PlanStepDto s,
         @Nullable String clickType,

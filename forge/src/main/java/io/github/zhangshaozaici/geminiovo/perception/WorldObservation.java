@@ -3252,36 +3252,6 @@ public final class WorldObservation {
         return Math.min(limit, MAX_SCAN_LIMIT);
     }
 
-    public static boolean matchesBlockScanFilter(
-        String blockId,
-        Set<String> blockTags,
-        @Nullable String blockIdFilter,
-        @Nullable String blockTagFilter
-    ) {
-        String normId = normalizeLower(blockIdFilter);
-        String normTag = normalizeTagFilter(blockTagFilter);
-        if (normId.isEmpty() && normTag.isEmpty()) {
-            return false;
-        }
-        if (!normId.isEmpty() && !normalizeLower(blockId).equals(normId)) {
-            return false;
-        }
-        if (!normTag.isEmpty()) {
-            boolean tagMatched = false;
-            for (String tag : blockTags) {
-                ResourceLocation rl = ResourceLocation.tryParse(tag);
-                if (rl != null && matchesTagKey(rl, normTag)) {
-                    tagMatched = true;
-                    break;
-                }
-            }
-            if (!tagMatched) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     public static String maskProtectedCell(boolean isProtected, String normalLabel) {
         return isProtected ? "PRIVATE" : normalLabel;
     }

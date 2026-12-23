@@ -847,7 +847,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     public void handleIncomingPlayerChat(UUID senderUuid, String senderName, String text) {
         if (text == null) return;
         boolean trustedOwner = ownerRegistry.isBoundOwner(senderUuid);
-        String trimmed = text.trim().toLowerCase(Locale.ROOT);
 
         // Bound owner stop/resume commands take effect immediately in Mod without waiting for model (ADR 0012)!
         if (trustedOwner && isOwnerStopPhrase(text)) {
@@ -872,10 +871,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         fields.put("text", text);
         fields.put("trusted_owner", trustedOwner);
         eventCursor.publish(trustedOwner ? "owner_chat" : "player_chat", serverTickCount, fields);
-    }
-
-    public void handleBeforeItemPickup(ServerPlayer picker, ItemEntity itemEntity) {
-        // Direct pickup attribution happens synchronously in handleItemPickup.
     }
 
     public void handleItemPickup(ServerPlayer picker, ItemEntity originalEntity, ItemStack pickedStack) {
