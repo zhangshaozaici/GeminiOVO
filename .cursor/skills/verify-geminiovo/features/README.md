@@ -7,6 +7,7 @@ Use [Launch and Doctor](../SKILL.md) before driving. Each command creates and cl
 | [Join and observe](observe.md) | `node tools/verify-forge.mjs observe` | Status, block snapshot, unchanged reply, item fluids and container views |
 | [Walk and turn](plan.md) | `node tools/verify-forge.mjs plan` | Position and completed steps |
 | [Reject occupied placement](placement.md) | `node tools/verify-forge.mjs placement` | Unchanged ground and position with specific failure |
+| [Long input sequence](series.md) | `node tools/verify-forge.mjs series` | Verify 100 changed targets with one plan, no break or place budget |
 | [Continuous replacement](batch.md) | `node tools/verify-forge.mjs batch` | Six steps, changed cells, consumption and request deduplication |
 | [Stop and reopen](stop.md) | `node tools/verify-forge.mjs stop` | New work before and after restart, old task stays cancelled |
 

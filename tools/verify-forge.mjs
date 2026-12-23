@@ -12,7 +12,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "placement", "batch", "stop"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "placement", "batch", "series", "stop"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 const dir = await mkdtemp(path.join(tmpdir(), "geminiovo-verify-"));
 const home = path.join(dir, "home");
@@ -101,7 +101,63 @@ async function drive() {
   await call("companion_join");
   const status = await call("companion_status");
   check(status.companion_present && status.alive && status.position, "join visible in companion_status");
-  const origin = status.position;
+  let origin = status.position;
+  if (mode === "all" || mode === "series") {
+    // A different user action exercises the same position syntax without mining or placing privileges.
+    const width = 10;
+    const first = { x: origin.x + 1, y: origin.y, z: origin.z };
+    const end = { x: first.x + width - 1, y: first.y, z: first.z + width - 1 };
+    const total = width * width;
+    child.stdin.write("fill " + [first.x, first.y, first.z, end.x, end.y, end.z].join(" ") +
+      " minecraft:lever[face=floor,facing=north,powered=false]\n");
+    const scan = async () => (await call("observe", { scope: "blocks", detail: "full", compact: true,
+      block_pos: { ...first, x: first.x + 5, z: first.z + 5 }, radius: 6, vertical_radius: 1,
+      item_filter: "minecraft:lever", limit: 128 })).blocks;
+    let initial = await scan();
+    for (let i = 0; i < 40 && initial.blocks.length !== total; i++) { await sleep(100); initial = await scan(); }
+    check(!initial.truncated && initial.blocks.length === total && initial.blocks.every(b => b.properties?.powered === "false"),
+      "all targets start off", { targets: total });
+    const steps = Array.from({ length: width }, (_, row) => ({
+      id: "row" + row,
+      for_each_pos: { start: { x: row % 2 ? end.x : first.x, y: first.y, z: first.z + row },
+        stride: { x: row % 2 ? -1 : 1, y: 0, z: 0 }, count: width },
+      body_steps: [{ type: "use_block" }],
+    }));
+    const explicit = steps.flatMap(({ id, for_each_pos: { start, stride, count } }) =>
+      Array.from({ length: count }, (_, i) => ({ id: id + "_" + (i + 1) + "_1", type: "use_block",
+        pos: { x: start.x + stride.x * i, y: start.y, z: start.z } })));
+    const startTime = performance.now();
+    const result = await call("plan_submit", { request_id: "series", steps, wait_s: 15, compact: true,
+      budget: { max_steps: total, max_ticks: 2400, break_budget: 0, place_budget: 0 } });
+    let cursor = result.cursor;
+    let job = result.brief_state.job;
+    let polls = 0;
+    while (["running", "queued", "waiting"].includes(job.status) && polls < 9) {
+      const poll = await call("get_events", { after: cursor, wait_s: 15, job_id: result.job_id,
+        wait_mode: "attention", summary: true, compact: true, brief_state: true });
+      if (poll.resync_required || poll.long_poll_busy) throw Error("series cursor unavailable");
+      cursor = poll.cursor;
+      job = poll.brief_state.job;
+      polls++;
+      console.log("Progress", job.completed_steps, job.status);
+    }
+    const elapsedMs = Math.round(performance.now() - startTime);
+    const final = await scan();
+    const on = final.blocks.filter(b => b.properties?.powered === "true").length;
+    const keys = list => list.map(b => [b.pos.x, b.pos.y, b.pos.z].join(",")).sort().join("|");
+    console.log("Series outcome", job.status, job.completed_steps, "observed on", on, "ms", elapsedMs);
+    if (job.status !== "completed") console.log("Blocker", (job.detail ?? "").replace(/[^A-Za-z _]/g, "").slice(0,90));
+    check(job.status === "completed" && job.completed_steps === total && on === total && !final.truncated &&
+      keys(initial.blocks) === keys(final.blocks), "all targets changed with one submission",
+      { submitted: 1, completed: job.completed_steps, observedOn: on, polls, elapsedMs,
+        stepBytes: Buffer.byteLength(JSON.stringify(steps)), explicitStepBytes: Buffer.byteLength(JSON.stringify(explicit)) });
+    if (mode === "all") {
+      child.stdin.write("fill " + [first.x, first.y, first.z, end.x, end.y, end.z].join(" ") + " minecraft:air\n");
+      for (let i = 0; i < 40 && (await scan()).blocks.length; i++) await sleep(100);
+      check((await scan()).blocks.length === 0, "removed series fixtures before next journey");
+      origin = (await call("companion_status")).position;
+    }
+  }
   if (mode === "all" || mode === "observe") {
     const request = { scope: "blocks", block_pos: origin, radius: 8, vertical_radius: 2, limit: 128,
       item_filter: "minecraft:grass_block", compact: true };
