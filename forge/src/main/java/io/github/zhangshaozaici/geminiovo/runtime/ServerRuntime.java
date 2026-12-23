@@ -2627,7 +2627,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     // --- Serialization helpers ---
 
-    private static PlanBudgetDto parseBudget(@Nullable JsonObject obj) {
+    static PlanBudgetDto parseBudget(@Nullable JsonObject obj) {
         PlanBudgetDto def = PlanBudgetDto.defaults();
         if (obj == null) return def;
         int maxSteps = obj.has("max_steps") ? obj.get("max_steps").getAsInt() : def.maxSteps();
@@ -2638,7 +2638,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return new PlanBudgetDto(maxSteps, maxTicks, maxLoops, breakBudget, placeBudget);
     }
 
-    private static List<PlanStepDto> parseSteps(@Nullable JsonArray arr) {
+    static List<PlanStepDto> parseSteps(@Nullable JsonArray arr) {
         if (arr == null) return List.of();
         List<PlanStepDto> steps = new ArrayList<>(arr.size());
         int idx = 0;

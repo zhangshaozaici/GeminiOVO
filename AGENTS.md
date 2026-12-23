@@ -28,6 +28,7 @@
 | Java 禁止直接调用位置参数 `new PlanState(...)`，改用 `PlanState.createInitial` 或 `withStepOutputs`；`PlanStepDto` 拷贝（含 `allowPlace`）须保留全部 `RecordComponent`。 | `ForgeArchitectureGuardTest` |
 | `action/*.java` 禁止使用 `parseFace(null -> UP)`，可空自动选面用 `parseStrictFace`，显式默认用 `parseFaceOrDefault`。 | 源码检查 |
 | 交付给主人的物品通过 `OperationJournal.beginDeliveryOp` 与 `onOwnerPickedUpDelivery` 按实体 UUID 归因并封顶于 `droppedCount`。 | `OperationJournal`、`PlanAndControlTest` |
+| 陪玩技能中的计划示例必须能通过真实的参数解析与提交校验。 | `PluginPlanTest`、`forge-ci.yml` 的 `plugin/**` 触发条件 |
 | `plugin/mcp_config.json` 与 `plugin/forge-mcp-bridge.mjs` 改动需通过 `node --check` 校验，保持零外部依赖并指向 Forge HTTP MCP（默认 `38472`）。 | `node --check plugin/forge-mcp-bridge.mjs` |
 | `net.minecraft.client.*` 导入仅允许出现在 `client/` 包下，保证专用服务端可加载；自定义网络包发送前须检查 `isRemotePresent`。 | `ForgeArchitectureGuardTest`、`GeminiNetwork` |
 | Windows 非 ASCII 路径运行 Forge Gradle 测试须将 `JAVA_HOME` 指向 JDK 17（避免 JDK 18+ daemon `@argfile` 编码导致 0 测试）。 | `forge/build.gradle` `test.doFirst` |
