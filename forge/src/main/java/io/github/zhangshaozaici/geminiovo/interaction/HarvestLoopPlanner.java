@@ -47,7 +47,6 @@ public final class HarvestLoopPlanner {
     public static final String ORDER_TOP_DOWN = "top_down";
 
     public static final String STOP_OWNER_STOPPED = "owner_stopped";
-    public static final String STOP_BLOCK_REPLACED = "block_replaced";
     public static final String STOP_BLOCK_DISAPPEARED = "block_disappeared";
     public static final String STOP_MAX_RELOCATES = "max_relocates_per_target";
     public static final String STOP_MAX_NO_PROGRESS = "max_consecutive_no_progress";
@@ -71,6 +70,7 @@ public final class HarvestLoopPlanner {
         IN_FLIGHT,
         CONFIRMED,
         SKIPPED_AIR,
+        SKIPPED_REPLACED,
         UNRESOLVED,
         STOPPED,
         FAILED
@@ -80,10 +80,11 @@ public final class HarvestLoopPlanner {
         PROCEED,
         SKIP_ALREADY_AIR,
         STOP_BLOCK_DISAPPEARED,
-        STOP_BLOCK_REPLACED
+        SKIP_REPLACED
     }
 
     public enum SelectionKind {
+        DEFERRED,
         REACHABLE_HERE,
         RELOCATE_REQUIRED,
         DONE,
@@ -147,8 +148,7 @@ public final class HarvestLoopPlanner {
     public record TargetSelection(
         SelectionKind kind,
         @Nullable ScannedTarget target,
-        int relocateCountForTarget,
-        @Nullable String stopReason
+        @Nullable TargetReachPolicy.HitCandidate hit
     ) {}
 
     public record ToolCandidate(
@@ -193,7 +193,7 @@ public final class HarvestLoopPlanner {
                 ? LiveBlockDecision.SKIP_ALREADY_AIR
                 : LiveBlockDecision.STOP_BLOCK_DISAPPEARED;
         }
-        return LiveBlockDecision.STOP_BLOCK_REPLACED;
+        return LiveBlockDecision.SKIP_REPLACED;
     }
 
     public static ToolChoice selectBestTool(
@@ -662,48 +662,75 @@ public final class HarvestLoopPlanner {
             return Math.min(byMaxBlocks, remainingBreakBudget);
         }
 
-        public TargetSelection selectNextTarget(
-            Predicate<BlockPosDto> reachableNow,
-            BlockPosDto currentStandPos
-        ) {
-            Objects.requireNonNull(reachableNow, "reachableNow");
-            Objects.requireNonNull(currentStandPos, "currentStandPos");
-            if (stopped) {
-                return new TargetSelection(SelectionKind.STOPPED, null, 0, stopReason);
-            }
+        // A pass ends at the end of the frozen list, even if raycasts span several ticks.
+        // Only the target identity survives a tick. Never reuse a live hit after movement.
+        private int scanIndex;
+        @Nullable private ScannedTarget firstRelocation;
+        @Nullable private ScannedTarget relocating;
+        @Nullable private ScannedTarget aiming;
+        @Nullable private ScannedTarget deferred;
 
-            ScannedTarget firstPendingEligibleRelocate = null;
-            int firstPendingEligibleRelocates = 0;
-            boolean anyPending = false;
+        private void resetScan() {
+            scanIndex = 0;
+            firstRelocation = null;
+            deferred = null;
+        }
 
-            for (ScannedTarget target : frozenTargets) {
-                if (targetStates.get(target.pos()) != TargetState.PENDING) {
-                    continue;
-                }
-                anyPending = true;
-                int relocates = relocateCounts.getOrDefault(target.pos(), 0);
-                if (reachableNow.test(target.pos())) {
-                    return new TargetSelection(SelectionKind.REACHABLE_HERE, target, relocates, null);
-                }
-                if (firstPendingEligibleRelocate == null && relocates < MAX_RELOCATES_PER_TARGET) {
-                    firstPendingEligibleRelocate = target;
-                    firstPendingEligibleRelocates = relocates;
-                }
-            }
+        public TargetSelection selectNextTarget(Predicate<BlockPosDto> reachableNow, BlockPosDto currentStandPos) {
+            Objects.requireNonNull(currentStandPos);
+            return scan(target -> reachableNow.test(target.pos())
+                ? new TargetSelection(SelectionKind.REACHABLE_HERE, target, null) : null);
+        }
 
-            if (!anyPending) {
-                return new TargetSelection(SelectionKind.DONE, null, 0, stopReason);
+        public TargetSelection selectNextTarget(Function<BlockPosDto, TargetReachPolicy.HitCandidate> probe) {
+            return scan(target -> {
+                var hit = probe.apply(target.pos());
+                if (hit.reachable()) return new TargetSelection(SelectionKind.REACHABLE_HERE, target, hit);
+                if ("raycast_budget_exhausted".equals(hit.failureReason())) {
+                    return new TargetSelection(SelectionKind.DEFERRED, target, null);
+                }
+                return null;
+            });
+        }
+
+        private TargetSelection scan(Function<ScannedTarget, TargetSelection> probe) {
+            if (stopped) return new TargetSelection(SelectionKind.STOPPED, null, null);
+            if (relocating != null && targetState(relocating.pos()) == TargetState.PENDING) {
+                return new TargetSelection(SelectionKind.RELOCATE_REQUIRED, relocating, null);
             }
-            if (firstPendingEligibleRelocate != null) {
-                return new TargetSelection(
-                    SelectionKind.RELOCATE_REQUIRED,
-                    firstPendingEligibleRelocate,
-                    firstPendingEligibleRelocates,
-                    null
-                );
+            relocating = null;
+            if (aiming != null && targetState(aiming.pos()) == TargetState.PENDING) {
+                TargetSelection refreshed = probe.apply(aiming);
+                if (refreshed != null && refreshed.kind() == SelectionKind.REACHABLE_HERE) return refreshed;
             }
+            aiming = null;
+            while (scanIndex < frozenTargets.size()) {
+                ScannedTarget target = frozenTargets.get(scanIndex);
+                if (targetState(target.pos()) == TargetState.PENDING) {
+                    TargetSelection choice = probe.apply(target);
+                    if (choice != null && choice.kind() == SelectionKind.REACHABLE_HERE) {
+                        resetScan();
+                        aiming = target;
+                        return choice;
+                    }
+                    // Retry a partial probe once with a new tick budget. Even one complex shape
+                    // must not monopolize every future pass.
+                    if (choice != null && deferred != target) {
+                        deferred = target;
+                        return choice;
+                    }
+                    if (firstRelocation == null && relocateCount(target.pos()) < MAX_RELOCATES_PER_TARGET) {
+                        firstRelocation = target;
+                    }
+                }
+                scanIndex++;
+            }
+            relocating = firstRelocation;
+            resetScan();
+            if (relocating != null) return new TargetSelection(SelectionKind.RELOCATE_REQUIRED, relocating, null);
+            if (peekNextPendingTarget(null) == null) return new TargetSelection(SelectionKind.DONE, null, null);
             markStopped(STOP_MAX_RELOCATES);
-            return new TargetSelection(SelectionKind.STOPPED, null, MAX_RELOCATES_PER_TARGET, stopReason);
+            return new TargetSelection(SelectionKind.STOPPED, null, null);
         }
 
         public boolean recordRelocationAttempt(BlockPosDto targetPos) {
@@ -721,6 +748,10 @@ public final class HarvestLoopPlanner {
                 }
                 return false;
             }
+            if (relocating != null && relocating.pos().equals(targetPos)) {
+                aiming = relocating;
+                relocating = null;
+            }
             relocateCounts.put(targetPos, count + 1);
             return true;
         }
@@ -735,6 +766,7 @@ public final class HarvestLoopPlanner {
             if (stopped || current != TargetState.PENDING) {
                 return;
             }
+            if (relocating != null && relocating.pos().equals(targetPos)) relocating = null;
             recordFailureReason(targetPos, reason);
             int next = relocateCounts.getOrDefault(targetPos, 0) + 1;
             relocateCounts.put(targetPos, next);
@@ -807,12 +839,20 @@ public final class HarvestLoopPlanner {
         }
 
         public boolean recordSkipAlreadyAir(BlockPosDto targetPos) {
-            Objects.requireNonNull(targetPos, "targetPos");
+            return recordSkip(targetPos, LiveBlockDecision.SKIP_ALREADY_AIR);
+        }
+
+        public boolean recordSkip(BlockPosDto targetPos, LiveBlockDecision decision) {
+            TargetState skip = switch (decision) {
+                case SKIP_ALREADY_AIR -> TargetState.SKIPPED_AIR;
+                case SKIP_REPLACED -> TargetState.SKIPPED_REPLACED;
+                default -> throw new IllegalArgumentException("Cannot skip " + decision);
+            };
             TargetState current = requireKnownTarget(targetPos);
             if (stopped || current != TargetState.PENDING) {
                 return false;
             }
-            targetStates.put(targetPos, TargetState.SKIPPED_AIR);
+            targetStates.put(targetPos, skip);
             return true;
         }
 
@@ -938,7 +978,8 @@ public final class HarvestLoopPlanner {
                 counts.merge(state, 1, Integer::sum);
             }
             int confirmed = counts.getOrDefault(TargetState.CONFIRMED, 0);
-            int skipped = counts.getOrDefault(TargetState.SKIPPED_AIR, 0);
+            int skipped = counts.getOrDefault(TargetState.SKIPPED_AIR, 0)
+                + counts.getOrDefault(TargetState.SKIPPED_REPLACED, 0);
             int unresolved = counts.getOrDefault(TargetState.UNRESOLVED, 0);
             int failed = counts.getOrDefault(TargetState.FAILED, 0);
             int remaining = counts.getOrDefault(TargetState.PENDING, 0)

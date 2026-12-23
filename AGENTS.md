@@ -18,6 +18,7 @@
 | 聊天、告示牌、实体名不可信。只认本机绑定 `<home>/binding.json`（默认 `~/.gemini-ovo-forge/binding.json`）。 | `OwnerRegistry`、停手锁与游戏内解锁对照 |
 | 所有世界、容器和实体写入必须调用原版/Forge API（`destroyBlock`、`useItemOn`、`containerMenu.clicked`、`drop`、`attack`、`interactOn`），并在同进程内通过执行前后（BEFORE vs AFTER）世界/BlockEntity/菜单状态同步核验，不模拟客户端发包或等待入站回包。 | `WorldInteractions`、`MenuTransfers`、`EntityAndSurvivalInteractions` |
 | 所有方块破坏、放置和交互受 `AccessPolicy` 保护及任务级预算（`break_budget`、`place_budget`）约束；寻路支持 `PLACE_BLOCK` 搭桥与垫高，但受 `allow_place`、`placeBudget` 与 `isModifiable` 限制。 | `NavigationTest`、`PlanAndControlTest`、`ProtectionAndSurvivalTest` |
+| 连续采集跨刻保留扫描进度和瞄准目标。一次扫描必须能走到换位，换目标后不可沿用旧准星或计入已破坏。 | `HarvestSession.selectNextTarget`、`WorldInteractions.breakBlockTick`、`HarvestContinuityTest` |
 | 合成、熔炼与容器菜单优先走结构化槽位识别（兼容模组工作台与两阶段延迟结果如 FastWorkbench，以及无燃料槽的电力/FE 熔炉 `fuelSlot = -1`）。 | `CraftingAndSmelting`、`MenuTransfers`、`RecipeLookup` |
 | 所有容器打开必须走 4 参 `MenuTransfers.openContainer(level, companion, pos, menuTracker)`；外部菜单读写须校验当前窗口、代次与菜单对象。 | `ForgeArchitectureGuardTest`、`PacketEvidenceBus.matchesOpenMenu`、`McpAndObservationTest` |
 | `ActionRegistry.allTypes()` 为动作清单唯一来源；新增动作须同步补元数据与 `action/*.java` 执行分发。 | `ForgeArchitectureGuardTest` |

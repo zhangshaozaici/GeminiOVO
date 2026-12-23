@@ -508,8 +508,16 @@ public final class ActionExecutor {
         @Nullable Direction face,
         int remainingBreakBudget
     ) {
+        return tickActiveBreak(level, companion, pos, face, remainingBreakBudget, null, null);
+    }
+
+    WorldInteractions.BreakTickResult tickActiveBreak(
+        ServerLevel level, CompanionPlayer companion, BlockPosDto pos, @Nullable Direction face,
+        int remainingBreakBudget, @Nullable TargetReachPolicy.HitCandidate aimHint, @Nullable String expectedBlockId
+    ) {
         WorldInteractions.BreakTickResult res = WorldInteractions.breakBlockTick(
-            level, companion, accessPolicy, pos, face, remainingBreakBudget, isStoppedSupplier, activeBreakSession
+            level, companion, accessPolicy, pos, face, remainingBreakBudget, isStoppedSupplier, activeBreakSession,
+            aimHint, expectedBlockId
         );
         this.activeBreakSession = (res.status() == WorldInteractions.Status.IN_PROGRESS) ? res.session() : null;
         return res;
