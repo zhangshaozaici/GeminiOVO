@@ -1066,8 +1066,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             "break_budget", integer, "place_budget", integer));
         Map<String, Object> stepArraySchema = Map.of(
             "type", "array",
-            "description", "Batch known actions. harvest_blocks requires pos, radius, block_ids and max_blocks, never count. For other fields use observe(scope='actions', query=<type>).",
-            "items", Map.of("type", "object", "required", List.of("id", "type"), "properties", Map.of(
+            "description", "Use pos={x,y,z} (place_block targets the replaceable cell). harvest_blocks needs pos,radius,block_ids,max_blocks. Repeat positional actions with {id,for_each_pos,body_steps} instead of type. Body omits id and pos. Up to " + PositionBatch.MAX_EXPANDED_STEPS + " expanded steps.",
+            "items", Map.of("type", "object", "required", List.of("id"),
+                "oneOf", List.of(Map.of("required", List.of("type")), Map.of("required", List.of("for_each_pos", "body_steps"))),
+                "properties", Map.of(
+                "for_each_pos", Map.of("description", "Ordered [{x,y,z},...] or {start:{x,y,z}, stride:{x,y,z}, count:N}"),
+                "body_steps", Map.of("type", "array", "items", Map.of("type", "object")),
                 "type", Map.of("type", "string", "enum", stepTypes),
                 "id", Map.of("type", "string"),
                 "pos", Map.of("type", "object", "properties", Map.of("x", integer, "y", integer, "z", integer)),
@@ -2149,8 +2153,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ? args.get("priority").getAsString() : "normal";
         PlanBudgetDto budget = parseBudget(args.has("budget") && args.get("budget").isJsonObject()
             ? args.getAsJsonObject("budget") : null);
-        List<PlanStepDto> steps = parseSteps(args.has("steps") && args.get("steps").isJsonArray()
-            ? args.getAsJsonArray("steps") : null);
+        List<PlanStepDto> steps;
+        try {
+            steps = parseSteps(args.has("steps") && args.get("steps").isJsonArray() ? args.getAsJsonArray("steps") : null);
+        } catch (IllegalArgumentException invalid) {
+            return error("INVALID_PARAMS", invalid.getMessage());
+        }
 
         CompanionPlayer companion = companionLifecycle.getCompanion();
         ServerLevel compLevel = companion != null ? companion.serverLevel() : server.overworld();
@@ -2453,7 +2461,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
         String jobId = args.get("job_id").getAsString();
         int expectedRev = args.get("expected_rev").getAsInt();
-        List<PlanStepDto> tail = parseSteps(args.getAsJsonArray("tail_steps"));
+        if (!args.get("tail_steps").isJsonArray()) return error("INVALID_PARAMS", "tail_steps must be an array");
+        List<PlanStepDto> tail;
+        try {
+            tail = parseSteps(args.getAsJsonArray("tail_steps"));
+        } catch (IllegalArgumentException invalid) {
+            return error("INVALID_PARAMS", invalid.getMessage());
+        }
 
         CompanionPlayer companion = companionLifecycle.getCompanion();
         ServerLevel compLevel = companion != null ? companion.serverLevel() : server.overworld();
@@ -2998,22 +3012,26 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     static List<PlanStepDto> parseSteps(@Nullable JsonArray arr) {
-        if (arr == null) return List.of();
+        return arr == null ? List.of() : parseSteps(PositionBatch.expand(arr), 0);
+    }
+
+    private static List<PlanStepDto> parseSteps(JsonArray arr, int depth) {
+        if (depth > ActionRegistry.MAX_NESTING_DEPTH) throw new IllegalArgumentException("Plan nesting too deep");
         List<PlanStepDto> steps = new ArrayList<>(arr.size());
         int idx = 0;
         for (JsonElement el : arr) {
-            if (!el.isJsonObject()) continue;
+            if (!el.isJsonObject()) throw new IllegalArgumentException("Each plan step must be an object");
             JsonObject o = el.getAsJsonObject();
+            if (o.has("for_each_pos") || !o.has("type") || !o.get("type").isJsonPrimitive()) {
+                throw new IllegalArgumentException("Expected action type or top-level for_each_pos");
+            }
             String id = o.has("id") && !o.get("id").isJsonNull() ? o.get("id").getAsString() : ("step_" + idx);
-            String type = o.has("type") && !o.get("type").isJsonNull() ? o.get("type").getAsString() : "";
-
+            String type = o.get("type").getAsString();
             BlockPosDto targetPos = null;
-            if (o.has("pos") && o.get("pos").isJsonObject()) {
-                targetPos = parsePos(o.getAsJsonObject("pos"));
-            } else if (o.has("target") && o.get("target").isJsonObject()) {
-                targetPos = parsePos(o.getAsJsonObject("target"));
-            } else if (o.has("origin") && o.get("origin").isJsonObject()) {
-                targetPos = parsePos(o.getAsJsonObject("origin"));
+            for (String field : List.of("pos", "target", "origin")) {
+                if (!o.has(field) || o.get(field).isJsonNull()) continue;
+                if (targetPos != null) throw new IllegalArgumentException("Specify only one position per step");
+                targetPos = PositionBatch.position(o.get(field));
             }
 
             Double range = o.has("range") && !o.get("range").isJsonNull() ? o.get("range").getAsDouble() : null;
@@ -3028,11 +3046,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Long replyTo = o.has("reply_to") && !o.get("reply_to").isJsonNull() ? o.get("reply_to").getAsLong() : null;
             String condition = o.has("condition") && !o.get("condition").isJsonNull() ? o.get("condition").getAsString() : null;
             List<PlanStepDto> thenSteps = o.has("then_steps") && o.get("then_steps").isJsonArray()
-                ? parseSteps(o.getAsJsonArray("then_steps")) : List.of();
+                ? parseSteps(o.getAsJsonArray("then_steps"), depth + 1) : List.of();
             List<PlanStepDto> elseSteps = o.has("else_steps") && o.get("else_steps").isJsonArray()
-                ? parseSteps(o.getAsJsonArray("else_steps")) : List.of();
+                ? parseSteps(o.getAsJsonArray("else_steps"), depth + 1) : List.of();
             List<PlanStepDto> bodySteps = o.has("body_steps") && o.get("body_steps").isJsonArray()
-                ? parseSteps(o.getAsJsonArray("body_steps")) : List.of();
+                ? parseSteps(o.getAsJsonArray("body_steps"), depth + 1) : List.of();
             Integer maxIterations = o.has("max_iterations") && !o.get("max_iterations").isJsonNull()
                 ? o.get("max_iterations").getAsInt() : null;
             Integer slotIndex = o.has("slot_index") && !o.get("slot_index").isJsonNull()

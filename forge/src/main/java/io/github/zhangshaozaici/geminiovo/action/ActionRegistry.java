@@ -436,6 +436,11 @@ public final class ActionRegistry {
         return REGISTRY.values();
     }
 
+    public static boolean requiresPosition(String type) {
+        ActionMetadata metadata = METADATA.get(type);
+        return metadata != null && metadata.requiredParams().contains("pos");
+    }
+
     public static Set<String> allTypes() {
         return REGISTRY.keySet();
     }
