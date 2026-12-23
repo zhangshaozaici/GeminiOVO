@@ -57,7 +57,8 @@ jobs:
       - name: Exercise the read-only telemetry recorder against a local MCP endpoint
         run: |
           node --check tools/telemetry-recorder.mjs
-          node --test tools/telemetry-recorder.test.mjs
+          node --check tools/host-usage-align.mjs
+          node --test tools/telemetry-recorder.test.mjs tools/host-usage-align.test.mjs
       - name: Run all core checks
         working-directory: forge
         run: ./gradlew --no-daemon --continue reviewGate check
