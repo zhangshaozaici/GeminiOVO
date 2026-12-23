@@ -59,14 +59,14 @@ function extractToolPayload(parsed) {
   return null;
 }
 
-function buildToolResultRpc(id, payload, isError = false) {
+function buildToolResultRpc(id, payload, compact) {
   return {
     jsonrpc: "2.0",
     id,
     result: {
-      structuredContent: payload,
+      ...(!compact && { structuredContent: payload }),
       content: [{ type: "text", text: JSON.stringify(payload) }],
-      isError,
+      isError: false,
     },
   };
 }
@@ -286,6 +286,7 @@ async function submitSplitPlan(msg, generation) {
       jobId: typeof payload.job_id === "string" && payload.job_id.trim() ? payload.job_id : null,
       after,
       active: isActiveJobStatus(payload.status),
+      compact: args.compact === true,
       waitS,
       generation,
     };
@@ -328,6 +329,7 @@ async function waitForSplitPlan(ctx) {
         wait_mode: "attention",
         summary: true,
         brief_state: true,
+        ...(ctx.compact && { compact: true }),
       };
       if (ctx.jobId) {
         getEventsArgs.job_id = ctx.jobId;
@@ -352,21 +354,21 @@ async function waitForSplitPlan(ctx) {
           continue;
         }
         if (ctx.msgId !== undefined) {
-          sendLine(buildToolResultRpc(ctx.msgId, buildInterruptedResult(ctx.payload, ctx.after), false));
+          sendLine(buildToolResultRpc(ctx.msgId, buildInterruptedResult(ctx.payload, ctx.after), ctx.compact));
         }
         return;
       }
       if (closing) return;
       if (!res) {
         if (ctx.msgId !== undefined) {
-          sendLine(buildToolResultRpc(ctx.msgId, buildInterruptedResult(ctx.payload, ctx.after), false));
+          sendLine(buildToolResultRpc(ctx.msgId, buildInterruptedResult(ctx.payload, ctx.after), ctx.compact));
         }
         return;
       }
       const evPayload = extractToolPayload(res.parsed);
       if (!evPayload || evPayload.ok !== true || res.parsed.error) {
         if (ctx.msgId !== undefined) {
-          sendLine(buildToolResultRpc(ctx.msgId, buildInterruptedResult(ctx.payload, ctx.after), false));
+          sendLine(buildToolResultRpc(ctx.msgId, buildInterruptedResult(ctx.payload, ctx.after), ctx.compact));
         }
         return;
       }
@@ -379,7 +381,7 @@ async function waitForSplitPlan(ctx) {
         continue;
       }
       if (ctx.msgId !== undefined) {
-        sendLine(buildToolResultRpc(ctx.msgId, mergeSplitResult(ctx.payload, evPayload), false));
+        sendLine(buildToolResultRpc(ctx.msgId, mergeSplitResult(ctx.payload, evPayload), ctx.compact));
       }
       return;
     }

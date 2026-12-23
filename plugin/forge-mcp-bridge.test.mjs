@@ -463,3 +463,15 @@ test("all read-only tools bypass waiting plan_submit while write order stays pre
     await mock.close();
   }
 });
+
+test("compact split waits preserve the requested projection and emit one JSON copy", async () => {
+  await withBridge({ submitStatus: "completed" }, {}, async (bridge, mock) => {
+    const { rpc } = await bridge.tool("compact", "plan_submit", submit({ wait_s: 1, compact: true }));
+    assert.equal(mock.count("get_events", args => args.compact === true), 1);
+    assert.equal(rpc.result.structuredContent, undefined);
+    const payload = JSON.parse(rpc.result.content[0].text);
+    assert.equal(payload.status, "completed");
+    assert.equal(payload.brief_state.job.job_id, payload.job_id);
+    assert.equal(mock.count("plan_submit"), 1);
+  });
+});

@@ -145,6 +145,8 @@ public final class ObservationStore {
 
     private final AtomicLong snapshotVersion = new AtomicLong(1);
     private final AtomicLong sameTickEpoch = new AtomicLong(1);
+    // IDs leave the process. A reconnecting host can still hold a baseline from a previous server.
+    private final String deltaPrefix = "obs-" + Long.toUnsignedString(java.util.UUID.randomUUID().getLeastSignificantBits(), 36) + "-";
     private final AtomicLong deltaSnapshotSeq = new AtomicLong(1);
     private final Map<AccessPolicy.DimensionPos, CachedContainerSummary> containerCache = new ConcurrentHashMap<>();
     private final Object sameTickLock = new Object();
@@ -376,7 +378,7 @@ public final class ObservationStore {
             return freshFullPayload;
         }
         Map<String, Object> frozenFresh = freezeMap(freshFullPayload);
-        String snapshotId = "obs-" + deltaSnapshotSeq.getAndIncrement();
+        String snapshotId = deltaPrefix + deltaSnapshotSeq.getAndIncrement();
         long activeVersion = snapshotVersion.get();
         int freshBytes = compactJsonBytes(frozenFresh);
 

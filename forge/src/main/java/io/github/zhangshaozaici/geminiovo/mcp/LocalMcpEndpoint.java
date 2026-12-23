@@ -310,9 +310,9 @@ public final class LocalMcpEndpoint {
         result.put("capabilities", Map.of("tools", Map.of("listChanged", false)));
         result.put("serverInfo", Map.of("name", "geminiovo-forge", "version", modVersion));
         result.put("instructions", "Join with companion_join, then companion_status. Batch authorized steps with plan_submit "
-            + "(request_id, budget, wait_s, after). Read events and brief_state.job, including delivery. "
+            + "(request_id, budget, wait_s=15, after, compact=true). Read events and brief_state.job, including delivery. "
             + "While idle use get_events(wait_mode=attention, summary=true, brief_state=true). "
-            + "Use observe(scope=actions, query=<type>) for parameters. Stop immediately on owner request.");
+            + "Observe with want_delta=true then reuse snapshot_id as base_id. Query actions only for unknown parameters. Stop immediately on owner request.");
         sendJson(ex, 200, jsonRpcResult(idEl, result));
     }
 
@@ -367,7 +367,9 @@ public final class LocalMcpEndpoint {
         }
         Map<String, Object> payload = toolDispatcher.callTool(toolName, args, observerSession);
         boolean isErr = Boolean.FALSE.equals(payload.get("ok"));
-        sendJson(ex, 200, jsonRpcToolResult(idEl, payload, isErr));
+        boolean compact = args.has("compact") && args.get("compact").isJsonPrimitive()
+            && args.getAsJsonPrimitive("compact").isBoolean() && args.get("compact").getAsBoolean();
+        sendJson(ex, 200, jsonRpcToolResult(idEl, payload, isErr, compact));
     }
 
     private boolean isWritableToolCall(String toolName, JsonObject args) {
@@ -498,8 +500,14 @@ public final class LocalMcpEndpoint {
     }
 
     private static Map<String, Object> jsonRpcToolResult(JsonElement idEl, Map<String, Object> payload, boolean isError) {
+        return jsonRpcToolResult(idEl, payload, isError, false);
+    }
+
+    private static Map<String, Object> jsonRpcToolResult(
+        JsonElement idEl, Map<String, Object> payload, boolean isError, boolean compact
+    ) {
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("structuredContent", payload);
+        if (!compact) result.put("structuredContent", payload);
         result.put("content", List.of(Map.of("type", "text", "text", GSON.toJson(payload))));
         result.put("isError", isError);
         return jsonRpcResult(idEl, result);

@@ -1140,6 +1140,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("offset", Map.of("type", "integer"));
         observeProps.put("base_id", Map.of("type", "string"));
         observeProps.put("want_delta", Map.of("type", "boolean"));
+        observeProps.put("compact", Map.of("type", "boolean", "description", "Return one JSON text copy only."));
 
         return List.of(
             toolDef("companion_join", "Join the persistent survival companion into the current world save (idempotent).",
@@ -1148,14 +1149,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("request_id", Map.of("type", "string")), List.of()),
             toolDef("companion_status", "Read current companion survival state, binding, stop lock, Kotlin engine, and optional runtime metrics.",
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
-            toolDef("observe", "Observe a small scope. inventory omits slot rules unless include_menu=true or detail=full. actions lists types, query names one action. recipes accepts query/limit/offset for browsing or recipe_id for a single check.",
+            toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id.",
                 observeProps, List.of("scope")),
-            toolDef("plan_submit", "Submit bounded steps once with request_id and explicit budgets. Set wait_s and after to include events, cursor and brief_state.job on completion, interruption or timeout. Check status and delivery, never replay on timeout.",
+            toolDef("plan_submit", "Batch authorized steps with request_id and budgets. wait_s=15, after and compact=true return events, cursor and brief_state.job without repeated inventory. For rows use for_each_pos. Check status and delivery. Never replay on timeout.",
                 Map.of(
                     "request_id", Map.of("type", "string"),
                     "goal", Map.of("type", "string"),
                     "priority", Map.of("type", "string", "enum", List.of("normal", "preempt", "urgent")),
                     "budget", budgetSchema,
+                    "compact", Map.of("type", "boolean"),
                     "wait_s", Map.of("type", "number", "minimum", 0, "maximum", 45),
                     "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed event cursor. Defaults to the cursor just before submission."),
                     "steps", stepArraySchema
@@ -1187,6 +1189,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "summary", Map.of("type", "boolean"),
                     "full_state", Map.of("type", "boolean"),
                     "brief_state", Map.of("type", "boolean"),
+                    "compact", Map.of("type", "boolean", "description", "Keep decisions and delivery, omit repeated inventory and instance metadata."),
                     "job_id", Map.of("type", "string", "description", "Optional job_id scope for attention-mode waits."),
                     "continuation", Map.of("type", "boolean", "description", "Internal bridge marker for a paired split plan_submit wait continuation.")
                 ), List.of()),
@@ -1492,7 +1495,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
         String baseId = optString(args, "base_id");
         boolean wantDelta = args.has("want_delta") && !args.get("want_delta").isJsonNull()
-            && args.get("want_delta").getAsBoolean();
+            ? args.get("want_delta").getAsBoolean() : baseId != null && !baseId.isBlank();
         BlockPosDto openContainerPos = actionExecutor.getOpenContainerPos();
         String normalizedQuery = normalizeObserveQueryKey(
             scope, args, center, requestedDim, blockPos, openContainerPos, environmentMemory.revision()
@@ -1594,7 +1597,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 String normId = normalizeObserveLower(itemFilter);
                 String normTag = normalizeObserveTag(optString(args, "tag"));
                 yield "center=" + center.key() + "|r=" + scanRadius + "|vr=" + vRadius
-                    + "|lim=" + limit + "|id=" + normId + "|tag=" + normTag;
+                    + "|lim=" + limit + "|id=" + normId + "|tag=" + normTag
+                    + "|detail=" + normalizeObserveLower(optString(args, "detail"));
             }
             case "schematic" -> {
                 int rawRadius = args != null && args.has("radius") && !args.get("radius").isJsonNull()
@@ -1763,6 +1767,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return h;
     }
 
+    private static final Set<String> BLOCK_PROPERTIES = Set.of(
+        "type", "half", "waterlogged", "facing", "axis", "open", "powered", "level", "age", "lit", "shape"
+    );
+
     private Map<String, Object> computeObserve(
         String scope,
         JsonObject args,
@@ -1872,13 +1880,28 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 targetLevel, center, scanRadius, vRadius, itemFilter, tagFilter, limit
             );
             List<Map<String, Object>> blocks = new ArrayList<>(scan.blocks().size());
+            String detail = normalizeObserveLower(optString(args, "detail"));
             for (var b : scan.blocks()) {
-                blocks.add(Map.of(
-                    "pos", posToMap(b.pos()),
-                    "block_id", b.blockId(),
-                    "dimension", b.dimensionId(),
-                    "distance", round3(b.distance())
-                ));
+                Map<String, Object> entry = new LinkedHashMap<>();
+                entry.put("pos", posToMap(b.pos()));
+                entry.put("block_id", b.blockId());
+                if (!"summary".equals(detail)) {
+                    entry.put("dimension", b.dimensionId());
+                    entry.put("distance", round3(b.distance()));
+                }
+                if ("full".equals(detail)) {
+                    var pos = b.pos().toBlockPos();
+                    // Only enrich the returned, access-filtered cells. Never load chunks for extra properties.
+                    if (targetLevel.hasChunkAt(pos)) {
+                        var state = targetLevel.getBlockState(pos);
+                        Map<String, String> properties = new LinkedHashMap<>();
+                        state.getValues().forEach((prop, value) -> {
+                            if (BLOCK_PROPERTIES.contains(prop.getName())) properties.put(prop.getName(), value.toString());
+                        });
+                        if (!properties.isEmpty()) entry.put("properties", properties);
+                    }
+                }
+                blocks.add(entry);
             }
             List<Map<String, Object>> palette = new ArrayList<>(scan.palette().size());
             for (var pe : scan.palette()) {
@@ -2169,7 +2192,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             result.remove("next_action");
         }
         result.put("brief_state", brief);
-        return result;
+        return compactIfRequested(args, result);
     }
 
     private Map<String, Object> handlePlanSubmit(JsonObject args) {
@@ -2655,7 +2678,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         EventCursor.PollResult poll = scopedAttention
             ? cursor.pollForJob(after, waitS, summary, jobId)
             : cursor.poll(after, waitS, waitMode, summary);
-        return formatPollResult(
+        return compactIfRequested(args, formatPollResult(
             cursor,
             poll,
             "attention".equalsIgnoreCase(waitMode),
@@ -2665,7 +2688,30 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             fullStateSupplier,
             briefStateSupplier,
             jobSummaryLookup
-        );
+        ));
+    }
+
+    /** Only project response-local maps. Published snapshots and receipt evidence stay immutable. */
+    private static Map<String, Object> compactIfRequested(@Nullable JsonObject args, Map<String, Object> result) {
+        if (args == null || !args.has("compact") || !args.get("compact").isJsonPrimitive()
+            || !args.getAsJsonPrimitive("compact").isBoolean() || !args.get("compact").getAsBoolean()
+            || !(result.get("brief_state") instanceof Map<?, ?> source)) return result;
+        Map<String, Object> brief = new LinkedHashMap<>();
+        for (String key : List.of("stopped", "dimension", "position", "health", "food_level", "main_hand",
+            "off_hand", "active_job_id", "pending_deliveries")) {
+            Object value = source.get(key);
+            if (value != null && (!(value instanceof List<?> list) || !list.isEmpty())) brief.put(key, value);
+        }
+        if (source.get("job") instanceof Map<?, ?> job) {
+            Map<String, Object> fields = new LinkedHashMap<>();
+            job.forEach((key, value) -> {
+                if (key instanceof String name && value != null && !name.equals("ok") && !name.equals("detail_mode")
+                    && !(value instanceof List<?> list && list.isEmpty())) fields.put(name, value);
+            });
+            brief.put("job", fields);
+        }
+        result.put("brief_state", brief);
+        return result;
     }
 
     private static boolean hasAttentionEvent(EventCursor cursor, List<Map<String, Object>> events, boolean attentionMode) {

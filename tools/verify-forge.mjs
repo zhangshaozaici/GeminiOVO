@@ -40,6 +40,7 @@ async function rpc(method, params = {}) {
 }
 async function call(name, args = {}) {
   const result = await rpc("tools/call", { name, arguments: args });
+  if (args.compact && result.structuredContent) throw Error("compact reply duplicated its JSON");
   const body = result.structuredContent ?? JSON.parse(result.content[0].text);
   if (!body.ok) throw Error(name + " rejected " + String(body.error_code).replace(/[^A-Z_]/g, ""));
   return body;
@@ -95,10 +96,11 @@ async function drive() {
   check(status.companion_present && status.alive && status.position, "join visible in companion_status");
   const origin = status.position;
   if (mode === "all" || mode === "observe") {
-    const request = { scope: "blocks", block_pos: origin, radius: 4, vertical_radius: 2, limit: 64, want_delta: true };
-    const base = await call("observe", request);
+    const request = { scope: "blocks", block_pos: origin, radius: 8, vertical_radius: 2, limit: 128,
+      item_filter: "minecraft:grass_block", compact: true };
+    const base = await call("observe", { ...request, want_delta: true });
     const next = await call("observe", { ...request, base_id: base.snapshot_id });
-    check(base.mode === "full" && base.blocks.blocks.length > 0 && next.mode === "unchanged" && next.base_id === base.snapshot_id,
+    check(base.mode === "full" && base.blocks.blocks.length === 128 && next.mode === "unchanged" && next.base_id === base.snapshot_id,
       "observe blocks then unchanged", { fullBytes: Buffer.byteLength(JSON.stringify(base)), unchangedBytes: Buffer.byteLength(JSON.stringify(next)) });
   }
   if (mode === "all" || mode === "plan") {
@@ -152,6 +154,7 @@ async function drive() {
     const query = await call("plan_query", { request_id: args.request_id, detail: "summary" });
     console.log("Batch status", query.status, query.completed_steps, query.pause_reason ?? "");
     if (query.status !== "completed") console.log("Blocker", (query.detail ?? "").replace(/[^A-Za-z _]/g, "").slice(0,90));
+    check(!("inventory_counts" in result.brief_state) && result.brief_state.job.job_id === query.job_id, "compact receipt belongs to the submitted job");
     check(query.status === "completed" && query.completed_steps === 6 && result.status === query.status &&
       (await scan("minecraft:cobblestone")) === count && await inventory() === 0,
       "one submission replaces three cells and consumes three blocks", { completed: query.completed_steps, requestBytes: Buffer.byteLength(JSON.stringify(args)),
