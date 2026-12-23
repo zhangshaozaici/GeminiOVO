@@ -87,18 +87,56 @@ if (process.platform === "win32") {
     assert.equal(code, 1);
     assert.match(read(dir, "recorder-error.log"), /node_exit/);
   });
+
+  test("Windows launcher runs when both launcher and recorder live in a Unicode directory", async t => {
+    const base = workspace(t);
+    const scriptDir = path.join(base, "启动器 目录");
+    const cwdDir = path.join(base, "工作 目录");
+    const logDir = path.join(base, "日志 目录");
+    fs.mkdirSync(scriptDir, { recursive: true });
+    fs.mkdirSync(cwdDir, { recursive: true });
+    fs.mkdirSync(logDir, { recursive: true });
+    const launcher = path.join(scriptDir, "start-telemetry-silent.vbs");
+    fs.copyFileSync(path.join(path.dirname(script), "start-telemetry-silent.vbs"), launcher);
+    fs.copyFileSync(script, path.join(scriptDir, "telemetry-recorder.mjs"));
+    const host = path.join(process.env.SystemRoot, "System32", "wscript.exe");
+    const child = spawn(host, ["//B", "//NoLogo", launcher], {
+      cwd: cwdDir, windowsHide: true, timeout: 10000,
+      env: {
+        ...process.env, GEMINI_OVO_FORGE_HOME: logDir, GEMINI_OVO_TELEMETRY_DIR: logDir,
+        GEMINI_OVO_TELEMETRY_IDLE_SECONDS: "1",
+      },
+    });
+    const [code] = await once(child, "close");
+    assert.equal(code, 0);
+    assert.match(read(logDir, "recorder.log"), /waiting[\s\S]*wait_timeout/);
+    assert.equal(read(logDir, "recorder-error.log"), "");
+    assert.ok(!fs.existsSync(path.join(logDir, ".recorder.pid")));
+  });
 }
 
 test("invalid endpoint and quiet failures remain diagnosable without exposing the endpoint", async t => {
-  const dir = workspace(t);
-  fs.writeFileSync(path.join(dir, "runtime-endpoint.json"), JSON.stringify({
-    url: "https://example.invalid/" + privateText, token: privateText,
-  }));
-  const { done } = start(t, dir, "--wait-timeout", "1");
-  const result = await done;
-  const errors = read(dir, "recorder-error.log");
-  assert.match(errors, /invalid_endpoint/);
-  assert.ok(![result.output, errors, read(dir, "recorder.log")].join("").includes(privateText));
+  const cases = [
+    { name: "https_url", body: JSON.stringify({ url: "https://example.invalid/" + privateText, token: privateText }), code: /invalid_endpoint/ },
+    { name: "bad_port", body: JSON.stringify({ url: "http://127.0.0.1:99999/mcp", token: privateText }), code: /invalid_endpoint/ },
+    { name: "non_object_json", body: "null", code: /invalid_endpoint/ },
+    { name: "missing_token", body: JSON.stringify({ url: "http://127.0.0.1:38472/mcp" }), code: /missing_token/ },
+    { name: "permanent_malformed", body: `{"url":"http://127.0.0.1:38472/mcp","token":"${privateText}"`, code: /invalid_endpoint/ },
+  ];
+  for (const tc of cases) {
+    const dir = path.join(workspace(t), tc.name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "runtime-endpoint.json"), tc.body);
+    const { done } = start(t, dir, "--wait-timeout", "1");
+    const result = await done;
+    assert.equal(result.code, 0, tc.name);
+    assert.equal(result.output, "", tc.name);
+    const errors = read(dir, "recorder-error.log");
+    assert.match(errors, tc.code, tc.name);
+    assert.match(read(dir, "recorder.log"), /wait_timeout/, tc.name);
+    assert.equal(fs.existsSync(path.join(dir, ".recorder.pid")), false, tc.name);
+    assert.ok(![result.output, errors, read(dir, "recorder.log")].join("").includes(privateText), tc.name);
+  }
 });
 
 test("real recorder polls read-only MCP, survives reconnect, records fresh receipts and separates worlds", async t => {
@@ -159,20 +197,29 @@ test("real recorder polls read-only MCP, survives reconnect, records fresh recei
   t.after(() => { server.closeAllConnections(); server.close(); });
   const publish = () => fs.writeFileSync(endpoint, JSON.stringify({
     url: "http://127.0.0.1:" + server.address().port + "/mcp", token: privateText,
+    pairing_link: "http://127.0.0.1:9/pair?code=" + privateText,
     world_name: privateText, world_id: privateText, instance_id: privateText + world,
   }));
   const summaries = () => fs.readdirSync(dir).filter(f => f.endsWith(".summary.json"));
   const { child, done } = start(t, dir, "--watch", "--wait-timeout", "2");
   await until(() => read(dir, "recorder.log").includes("waiting"), "recorder did not enter waiting state");
-  const duplicate = start(t, dir, "--wait-timeout", "1");
-  assert.equal((await duplicate.done).code, 0);
+  const duplicateWhileWaiting = start(t, dir, "--wait-timeout", "1");
+  assert.deepEqual(await duplicateWhileWaiting.done, { code: 0, output: "" });
   assert.equal(Number(read(dir, ".recorder.pid")), child.pid);
+  assert.match(read(dir, "recorder.log"), /already_running/);
   publish();
   await until(() => queries >= 2 && polls >= 4, "same-world session did not recover");
   assert.deepEqual(calls.filter(([n]) => n === "get_events").slice(0, 3).map(c => c[1]), [0, 4, 4]);
+  const dupLogBefore = read(dir, "recorder.log").match(/already_running/g)?.length ?? 0;
+  const duplicateWhileRecording = start(t, dir, "--wait-timeout", "1");
+  assert.deepEqual(await duplicateWhileRecording.done, { code: 0, output: "" });
+  assert.equal(Number(read(dir, ".recorder.pid")), child.pid);
+  const dupLogAfter = read(dir, "recorder.log").match(/already_running/g)?.length ?? 0;
+  assert.equal(dupLogAfter, dupLogBefore + 1, "duplicate start while recording must log already_running");
   fs.unlinkSync(endpoint);
   await until(() => summaries().length === 1, "first summary missing");
   const first = JSON.parse(read(dir, summaries()[0]));
+  assert.equal(first.end_reason, "endpoint_removed");
   assert.equal(first.jobs_recorded, 1);
   assert.equal(first.job_outcomes.completed, 1);
   assert.equal(first.total_delivered, 2);
@@ -193,9 +240,209 @@ test("real recorder polls read-only MCP, survives reconnect, records fresh recei
   fs.unlinkSync(endpoint);
   await until(() => summaries().length === 2, "second summary missing");
   assert.deepEqual(await done, { code: 0, output: "" });
+  assert.equal(fs.existsSync(path.join(dir, ".recorder.pid")), false);
+  const mainLog = read(dir, "recorder.log");
+  assert.match(mainLog, /waiting/);
+  assert.match(mainLog, /recording /);
+  assert.match(mainLog, /first_sample /);
+  assert.match(mainLog, /reconnected/);
+  assert.match(mainLog, /saved .* endpoint_removed/);
+  assert.match(read(dir, "recorder-error.log"), /retry http_404/);
   assert.ok(initializes >= 3 && closed >= 2);
   assert.ok(calls.every(([n, , authed]) => authed && ["get_events", "companion_status", "plan_query"].includes(n)));
+  const url = "http://127.0.0.1:" + server.address().port + "/mcp";
   for (const file of fs.readdirSync(dir)) {
-    assert.ok(!file.includes(privateText) && !read(dir, file).includes(privateText), "private data in telemetry");
+    const content = read(dir, file);
+    assert.ok(!file.includes(privateText) && !content.includes(privateText), "private data in telemetry");
+    assert.ok(!content.includes(url), "endpoint URL leaked in telemetry");
+  }
+});
+
+function createSimpleMcpServer(t, { onEvents } = {}) {
+  let initializes = 0;
+  let closed = 0;
+  const eventCursors = [];
+  const server = http.createServer(async (req, res) => {
+    if (req.method === "DELETE") {
+      closed++;
+      res.writeHead(204).end();
+      return;
+    }
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const msg = JSON.parse(body);
+    const reply = result => res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }));
+    if (msg.method === "initialize") {
+      res.setHeader("MCP-Session-Id", "session-" + ++initializes);
+      return reply({ protocolVersion: "2025-11-25" });
+    }
+    if (msg.method === "notifications/initialized") return res.writeHead(202).end();
+    const { name, arguments: args } = msg.params;
+    if (name === "get_events") {
+      eventCursors.push(args.after);
+      const payload = onEvents ? onEvents(args, eventCursors.length) : { ok: true, cursor: args.after, events: [] };
+      return reply({ structuredContent: payload });
+    }
+    return reply({ structuredContent: { ok: true, owner_bound: true, metrics: { tick_median_ms: 1, tick_p95_ms: 2 } } });
+  });
+  return {
+    async listen() {
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      t.after(() => { server.closeAllConnections(); server.close(); });
+      return `http://127.0.0.1:${server.address().port}/mcp`;
+    },
+    stats: () => ({ initializes, closed, eventCursors }),
+  };
+}
+
+test("transient malformed endpoint mid-recording retries without tearing down the live session", async t => {
+  const dir = workspace(t);
+  const endpoint = path.join(dir, "runtime-endpoint.json");
+  const mcp = createSimpleMcpServer(t, {
+    onEvents: (args, poll) => poll === 1
+      ? { ok: true, cursor: 7, events: [{ type: "plan_paused", seq: 7, tick: 10 }] }
+      : { ok: true, cursor: args.after, events: [] },
+  });
+  const url = await mcp.listen();
+  const validEp = JSON.stringify({
+    url, token: privateText, instance_id: "inst-1", world_id: "world-1", pairing_link: "geminiovo://" + privateText,
+  });
+  fs.writeFileSync(endpoint, validEp);
+  const { done } = start(t, dir, "--watch", "--wait-timeout", "3");
+  await until(() => read(dir, "recorder.log").includes("first_sample"), "first sample missing");
+  fs.writeFileSync(endpoint, `{"url":"${url}","token":"${privateText}"`);
+  await until(() => read(dir, "recorder-error.log").includes("retry invalid_endpoint"), "transient syntax error not logged");
+  fs.writeFileSync(endpoint, validEp);
+  await until(() => mcp.stats().eventCursors.length >= 2, "recorder did not resume polling after malformed write");
+  assert.equal(mcp.stats().initializes, 1, "live session should not be torn down on transient malformed JSON");
+  assert.equal(mcp.stats().closed, 0, "live session should not be closed on transient malformed JSON");
+  assert.deepEqual(mcp.stats().eventCursors.slice(0, 2), [0, 7]);
+  fs.unlinkSync(endpoint);
+  await until(() => fs.readdirSync(dir).filter(f => f.endsWith(".summary.json")).length === 1, "summary missing");
+  assert.deepEqual(await done, { code: 0, output: "" });
+  const summaries = fs.readdirSync(dir).filter(f => f.endsWith(".summary.json"));
+  assert.equal(summaries.length, 1);
+  assert.equal(JSON.parse(read(dir, summaries[0])).end_reason, "endpoint_removed");
+  for (const file of fs.readdirSync(dir)) {
+    assert.ok(!read(dir, file).includes(privateText) && !read(dir, file).includes(url), "private data leaked");
+  }
+});
+
+test("direct world_id switch settles previous session as instance_changed and resets cursor to 0", async t => {
+  const dir = workspace(t);
+  const endpoint = path.join(dir, "runtime-endpoint.json");
+  let world = "world-a";
+  const mcp = createSimpleMcpServer(t, {
+    onEvents: args => world === "world-a" && args.after === 0
+      ? { ok: true, cursor: 11, events: [{ type: "plan_paused", seq: 11, tick: 30 }] }
+      : { ok: true, cursor: args.after, events: [] },
+  });
+  const url = await mcp.listen();
+  const writeEp = worldId => fs.writeFileSync(endpoint, JSON.stringify({
+    url, token: privateText, instance_id: "same-inst", world_id: worldId,
+  }));
+  writeEp("world-a-" + privateText);
+  const { done } = start(t, dir, "--watch", "--wait-timeout", "2");
+  await until(() => mcp.stats().eventCursors.includes(11), "world-a cursor did not advance");
+  world = "world-b";
+  const beforeSwitch = mcp.stats().eventCursors.length;
+  writeEp("world-b-" + privateText);
+  const summaries = () => fs.readdirSync(dir).filter(f => f.endsWith(".summary.json")).sort();
+  await until(() => summaries().length === 1 && mcp.stats().eventCursors.length > beforeSwitch, "world-b did not start");
+  assert.equal(mcp.stats().eventCursors[beforeSwitch], 0, "world switch must reset event cursor to 0");
+  fs.unlinkSync(endpoint);
+  await until(() => summaries().length === 2, "second summary missing");
+  assert.deepEqual(await done, { code: 0, output: "" });
+  const parsed = summaries().map(f => JSON.parse(read(dir, f)));
+  const reasons = parsed.map(s => s.end_reason).sort();
+  assert.deepEqual(reasons, ["endpoint_removed", "instance_changed"]);
+  assert.notEqual(parsed[0].ndjson_file, parsed[1].ndjson_file);
+  assert.match(read(dir, "recorder.log"), /saved .* instance_changed/);
+  for (const file of fs.readdirSync(dir)) {
+    assert.ok(!file.includes(privateText) && !read(dir, file).includes(privateText) && !read(dir, file).includes(url));
+  }
+});
+
+test("transient OS lock on runtime-endpoint.json mid-recording recovers without losing the live session", async t => {
+  if (process.platform !== "win32" && process.getuid?.() === 0) {
+    t.skip("root bypasses chmod 000");
+  }
+  const dir = workspace(t);
+  const endpoint = path.join(dir, "runtime-endpoint.json");
+  const mcp = createSimpleMcpServer(t, {
+    onEvents: (args, poll) => poll === 1
+      ? { ok: true, cursor: 5, events: [{ type: "plan_paused", seq: 5, tick: 12 }] }
+      : { ok: true, cursor: args.after, events: [] },
+  });
+  const url = await mcp.listen();
+  fs.writeFileSync(endpoint, JSON.stringify({
+    url, token: privateText, instance_id: "inst-lock", world_id: "world-lock",
+  }));
+  const { done } = start(t, dir, "--watch", "--wait-timeout", "3");
+  await until(() => read(dir, "recorder.log").includes("first_sample"), "first sample missing");
+  const pollsBeforeLock = mcp.stats().eventCursors.length;
+  let releaseLock;
+  if (process.platform === "win32") {
+    const locker = spawn("powershell.exe", [
+      "-NoProfile", "-Command",
+      "$f=[IO.File]::Open($env:LOCK_TARGET,'Open','ReadWrite','None'); [Console]::Out.WriteLine('LOCKED'); [Console]::Out.Flush(); [Console]::In.ReadLine() | Out-Null; $f.Close()",
+    ], { env: { ...process.env, LOCK_TARGET: endpoint }, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+    let lockerOut = "";
+    locker.stdout.on("data", chunk => { lockerOut += chunk; });
+    const lockerDone = once(locker, "close");
+    releaseLock = async () => {
+      if (locker.exitCode !== null) return;
+      try { locker.stdin.end("\n"); } catch {}
+      const timer = setTimeout(() => {
+        if (locker.exitCode === null) locker.kill("SIGKILL");
+      }, 2000);
+      try { await lockerDone; } finally { clearTimeout(timer); }
+    };
+    t.after(releaseLock);
+    await until(() => lockerOut.includes("LOCKED"), "Windows exclusive lock was not acquired");
+    await until(() => read(dir, "recorder-error.log").includes("retry EBUSY"), "transient EBUSY not logged");
+  } else {
+    releaseLock = async () => {
+      try { fs.chmodSync(endpoint, 0o600); } catch {}
+    };
+    t.after(releaseLock);
+    fs.chmodSync(endpoint, 0o000);
+    await until(() => read(dir, "recorder-error.log").includes("retry EACCES"), "transient EACCES not logged");
+  }
+  await releaseLock();
+  await until(() => mcp.stats().eventCursors.length > pollsBeforeLock, "recorder did not resume after unlock");
+  assert.equal(mcp.stats().initializes, 1, "live session must survive transient endpoint file lock");
+  assert.equal(mcp.stats().closed, 0, "live session must not close on transient endpoint file lock");
+  assert.equal(mcp.stats().eventCursors[pollsBeforeLock], 5);
+  fs.unlinkSync(endpoint);
+  await until(() => fs.readdirSync(dir).filter(f => f.endsWith(".summary.json")).length === 1, "summary missing");
+  assert.deepEqual(await done, { code: 0, output: "" });
+  assert.equal(read(dir, "recorder-error.log").includes("fatal"), false);
+  for (const file of fs.readdirSync(dir)) {
+    assert.ok(!read(dir, file).includes(privateText) && !read(dir, file).includes(url));
+  }
+});
+
+test("permanently malformed endpoint mid-recording closes cleanly with connection_lost in single-world mode", async t => {
+  const dir = workspace(t);
+  const endpoint = path.join(dir, "runtime-endpoint.json");
+  const mcp = createSimpleMcpServer(t);
+  const url = await mcp.listen();
+  fs.writeFileSync(endpoint, JSON.stringify({
+    url, token: privateText, instance_id: "inst-bad", world_id: "world-bad",
+  }));
+  const { done } = start(t, dir);
+  await until(() => read(dir, "recorder.log").includes("first_sample"), "first sample missing");
+  fs.writeFileSync(endpoint, `{"url":"${url}","token":"${privateText}"`);
+  assert.deepEqual(await done, { code: 0, output: "" });
+  const summaries = fs.readdirSync(dir).filter(f => f.endsWith(".summary.json"));
+  assert.equal(summaries.length, 1);
+  assert.equal(JSON.parse(read(dir, summaries[0])).end_reason, "connection_lost");
+  assert.match(read(dir, "recorder-error.log"), /retry invalid_endpoint/);
+  assert.equal(fs.existsSync(path.join(dir, ".recorder.pid")), false);
+  for (const file of fs.readdirSync(dir)) {
+    if (file === "runtime-endpoint.json") continue;
+    assert.ok(!read(dir, file).includes(privateText) && !read(dir, file).includes(url));
   }
 });
