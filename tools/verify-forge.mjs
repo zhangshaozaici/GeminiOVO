@@ -12,7 +12,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "placement", "stop"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "placement", "batch", "stop"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 const dir = await mkdtemp(path.join(tmpdir(), "geminiovo-verify-"));
 const home = path.join(dir, "home");
@@ -126,6 +126,39 @@ async function drive() {
     console.log("Placement status", query.status, "displacement", now.position.x - start.x);
     check(query.status === "failed" && /occupied/.test(query.detail) && now.position.x === start.x &&
       now.position.z === start.z && await ground(), "occupied placement fails before movement and preserves block");
+  }
+  if (mode === "all" || mode === "batch") {
+    const start = (await call("companion_status")).position;
+    const first = { ...start, x: start.x + 2 };
+    const stride = { x: 0, y: 0, z: 1 };
+    const count = 3;
+    const scan = async id => (await call("observe", { scope: "blocks", block_pos: first, radius: 3,
+      vertical_radius: 1, item_filter: id, limit: 48 })).blocks.blocks.filter(b =>
+      b.pos.x === first.x && b.pos.y === first.y && b.pos.z >= first.z && b.pos.z < first.z + count).length;
+    // Only seed the disposable server. All actions under test go through the mod's normal controller.
+    child.stdin.write("give @a minecraft:cobblestone 3\n");
+    child.stdin.write("fill " + [first.x, first.y, first.z, first.x, first.y, first.z + 2].join(" ") + " minecraft:dirt\n");
+    for (let i = 0; i < 40 && (await scan("minecraft:dirt")) !== count; i++) await sleep(100);
+    check((await scan("minecraft:dirt")) === count, "three replaceable work targets seeded");
+    const inventory = async () => (await call("observe", { scope: "inventory", item_filter: "minecraft:cobblestone" }))
+      .inventory.reduce((n, item) => n + item.count, 0);
+    check(await inventory() === 3, "three blocks in companion inventory");
+    const args = { request_id: "batch", goal: "replace three blocks", wait_s: 18, compact: true,
+      budget: { max_ticks: 320, max_steps: 6, break_budget: 3, place_budget: 3 },
+      steps: [{ id: "row", for_each_pos: { start: first, stride, count }, body_steps: [
+        { type: "break_block" }, { type: "place_block", item_id: "minecraft:cobblestone", auto_equip: true }
+      ] }] };
+    const result = await call("plan_submit", args);
+    const query = await call("plan_query", { request_id: args.request_id, detail: "summary" });
+    console.log("Batch status", query.status, query.completed_steps, query.pause_reason ?? "");
+    if (query.status !== "completed") console.log("Blocker", (query.detail ?? "").replace(/[^A-Za-z _]/g, "").slice(0,90));
+    check(query.status === "completed" && query.completed_steps === 6 && result.status === query.status &&
+      (await scan("minecraft:cobblestone")) === count && await inventory() === 0,
+      "one submission replaces three cells and consumes three blocks", { completed: query.completed_steps, requestBytes: Buffer.byteLength(JSON.stringify(args)),
+        responseBytes: Buffer.byteLength(JSON.stringify(result)) });
+    const duplicate = await call("plan_submit", { ...args, wait_s: 0 });
+    check(duplicate.deduplicated && duplicate.job_id === result.job_id && await scan("minecraft:cobblestone") === count,
+      "same request returns original job without replay");
   }
   if (mode === "all" || mode === "stop") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });

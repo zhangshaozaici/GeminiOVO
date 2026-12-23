@@ -851,6 +851,13 @@ public final class ActionExecutor {
             invalidatePreparedLookahead();
             return;
         }
+        PlanStepDto current = stepState.activeStep;
+        if (current != null && target.equals(current.targetPos()) && ActionRegistry.get(current.type()).mutatesWorld()) {
+            // The next click depends on a world state that does not exist yet.
+            invalidatePreparedLookahead();
+            return;
+        }
+        if (!companion.onGround() || companion.getDeltaMovement().horizontalDistanceSqr() > 0.0004) return;
         String type = nextStep.type();
         TargetReachPolicy.ActionKind kind = switch (type) {
             case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
@@ -930,23 +937,8 @@ public final class ActionExecutor {
                 ));
                 return;
             }
-            TerrainSnapshot snap = TerrainSnapshot.capture(level, originPos, target, 6, accessPolicy);
-            PathSearch.InteractionGoal goal = new PathSearch.InteractionGoal(
-                kind, face, null, companion.isShiftKeyDown(), true, null,
-                pathFollower.getLastStandPos(), readBudget, supportFilter, fluidMode
-            );
-            PathSearch.InteractionPathResult iRes = PathSearch.findInteractionPath(
-                snap, originPos, target, 1500, PathSearch.SearchOptions.DEFAULT, goal
-            );
-            if (iRes.found()) {
-                replacePreparedNextStep(new PreparedStepHint(
-                    jobId, planRev, nextStep.id(), type, dimId, target, face, fluidMode,
-                    originPos, eyeY, iRes.hitCandidate(), iRes.standPos(),
-                    iRes.path().waypoints(), iRes.path().actions(), effectiveHand
-                ));
-            } else {
-                replacePreparedNextStep(null);
-            }
+            // The active follower owns expensive interaction routes and validates the live stance.
+            replacePreparedNextStep(null);
         } finally {
             for (int i = 0; i < readBudget.raycastsUsed(); i++) this.sharedTickBudget.tryConsumeRaycast();
             for (int i = 0; i < readBudget.candidatesUsed(); i++) this.sharedTickBudget.tryConsumeCandidate();
