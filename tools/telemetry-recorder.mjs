@@ -51,13 +51,21 @@ function log(message, error = false) {
   if (!opts.quiet) (error ? process.stderr : process.stdout).write(line);
 }
 
+const TRANSIENT_FS_CODES = new Set(["EBUSY", "EPERM", "EACCES", "EAGAIN"]);
+
 function fault(code) {
   return Object.assign(new Error(code), { code });
 }
 
+function transientFault(code) {
+  return Object.assign(new Error(code), { code, transientEndpoint: true });
+}
+
 function errorCode(error) {
-  const code = error.cause?.code || error.code || error.name;
-  return typeof code === "string" && /^[a-zA-Z0-9_]+$/.test(code) ? code : "unknown_error";
+  for (const candidate of [error?.cause?.code, error?.code, error?.name]) {
+    if (typeof candidate === "string" && /^[a-zA-Z0-9_]+$/.test(candidate)) return candidate;
+  }
+  return "unknown_error";
 }
 
 function sleep(ms) {
@@ -91,15 +99,22 @@ function acquireLock() {
         if (isPidAlive(pid) || (!pid && Date.now() - fs.statSync(lockPath).mtimeMs < 10000)) {
           // A fresh launcher run may arrive just before the previous idle watcher expires.
           if (opts.watch && pid) {
-            const now = new Date();
-            fs.utimesSync(lockPath, now, now);
+            try {
+              const now = new Date();
+              fs.utimesSync(lockPath, now, now);
+            } catch { /* best-effort keepalive */ }
           }
           log("already_running");
           return false;
         }
         fs.unlinkSync(lockPath);
       } catch (race) {
-        if (race.code !== "ENOENT") throw race;
+        if (race.code === "ENOENT") continue;
+        if (TRANSIENT_FS_CODES.has(race.code)) {
+          log("already_running");
+          return false;
+        }
+        throw race;
       }
     }
   }
@@ -117,21 +132,35 @@ function releaseLock() {
 }
 
 function readEndpoint() {
-  let ep;
+  let raw;
   try {
-    ep = JSON.parse(fs.readFileSync(endpointPath, "utf8"));
+    raw = fs.readFileSync(endpointPath, "utf8");
   } catch (error) {
     if (error.code === "ENOENT") return null;
-    throw error instanceof SyntaxError ? fault("invalid_endpoint") : error;
+    if (TRANSIENT_FS_CODES.has(error.code)) throw transientFault(error.code);
+    throw error;
   }
-  const url = typeof ep?.url === "string" ? ep.url.trim() : "";
-  if (!/^http:\/\/(127\.0\.0\.1|localhost):\d{1,5}\/mcp$/.test(url)) throw fault("invalid_endpoint");
+  let ep;
+  try {
+    ep = JSON.parse(raw);
+  } catch (error) {
+    throw error instanceof SyntaxError ? transientFault("invalid_endpoint") : error;
+  }
+  if (!ep || typeof ep !== "object" || Array.isArray(ep)) throw fault("invalid_endpoint");
+  const url = typeof ep.url === "string" ? ep.url.trim() : "";
+  const match = /^http:\/\/(?:127\.0\.0\.1|localhost):(\d{1,5})\/mcp$/.exec(url);
+  const port = match ? Number(match[1]) : 0;
+  if (!match || port < 1 || port > 65535) throw fault("invalid_endpoint");
   let token = typeof ep.token === "string" && ep.token.trim() ? ep.token.trim() : null;
   if (!token) {
     for (const p of tokenPaths) {
-      if (fs.existsSync(p)) {
+      try {
         const val = fs.readFileSync(p, "utf8").trim();
         if (val) { token = val; break; }
+      } catch (error) {
+        if (error.code === "ENOENT") continue;
+        if (TRANSIENT_FS_CODES.has(error.code)) throw transientFault(error.code);
+        throw error;
       }
     }
   }
@@ -139,8 +168,8 @@ function readEndpoint() {
   return {
     url,
     token,
-    instanceId: ep.instance_id || "",
-    worldId: ep.world_id || "unknown_world",
+    instanceId: typeof ep.instance_id === "string" ? ep.instance_id : "",
+    worldId: typeof ep.world_id === "string" && ep.world_id.trim() ? ep.world_id.trim() : "unknown_world",
     modVersion: ep.mod_version || "",
     forgeVersion: ep.forge_version || "",
     kotlinVersion: ep.kotlin_version || "",
@@ -511,8 +540,10 @@ async function main() {
         if (lastError !== code) log("retry " + code, true);
         lastError = code;
         failures++;
-        await closeSession(connected, sid);
-        sid = null;
+        if (!error.transientEndpoint || failures >= 3) {
+          await closeSession(connected, sid);
+          sid = null;
+        }
         if (recording && !opts.watch && failures >= 3) {
           recording.finish("connection_lost");
           recording = null;
@@ -521,7 +552,11 @@ async function main() {
       }
       if (!sid && opts.waitTimeoutSec > 0 && Date.now() - waitingSince >= opts.waitTimeoutSec * 1000) {
         if (opts.watch) {
-          waitingSince = Math.max(waitingSince, fs.statSync(lockPath).mtimeMs);
+          try {
+            waitingSince = Math.max(waitingSince, fs.statSync(lockPath).mtimeMs);
+          } catch (err) {
+            if (err.code !== "ENOENT") throw err;
+          }
           if (Date.now() - waitingSince < opts.waitTimeoutSec * 1000) continue;
         }
         log("wait_timeout");
