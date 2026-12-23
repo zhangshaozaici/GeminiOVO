@@ -26,6 +26,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
@@ -162,6 +163,8 @@ public final class ActionExecutor {
         int smeltFuelRefillAttempts = 0;
         boolean smeltNoFuelWarned = false;
         int smeltCollectedTotal = 0;
+        int smeltBaselineOutputCount = 0;
+        boolean smeltReopenedAfterPreemption = false;
         List<ConcreteAllocation> pendingAllocations = List.of();
         int pendingAllocationIndex = 0;
         int allocationConfirmedTotal = 0;
@@ -171,7 +174,11 @@ public final class ActionExecutor {
         int activeResolvedCount = 0;
         int deliveryBaselineDelivered = 0;
         long deliveryWaitStartTick = -1L;
+        int dropAimWaitTicks = 0;
+        @Nullable Vec3 dropAimTarget = null;
         final List<UUID> deliveryEntityUuids = new ArrayList<>();
+        final List<String> deliveryBatchOpIds = new ArrayList<>();
+        boolean traversalMutatedThisStep = false;
         int sleepMaxWaitTicks = 0;
         int atomicRelocateAttempts = 0;
         @Nullable UUID combatTargetUuid = null;
@@ -200,6 +207,11 @@ public final class ActionExecutor {
             this.smeltFuelRefillAttempts = 0;
             this.smeltNoFuelWarned = false;
             this.smeltCollectedTotal = 0;
+            this.smeltBaselineOutputCount = 0;
+            this.smeltReopenedAfterPreemption = false;
+            this.dropAimWaitTicks = 0;
+            this.dropAimTarget = null;
+            this.traversalMutatedThisStep = false;
             resetAllocation();
             this.sleepMaxWaitTicks = 0;
             resetComposite();
@@ -216,6 +228,7 @@ public final class ActionExecutor {
             this.deliveryBaselineDelivered = 0;
             this.deliveryWaitStartTick = -1L;
             this.deliveryEntityUuids.clear();
+            this.deliveryBatchOpIds.clear();
         }
 
         void resetComposite() {
@@ -282,8 +295,10 @@ public final class ActionExecutor {
     private long wastedPathExpansions = 0L;
     @Nullable private String explicitToolItemId = null;
     private int explicitToolSlot = -1;
+    private long currentServerTick = Long.MIN_VALUE;
     private long lastWorldWriteTick = Long.MIN_VALUE;
     private int approachAimWaitTicks = 0;
+    @Nullable private BorrowedScaffold borrowedScaffold = null;
 
     final WorldActionHandler worldHandler = new WorldActionHandler(this);
     final MenuActionHandler menuHandler = new MenuActionHandler(this);
@@ -301,7 +316,13 @@ public final class ActionExecutor {
     }
 
     public void beginServerTick(long currentTick) {
+        this.currentServerTick = currentTick;
+        this.pathFollower.setExternalTick(currentTick);
         this.sharedTickBudget.resetIfNewTick(currentTick);
+    }
+
+    long getLastServerTick() {
+        return this.currentServerTick;
     }
 
     TargetReachPolicy.TickBudget tickBudget(long currentTick) {
@@ -450,9 +471,137 @@ public final class ActionExecutor {
         return stepState.activeStep != null;
     }
 
-    /** Preserve resolved intent and the frozen harvest, never a live player, menu, route or hit. */
-    public record SuspendedStep(PlanStepDto step, long dispatchedTick,
-                                @Nullable HarvestLoopPlanner.HarvestSession harvest, @Nullable String dimension) {}
+    public record BorrowedScaffold(
+        int prevSelected,
+        int swappedMainSlot,
+        int targetHotbarSlot,
+        @Nullable String prevHotbarItemId,
+        String scaffoldItemId
+    ) {}
+
+    void recordBorrowedScaffold(
+        int prevSelected,
+        int swappedMainSlot,
+        int targetHotbarSlot,
+        @Nullable String prevHotbarItemId,
+        String scaffoldItemId
+    ) {
+        if (this.borrowedScaffold != null || scaffoldItemId == null || scaffoldItemId.isBlank()) {
+            return;
+        }
+        this.borrowedScaffold = new BorrowedScaffold(
+            prevSelected, swappedMainSlot, targetHotbarSlot, prevHotbarItemId, scaffoldItemId
+        );
+    }
+
+    @Nullable
+    public BorrowedScaffold getBorrowedScaffold() {
+        return this.borrowedScaffold;
+    }
+
+    public static boolean canRestoreBorrowedScaffold(
+        boolean alive,
+        boolean selfMenu,
+        boolean cursorEmpty,
+        @Nullable String curHotbarId,
+        String expectedScaffoldId,
+        @Nullable String curMainId,
+        @Nullable String expectedPrevHotbarId,
+        int swappedMainSlot
+    ) {
+        if (!alive || !selfMenu || !cursorEmpty || expectedScaffoldId == null || expectedScaffoldId.isBlank()) {
+            return false;
+        }
+        if (!expectedScaffoldId.equals(curHotbarId)) {
+            return false;
+        }
+        if (swappedMainSlot >= 0) {
+            boolean mainEmpty = curMainId == null || curMainId.isBlank() || "minecraft:air".equals(curMainId);
+            boolean prevEmpty = expectedPrevHotbarId == null || expectedPrevHotbarId.isBlank()
+                || "minecraft:air".equals(expectedPrevHotbarId);
+            return prevEmpty ? mainEmpty : (mainEmpty || expectedPrevHotbarId.equals(curMainId));
+        }
+        return true;
+    }
+
+    public boolean restoreBorrowedScaffoldIfSafe(@Nullable CompanionPlayer companion) {
+        BorrowedScaffold borrow = this.borrowedScaffold;
+        if (borrow == null) {
+            return false;
+        }
+        if (companion == null || companion.getInventory() == null) {
+            return false;
+        }
+        boolean alive = companion.isAlive() && !companion.isRemoved();
+        boolean selfMenu = companion.containerMenu == companion.inventoryMenu;
+        boolean cursorEmpty = selfMenu && companion.inventoryMenu.getCarried().isEmpty();
+        if (!alive || !selfMenu || !cursorEmpty) {
+            return false;
+        }
+        this.borrowedScaffold = null;
+        if (borrow.targetHotbarSlot() < 0 || borrow.targetHotbarSlot() > 8
+            || borrow.prevSelected() < 0 || borrow.prevSelected() > 8) {
+            return false;
+        }
+        var inv = companion.getInventory();
+        String curHotbarId = PacketEvidenceBus.itemIdOf(inv.getItem(borrow.targetHotbarSlot()));
+        String curMainId = borrow.swappedMainSlot() >= 0 && borrow.swappedMainSlot() < inv.items.size()
+            ? PacketEvidenceBus.itemIdOf(inv.getItem(borrow.swappedMainSlot()))
+            : null;
+        if (!canRestoreBorrowedScaffold(
+            true, true, true, curHotbarId, borrow.scaffoldItemId(),
+            curMainId, borrow.prevHotbarItemId(), borrow.swappedMainSlot()
+        )) {
+            return false;
+        }
+        if (borrow.swappedMainSlot() >= 0) {
+            companion.inventoryMenu.clicked(borrow.swappedMainSlot(), borrow.targetHotbarSlot(), ClickType.SWAP, companion);
+            companion.inventoryMenu.broadcastChanges();
+        }
+        if (inv.selected == borrow.targetHotbarSlot() && inv.selected != borrow.prevSelected()) {
+            WorldInteractions.selectHotbar(companion, borrow.prevSelected());
+        }
+        return true;
+    }
+
+    public record SuspendedSmelt(
+        BlockPosDto furnacePos,
+        @Nullable String expectedOutputItemId,
+        int requestedCount,
+        int collectedTotal,
+        int baselineOutputCount,
+        long waitStartTick,
+        long maxWaitTicks,
+        int fuelRefillAttempts,
+        boolean noFuelWarned
+    ) {}
+
+    /** Preserve resolved intent and the frozen harvest/passive smelt, never a live player, menu, route or hit. */
+    public record SuspendedStep(
+        PlanStepDto step,
+        long dispatchedTick,
+        @Nullable HarvestLoopPlanner.HarvestSession harvest,
+        @Nullable String dimension,
+        @Nullable SuspendedSmelt smelt
+    ) {
+        public SuspendedStep(
+            PlanStepDto step,
+            long dispatchedTick,
+            @Nullable HarvestLoopPlanner.HarvestSession harvest,
+            @Nullable String dimension
+        ) {
+            this(step, dispatchedTick, harvest, dimension, null);
+        }
+    }
+
+    public boolean isPassivelyWaitingSmelt(@Nullable CompanionPlayer companion) {
+        return stepState.activeStep != null
+            && "smelt".equals(stepState.activeStep.type())
+            && "cooking".equals(stepState.smeltPhase)
+            && stepState.activeSmeltPos != null
+            && stepState.pendingCraft == null
+            && (companion == null || companion.containerMenu == null || companion.containerMenu.getCarried().isEmpty());
+    }
 
     public boolean hasInFlightWriteStep() {
         return stepState.actionIssued || stepState.activeOpId != null || stepState.pendingCraft != null
@@ -460,14 +609,47 @@ public final class ActionExecutor {
             || stepState.allocationConfirmedTotal > 0 || hasActiveBreakSession();
     }
 
+    public boolean hasInFlightWriteStep(@Nullable CompanionPlayer companion) {
+        if (isPassivelyWaitingSmelt(companion)
+            && !hasActiveBreakSession()
+            && stepState.activeOpId == null
+            && stepState.pendingCraft == null
+            && stepState.combatHitsIssued <= 0
+            && stepState.deliveryEntityUuids.isEmpty()
+            && stepState.allocationConfirmedTotal <= 0) {
+            return false;
+        }
+        return hasInFlightWriteStep();
+    }
+
     @Nullable
     public SuspendedStep suspendForPreemption(@Nullable CompanionPlayer companion) {
-        if (hasInFlightWriteStep() || hasAtomicMenuOrCursorWrite(companion)) {
+        if (hasInFlightWriteStep(companion) || hasAtomicMenuOrCursorWrite(companion)) {
             throw new IllegalStateException("Wait for the issued operation before yielding");
         }
-        SuspendedStep saved = stepState.activeStep == null ? null : worldHandler.suspend(stepState);
+        SuspendedStep saved = null;
+        if (stepState.activeStep != null) {
+            SuspendedSmelt smelt = isPassivelyWaitingSmelt(companion)
+                ? new SuspendedSmelt(
+                    stepState.activeSmeltPos,
+                    stepState.expectedSmeltOutputItemId,
+                    stepState.activeSmeltRequestedCount,
+                    stepState.smeltCollectedTotal,
+                    stepState.smeltBaselineOutputCount,
+                    stepState.smeltWaitStartTick,
+                    stepState.smeltMaxWaitTicks,
+                    stepState.smeltFuelRefillAttempts,
+                    stepState.smeltNoFuelWarned
+                )
+                : null;
+            SuspendedStep base = worldHandler.suspend(stepState);
+            String dim = smelt != null ? openContainerDimension : base.dimension();
+            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt);
+        }
         clearStep(companion, true);
-        closeOpenContainer(companion);
+        if (companion == null || companion.containerMenu == null || companion.containerMenu.getCarried().isEmpty()) {
+            closeOpenContainer(companion);
+        }
         return saved;
     }
 
@@ -475,6 +657,21 @@ public final class ActionExecutor {
         startStep(jobId, saved.step(), saved.dispatchedTick());
         worldHandler.resume(saved);
         if (saved.harvest() != null) lastHarvestSummary = saved.harvest().summary();
+        if (saved.smelt() != null) {
+            SuspendedSmelt s = saved.smelt();
+            stepState.activeSmeltPos = s.furnacePos();
+            stepState.expectedSmeltOutputItemId = s.expectedOutputItemId();
+            stepState.activeSmeltRequestedCount = s.requestedCount();
+            stepState.smeltCollectedTotal = s.collectedTotal();
+            stepState.smeltBaselineOutputCount = s.baselineOutputCount();
+            stepState.smeltWaitStartTick = s.waitStartTick();
+            stepState.smeltMaxWaitTicks = s.maxWaitTicks();
+            stepState.smeltFuelRefillAttempts = s.fuelRefillAttempts();
+            stepState.smeltNoFuelWarned = s.noFuelWarned();
+            stepState.smeltPhase = "reopen_cooking";
+            stepState.smeltReopenedAfterPreemption = true;
+            stepState.actionIssued = true;
+        }
     }
 
     public static boolean isAtomicMenuOrCraftStepType(@Nullable String type) {
@@ -827,6 +1024,7 @@ public final class ActionExecutor {
         drainPathFollowerCounters();
         worldHandler.resetState();
         abortActiveBreak(companion);
+        restoreBorrowedScaffoldIfSafe(companion);
         stepState.reset();
         this.activeDirectHint = null;
         this.approachAimWaitTicks = 0;
@@ -836,6 +1034,7 @@ public final class ActionExecutor {
             this.lastActiveJobId = null;
             this.explicitToolItemId = null;
             this.explicitToolSlot = -1;
+            this.borrowedScaffold = null;
             this.pathFollower.resetWithAbort(compLevel, companion);
         } else {
             this.lastLookaheadAttempt = null;
@@ -969,6 +1168,9 @@ public final class ActionExecutor {
     void drainPathFollowerCounters() {
         int cleared = pathFollower.consumePathBlocksCleared();
         int placed = pathFollower.consumePathBlocksPlaced();
+        if (cleared > 0 || placed > 0) {
+            stepState.traversalMutatedThisStep = true;
+        }
         if (journal == null) {
             pathBlocksClearedDelta += cleared;
             pathBlocksPlacedDelta += placed;
@@ -1211,6 +1413,16 @@ public final class ActionExecutor {
         );
         if (!liveLook.reachable()) {
             this.approachAimWaitTicks++;
+            if (this.approachAimWaitTicks == 8 && face == null) {
+                this.activeDirectHint = null;
+                TargetReachPolicy.HitCandidate alternate = TargetReachPolicy.resolveLiveWithPreferredFace(
+                    level, companion, kind, targetPos, supportPos, null, null,
+                    null, effectiveFluid, budget, supportFilter
+                );
+                if (alternate.reachable() && alternate.hitVec() != null) {
+                    companion.stepFacingToward(alternate.hitVec(), CompanionPlayer.FacingOwner.AIM);
+                }
+            }
             if (this.approachAimWaitTicks > 24) {
                 this.approachAimWaitTicks = 0;
                 return finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,

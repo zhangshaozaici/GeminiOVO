@@ -104,4 +104,37 @@ class PlanRoundTripTest {
             call("""{"wait_s":45}""") { accepted("completed") + ("deduplicated" to true) }
         }.get(2, TimeUnit.SECONDS)
     }
+
+    @Test
+    fun `pollForJob ignores unrelated job delivery and late evidence while delivering all events up to cursor`() {
+        val c = EventCursor(1)
+        val waiter = CompletableFuture.supplyAsync { c.pollForJob(0L, 5.0, "job-A") }
+        Thread.sleep(25)
+        c.publish("delivery_updated", 1L, mapOf("job_id" to "job-B", "received" to 1, "remaining" to 1))
+        c.publish("late_evidence", 2L, mapOf("job_id" to "job-B", "detail" to "late B"))
+        c.publish("plan_completed", 3L, mapOf("job_id" to "job-B"))
+        c.publish("plan_paused", 4L, mapOf("job_id" to "job-B"))
+        c.publish("plan_blocked", 5L, mapOf("job_id" to "job-B"))
+        assertThrows(java.util.concurrent.TimeoutException::class.java) { waiter.get(80, TimeUnit.MILLISECONDS) }
+
+        c.publish("delivery_updated", 6L, mapOf("job_id" to "job-A", "received" to 2, "remaining" to 0))
+        val woken = waiter.get(2, TimeUnit.SECONDS)
+        assertEquals(6L, woken.cursor())
+        assertTrue(woken.events().any { it["type"] == "late_evidence" && it["job_id"] == "job-B" })
+        assertTrue(woken.events().any { it["type"] == "delivery_updated" && it["job_id"] == "job-A" })
+
+        for (wakeSpec in listOf(
+            "late_evidence" to mapOf("job_id" to "job-A"),
+            "plan_stopped" to mapOf("job_id" to "job-B"),
+            "owner_chat" to mapOf("text" to "stop please")
+        )) {
+            val base = c.currentCursor()
+            val f = CompletableFuture.supplyAsync { c.pollForJob(base, 5.0, "job-A") }
+            Thread.sleep(20)
+            c.publish(wakeSpec.first, 10L, wakeSpec.second)
+            val res = f.get(2, TimeUnit.SECONDS)
+            assertEquals(base + 1L, res.cursor())
+            assertEquals(wakeSpec.first, res.events().single()["type"])
+        }
+    }
 }

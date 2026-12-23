@@ -165,6 +165,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private SelfRescueController.RescueKind lastRescueKind = SelfRescueController.RescueKind.NONE;
+    @Nullable private String lastDecisionRescueKey = null;
     private volatile TickIntentOwner lastTickIntentOwner = TickIntentOwner.IDLE;
     private final AtomicLong physicsAdvanceCount = new AtomicLong(0);
 
@@ -292,6 +293,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.lastPersistedStopped = effectiveStopped;
         this.lastPersistedStopGen = persistedStopGen;
         this.actionControl.setEvidenceBus(this.evidenceBus);
+        this.actionControl.setReceiptVersionSupplier(this.receiptVersionTracker::versionFor);
         this.actionControl.addStateChangeListener(this::persistDurableState);
 
         this.mcpEndpoint = new LocalMcpEndpoint(
@@ -520,6 +522,19 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
         // Intent runs BEFORE physics so intent -> physics -> vanilla sync execute in the same tick.
         actionExecutor.beginServerTick(serverTickCount);
+        if (!actionControl.isStopped() && companionAlive && inFlightMenuOrWrite) {
+            if (selfRescueController.isInImmediateDanger(compLevel, companion)) {
+                resetIdleDropSweep();
+                companion.releaseAutonomousMovement();
+                publishDecisionRequiredSelfRescueIfNew(
+                    "in_flight_write_danger",
+                    "Immediate danger while atomic menu/cursor write is in flight; movement suppressed, hand/menu writes blocked",
+                    null
+                );
+            } else {
+                lastDecisionRescueKey = null;
+            }
+        }
         lastTickIntentOwner = arbitrateTickIntent(
             actionControl.isStopped(),
             companionAlive,
@@ -528,6 +543,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             () -> actionControl.getActiveJobId() != null,
             () -> {
                 resetIdleDropSweep();
+                lastDecisionRescueKey = null;
                 if (companionPresent) {
                     companion.stopAllAutonomousInput();
                     selfRescueController.tick(compLevel, companion, accessPolicy, true, inFlightMenuOrWrite, serverTickCount);
@@ -543,6 +559,18 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 SelfRescueController.RescueResult rRes = selfRescueController.tick(
                     compLevel, companion, accessPolicy, false, false, suppressDefensiveEat, inCombat, clearContext, serverTickCount
                 );
+                boolean noRetreat = !rRes.active()
+                    && rRes.detail() != null
+                    && rRes.detail().contains("no safe non-breaking retreat");
+                if (noRetreat) {
+                    publishDecisionRequiredSelfRescueIfNew(
+                        rRes.kind().name().toLowerCase(Locale.ROOT),
+                        rRes.detail(),
+                        rRes.retreatTarget()
+                    );
+                } else {
+                    lastDecisionRescueKey = null;
+                }
                 if (rRes.kind() != lastRescueKind) {
                     lastRescueKind = rRes.kind();
                     if (rRes.active()) {
@@ -602,6 +630,25 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         publishStatusSnapshot();
     }
 
+    private void publishDecisionRequiredSelfRescueIfNew(
+        String key,
+        String detail,
+        @Nullable BlockPosDto retreatTarget
+    ) {
+        if (Objects.equals(lastDecisionRescueKey, key)) {
+            return;
+        }
+        lastDecisionRescueKey = key;
+        Map<String, Object> fields = new LinkedHashMap<>();
+        fields.put("kind", key);
+        fields.put("detail", detail);
+        fields.put("requires_decision", true);
+        if (retreatTarget != null) {
+            fields.put("retreat_target", posToMap(retreatTarget));
+        }
+        eventCursor.publish("self_rescue", serverTickCount, fields);
+    }
+
     private void resetIdleDropSweep() {
         idleDropTargetUuid = null;
         idleDropTargetStartTick = -1L;
@@ -609,6 +656,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private boolean tickIdleDropSweep(ServerLevel level, CompanionPlayer companion) {
+        if (companion.containerMenu != companion.inventoryMenu
+            || companion.isSleeping()
+            || companion.isPassenger()
+            || companion.isUsingItem()) {
+            resetIdleDropSweep();
+            return false;
+        }
         idleDropCooldownUntilTick.entrySet().removeIf(e -> serverTickCount >= e.getValue());
         ItemEntity target = null;
         if (idleDropTargetUuid != null) {
@@ -794,7 +848,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observationStore.invalidateSameTickReads();
         if (ownerRegistry.isBoundOwner(picker.getUUID())) {
             String itemId = PacketEvidenceBus.itemIdOf(pickedStack);
-            operationJournal.onOwnerPickedUpDelivery(originalEntity.getUUID(), itemId, pickedStack.getCount(), serverTickCount);
+            UUID entityUuid = originalEntity.getUUID();
+            operationJournal.onOwnerPickedUpDelivery(entityUuid, itemId, pickedStack.getCount(), serverTickCount);
+            CompanionPlayer comp = companionLifecycle.getCompanion();
+            if (comp != null && !comp.isRemoved() && !operationJournal.isDeliveryEntityTracked(entityUuid)) {
+                comp.unignorePickupForDeliveryEntity(entityUuid);
+            }
         }
     }
 
@@ -831,6 +890,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     @Override
     public void onCompanionDied(CompanionPlayer player, DamageSource source) {
         observationStore.invalidateSameTickReads();
+        lastDecisionRescueKey = null;
         selfRescueController.clearThreat();
         selfRescueController.cancelActiveRescue(player);
         actionControl.onCompanionDied(serverTickCount, player);
@@ -1000,6 +1060,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("public_chat", Map.of("type", "boolean"));
         observeProps.put("limit", Map.of("type", "integer"));
         observeProps.put("offset", Map.of("type", "integer"));
+        observeProps.put("base_id", Map.of("type", "string"));
+        observeProps.put("want_delta", Map.of("type", "boolean"));
 
         return List.of(
             toolDef("companion_join", "Join the persistent survival companion into the current world save (idempotent).",
@@ -1269,7 +1331,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         brief.put("food_level", present ? comp.getFoodData().getFoodLevel() : 0);
         brief.put("main_hand", present ? briefStack(comp.getMainHandItem()) : null);
         brief.put("off_hand", present ? briefStack(comp.getOffhandItem()) : null);
-        brief.put("active_job_id", actionControl.getActiveJobId());
+        String activeJobId = actionControl.getActiveJobId();
+        ActionControl.JobQuerySnapshot activeSnap = activeJobId != null
+            ? actionControl.queryJobOffThread(activeJobId, null) : null;
+        brief.put("captured_at_tick", serverTickCount);
+        brief.put("active_job_id", activeJobId);
+        brief.put("plan_rev", activeSnap != null ? activeSnap.planRev() : null);
+        brief.put("receipt_version", activeSnap != null ? activeSnap.receiptVersion() : null);
         Map<String, Integer> allCounts = present ? actionControl.getInventoryCounts(comp) : Map.of();
         brief.put("selected_hotbar", present ? comp.getInventory().selected : null);
         brief.put("inventory_counts", allCounts);
@@ -1321,23 +1389,67 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 ? BlockPosDto.from(comp.blockPosition())
                 : BlockPosDto.from(targetLevel.getSharedSpawnPos()));
 
-        if (!shouldCacheSameTickObserveScope(scope)) {
-            return computeObserve(scope, args, comp, targetLevel, targetDimId, center, requestedDim, blockPos, itemFilter, radius);
-        }
-
-        long invalidationVersion = observationStore.currentSameTickEpoch();
+        String baseId = optString(args, "base_id");
+        boolean wantDelta = args.has("want_delta") && !args.get("want_delta").isJsonNull()
+            && args.get("want_delta").getAsBoolean();
         BlockPosDto openContainerPos = actionExecutor.getOpenContainerPos();
         String normalizedQuery = normalizeObserveQueryKey(
             scope, args, center, requestedDim, blockPos, openContainerPos, environmentMemory.revision()
         );
-        String stateStamp = buildObserveStateStamp(scope, comp, targetLevel);
-        ObservationStore.ReadCacheKey cacheKey = new ObservationStore.ReadCacheKey(
-            serverTickCount, worldId, targetDimId, scope, normalizedQuery, stateStamp, invalidationVersion
+        Map<String, Object> fullPayload;
+        if (!shouldCacheSameTickObserveScope(scope)) {
+            fullPayload = computeObserve(scope, args, comp, targetLevel, targetDimId, center, requestedDim, blockPos, itemFilter, radius);
+        } else {
+            long invalidationVersion = observationStore.currentSameTickEpoch();
+            String stateStamp = buildObserveStateStamp(scope, comp, targetLevel);
+            ObservationStore.ReadCacheKey cacheKey = new ObservationStore.ReadCacheKey(
+                serverTickCount, worldId, targetDimId, scope, normalizedQuery, stateStamp, invalidationVersion
+            );
+            fullPayload = observationStore.getOrComputeSameTickRead(
+                cacheKey,
+                () -> computeObserve(scope, args, comp, targetLevel, targetDimId, center, requestedDim, blockPos, itemFilter, radius)
+            );
+        }
+        if (!wantDelta && (baseId == null || baseId.isBlank())) {
+            return fullPayload;
+        }
+        UUID ownerUuid = ownerRegistry.getOwnerUuid();
+        String ownerId = ownerUuid == null ? "none" : ownerUuid.toString();
+        String compId = (comp == null || comp.isRemoved())
+            ? "absent"
+            : (comp.getUUID() + ":" + (comp.isAlive() ? "1" : "0"));
+        ObservationStore.DeltaScopeIdentity identity = new ObservationStore.DeltaScopeIdentity(
+            mcpEndpoint.getInstanceId(),
+            worldId,
+            targetDimId,
+            scope,
+            normalizedQuery,
+            ownerId,
+            compId,
+            observationStore.currentVersion(),
+            buildDeltaExtraEpoch(scope, args, comp)
         );
-        return observationStore.getOrComputeSameTickRead(
-            cacheKey,
-            () -> computeObserve(scope, args, comp, targetLevel, targetDimId, center, requestedDim, blockPos, itemFilter, radius)
-        );
+        return observationStore.encodeIncrementalResponse(identity, serverTickCount, baseId, wantDelta, fullPayload);
+    }
+
+    private String buildDeltaExtraEpoch(String scope, @Nullable JsonObject args, @Nullable CompanionPlayer comp) {
+        StringBuilder sb = new StringBuilder(64);
+        boolean menuSensitive = "menu".equals(scope) || "schematic".equals(scope) || "all".equals(scope)
+            || ("inventory".equals(scope) && includeInventoryMenu(args));
+        if (menuSensitive) {
+            var menu = (comp != null && !comp.isRemoved()) ? comp.containerMenu : null;
+            sb.append("gen=").append(evidenceBus.getCurrentMenuGeneration())
+                .append("|cid=").append(menu == null ? -1 : menu.containerId)
+                .append("|mid=").append(System.identityHashCode(menu));
+        }
+        boolean resourceSensitive = "catalog".equals(scope) || "recipes".equals(scope)
+            || "blocks".equals(scope) || "all".equals(scope);
+        if (resourceSensitive) {
+            if (sb.length() > 0) sb.append('|');
+            sb.append("res=").append(System.identityHashCode(server.getServerResources()))
+                .append("|rm=").append(System.identityHashCode(server.getRecipeManager()));
+        }
+        return sb.toString();
     }
 
     public static boolean shouldCacheSameTickObserveScope(@Nullable String scope) {
@@ -2043,6 +2155,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             }
         }
         out.put("detail", snap.detail());
+        out.put("captured_at_tick", snap.capturedAtTick());
+        out.put("receipt_version", snap.receiptVersion());
         out.put("receipt", receiptToMap(snap.receipt()));
         addTaskProgress(out, snap);
         out.put("decision_trace", decisionTraceToMap(snap.decisionTrace()));
@@ -2154,6 +2268,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 out.put("queued_blocking_ops", snap.blockingOps());
             }
         }
+        out.put("captured_at_tick", snap.capturedAtTick());
         out.put("receipt_version", receiptVersion);
         out.put("progress", Map.of("confirmed", confirmed, "total", ops.size()));
         addTaskProgress(out, snap);

@@ -3,6 +3,7 @@ package io.github.zhangshaozaici.geminiovo.interaction;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
+import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -10,6 +11,8 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
 import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.FluidTags;
+import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.inventory.AbstractContainerMenu;
@@ -42,6 +45,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
 
 /**
  * Performs genuine Minecraft world and hand interactions strictly through
@@ -176,6 +180,128 @@ public final class WorldInteractions {
     }
 
     private WorldInteractions() {}
+
+    public static boolean isBoxSupportedWithoutTarget(
+        double minX,
+        double maxX,
+        double minZ,
+        double maxZ,
+        double feetY,
+        BlockPos targetPos,
+        Predicate<BlockPos> isSolidSafeSupport
+    ) {
+        int bxMin = Mth.floor(minX + 1e-4);
+        int bxMax = Mth.floor(maxX - 1e-4);
+        int bzMin = Mth.floor(minZ + 1e-4);
+        int bzMax = Mth.floor(maxZ - 1e-4);
+        int byMin = Mth.floor(feetY - 0.65);
+        int byMax = Mth.floor(feetY + 0.05);
+        for (int x = bxMin; x <= bxMax; x++) {
+            for (int y = byMin; y <= byMax; y++) {
+                for (int z = bzMin; z <= bzMax; z++) {
+                    BlockPos p = new BlockPos(x, y, z);
+                    if (p.equals(targetPos)) {
+                        continue;
+                    }
+                    if (isSolidSafeSupport.test(p)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    public static boolean wouldBreakRemoveOwnSupport(
+        ServerLevel level,
+        CompanionPlayer companion,
+        BlockPos targetPos
+    ) {
+        if (level == null || companion == null || targetPos == null) {
+            return false;
+        }
+        var box = companion.getBoundingBox();
+        double feetY = companion.getY();
+        boolean supported = isBoxSupportedWithoutTarget(
+            box.minX, box.maxX, box.minZ, box.maxZ, feetY, targetPos,
+            p -> {
+                if (!level.hasChunkAt(p)) {
+                    return false;
+                }
+                BlockState st = level.getBlockState(p);
+                if (TerrainSnapshot.isHazardBlock(st)) {
+                    return false;
+                }
+                var shape = st.getCollisionShape(level, p);
+                if (shape.isEmpty()) {
+                    return false;
+                }
+                for (var bb : shape.toAabbs()) {
+                    double top = p.getY() + bb.maxY;
+                    if (top >= feetY - 0.65 && top <= feetY + 0.05
+                        && box.maxX > p.getX() + bb.minX + 1e-4
+                        && box.minX < p.getX() + bb.maxX - 1e-4
+                        && box.maxZ > p.getZ() + bb.minZ + 1e-4
+                        && box.minZ < p.getZ() + bb.maxZ - 1e-4) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        );
+        if (supported) {
+            return false;
+        }
+        boolean targetUnderFootprint = targetPos.getX() + 1 > box.minX + 1e-4
+            && targetPos.getX() < box.maxX - 1e-4
+            && targetPos.getZ() + 1 > box.minZ + 1e-4
+            && targetPos.getZ() < box.maxZ - 1e-4
+            && targetPos.getY() + 1 >= feetY - 0.65
+            && targetPos.getY() <= feetY + 0.05;
+        if (!targetUnderFootprint) {
+            return false;
+        }
+        double[][] samples = {
+            {companion.getX(), companion.getZ()},
+            {box.minX + 0.01, box.minZ + 0.01},
+            {box.minX + 0.01, box.maxZ - 0.01},
+            {box.maxX - 0.01, box.minZ + 0.01},
+            {box.maxX - 0.01, box.maxZ - 0.01}
+        };
+        for (double[] pt : samples) {
+            BlockPos start = BlockPos.containing(pt[0], feetY - 0.05, pt[1]);
+            boolean landed = false;
+            for (int down = 0; down <= 4; down++) {
+                BlockPos cur = start.below(down);
+                if (!level.hasChunkAt(cur)) {
+                    return true;
+                }
+                if (cur.equals(targetPos)) {
+                    continue;
+                }
+                BlockState st = level.getBlockState(cur);
+                if (TerrainSnapshot.isHazardBlock(st)) {
+                    return true;
+                }
+                if (st.getFluidState().is(FluidTags.WATER)) {
+                    landed = true;
+                    break;
+                }
+                var shape = st.getCollisionShape(level, cur);
+                if (!shape.isEmpty()) {
+                    double top = cur.getY() + shape.max(Direction.Axis.Y);
+                    if (feetY - top < 4.0) {
+                        landed = true;
+                    }
+                    break;
+                }
+            }
+            if (!landed) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     public static PrecheckResult checkBreakPreconditions(
         ServerLevel level,
@@ -322,6 +448,9 @@ public final class WorldInteractions {
             if (speed <= 0.0F) {
                 return new BreakTickResult(Status.FAILED, "Block at " + pos.key() + " is unbreakable", null);
             }
+            if (wouldBreakRemoveOwnSupport(level, companion, mcPos)) {
+                return new BreakTickResult(Status.FAILED, "Breaking " + pos.key() + " would remove companion footing", null);
+            }
             companion.swing(InteractionHand.MAIN_HAND, true);
             int seq = ACTION_SEQ.getAndIncrement();
             BreakSession session = new BreakSession(pos, effectiveFace, currentBlockId, seq, currentToolId, currentHotbarSlot);
@@ -370,6 +499,10 @@ public final class WorldInteractions {
                 "Breaking " + currentBlockId + " (" + String.format("%.2f", Math.min(0.99F, existingSession.progress)) + ")",
                 existingSession
             );
+        }
+        if (wouldBreakRemoveOwnSupport(level, companion, mcPos)) {
+            abortBlockBreak(companion, level, existingSession);
+            return new BreakTickResult(Status.FAILED, "Breaking " + pos.key() + " would remove companion footing", null);
         }
         companion.swing(InteractionHand.MAIN_HAND, true);
         companion.gameMode.handleBlockBreakAction(
@@ -703,6 +836,15 @@ public final class WorldInteractions {
         return item instanceof BucketItem bucket && bucket.getFluid() != Fluids.EMPTY;
     }
 
+    public static boolean isActualPlacementSideEffect(
+        boolean mayPlace,
+        boolean placedAtAdjacent,
+        boolean replacedTarget,
+        boolean handOrInvChanged
+    ) {
+        return mayPlace && (placedAtAdjacent || replacedTarget) && handOrInvChanged;
+    }
+
     private static boolean needsItemUseFallback(@Nullable ItemStack held) {
         if (held == null || held.isEmpty()) {
             return false;
@@ -961,7 +1103,9 @@ public final class WorldInteractions {
         // once to Item.use() along the already-verified live crosshair (never double-clicking).
         if (changes.isEmpty() && result == InteractionResult.PASS && canFallbackToItemUse) {
             ItemStack currentHeld = companion.getItemInHand(effectiveHand);
-            if (!currentHeld.isEmpty()) {
+            if (!companion.isRemoved()
+                && !currentHeld.isEmpty()
+                && PacketEvidenceBus.captureItemStack(-1, currentHeld).equals(handBefore)) {
                 result = companion.gameMode.useItem(companion, level, currentHeld, effectiveHand);
                 companion.inventoryMenu.broadcastChanges();
                 if (companion.containerMenu != null) {
@@ -988,7 +1132,11 @@ public final class WorldInteractions {
         boolean replacedTarget = level.hasChunkAt(mcPos)
             && (!blockIdOf(level.getBlockState(mcPos)).equals(blockIdOf(targetBefore))
                 || !Objects.equals(level.getFluidState(mcPos), targetFluidBefore));
-        boolean placedSideEffect = placedAtAdjacent || (mayPlace && replacedTarget);
+        PacketEvidenceBus.SlotItemSnapshot handAfterSideEffect =
+            PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(effectiveHand));
+        boolean handOrInvChanged = !handAfterSideEffect.equals(handBefore)
+            || snapshotInventoryFingerprint(companion) != invFpBefore;
+        boolean placedSideEffect = isActualPlacementSideEffect(mayPlace, placedAtAdjacent, replacedTarget, handOrInvChanged);
 
         if (!changes.isEmpty()) {
             return new ActionResult(

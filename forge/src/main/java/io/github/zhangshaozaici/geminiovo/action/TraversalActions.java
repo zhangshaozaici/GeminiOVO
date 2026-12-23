@@ -3,6 +3,7 @@ package io.github.zhangshaozaici.geminiovo.action;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.player.Inventory;
@@ -13,6 +14,7 @@ import net.minecraft.world.item.*;
 final class TraversalActions implements PathFollower.Output {
     private final ActionExecutor owner;
     private final boolean idle;
+    private long lastScaffoldTick = Long.MIN_VALUE;
 
     TraversalActions(ActionExecutor owner, boolean idle) {
         this.owner = owner;
@@ -26,9 +28,18 @@ final class TraversalActions implements PathFollower.Output {
 
     @Override public void move(CompanionPlayer player, PathFollower.Motion m) {
         if (!allowed(player)) {
-            if (!idle) owner.abortActiveBreak(player);
+            if (!idle) {
+                owner.abortActiveBreak(player);
+                owner.restoreBorrowedScaffoldIfSafe(player);
+            }
             player.releaseAutonomousMovement();
             return;
+        }
+        if (!idle && owner.getBorrowedScaffold() != null && !m.sneak() && !m.jump()) {
+            long now = owner.getLastServerTick();
+            if (now == Long.MIN_VALUE || this.lastScaffoldTick == Long.MIN_VALUE || now - this.lastScaffoldTick > 1L) {
+                owner.restoreBorrowedScaffoldIfSafe(player);
+            }
         }
         player.setMovementIntent(m.vx(), m.vz(), m.jump(), m.sprint(), m.sneak(),
             m.climbUp(), m.climbDown(), m.swimUp(), m.yaw(), m.pitch());
@@ -41,6 +52,7 @@ final class TraversalActions implements PathFollower.Output {
     @Override public void abortPending(CompanionPlayer player) {
         if (!idle) {
             owner.abortActiveBreak(player);
+            owner.restoreBorrowedScaffoldIfSafe(player);
         }
     }
 
@@ -61,19 +73,40 @@ final class TraversalActions implements PathFollower.Output {
                     yield denied("Path clearing not authorized");
                 }
                 WorldInteractions.BreakTickResult tickRes = owner.tickActiveBreak(level, player, pos, face, budget);
+                if (tickRes.status() == WorldInteractions.Status.COMPLETED_ACTION) {
+                    long tick = owner.getLastServerTick();
+                    owner.markWorldWrite(tick);
+                    owner.stepState.traversalMutatedThisStep = true;
+                    owner.recordOp("path_clear", EffectsState.CONFIRMED, 1, 1, tickRes.detail(), tick);
+                }
                 yield new WorldInteractions.ActionResult(tickRes.status(), tickRes.detail(), null, null);
             }
             case SCAFFOLD -> {
                 int budget = Math.min(request.budget(), owner.remainingPlaceBudgetSupplier.getAsInt());
                 if (!owner.allowPlaceForStep(step) || budget <= 0) yield denied("Scaffold not authorized");
-                if (!ensureScaffoldInHotbar(player) || !allowed(player)) yield denied("Cannot safely equip scaffold");
-                yield WorldInteractions.placeBlock(level, player, owner.accessPolicy, pos, face, InteractionHand.MAIN_HAND,
+                if (!ensureScaffoldInHotbar(owner, player) || !allowed(player)) yield denied("Cannot safely equip scaffold");
+                this.lastScaffoldTick = owner.getLastServerTick();
+                WorldInteractions.ActionResult res = WorldInteractions.placeBlock(level, player, owner.accessPolicy, pos, face, InteractionHand.MAIN_HAND,
                     budget, PacketEvidenceBus.itemIdOf(player.getMainHandItem()));
+                if (res.ok()) {
+                    long tick = owner.getLastServerTick();
+                    owner.markWorldWrite(tick);
+                    owner.stepState.traversalMutatedThisStep = true;
+                    owner.recordOp("path_scaffold", EffectsState.CONFIRMED, 1, 1, res.detail(), tick);
+                }
+                yield res;
             }
             case DOOR -> {
                 InteractionHand hand = WorldInteractions.mayPlaceOrModifyAdjacent(player.getMainHandItem())
                     ? InteractionHand.OFF_HAND : InteractionHand.MAIN_HAND;
-                yield WorldInteractions.useBlock(level, player, owner.accessPolicy, pos, face, hand, 0);
+                WorldInteractions.ActionResult res = WorldInteractions.useBlock(level, player, owner.accessPolicy, pos, face, hand, 0);
+                if (res.ok()) {
+                    long tick = owner.getLastServerTick();
+                    owner.markWorldWrite(tick);
+                    owner.stepState.traversalMutatedThisStep = true;
+                    owner.recordOp("path_door", EffectsState.CONFIRMED, 1, 1, res.detail(), tick);
+                }
+                yield res;
             }
         };
     }
@@ -100,7 +133,7 @@ final class TraversalActions implements PathFollower.Output {
             && PathFollower.isSafeScaffoldBlock(bi.getBlock());
     }
 
-    private static boolean ensureScaffoldInHotbar(CompanionPlayer companion) {
+    private static boolean ensureScaffoldInHotbar(ActionExecutor owner, CompanionPlayer companion) {
         int slot = PathFollower.findScaffoldHotbarOrInventorySlot(companion);
         if (slot < 0) {
             return false;
@@ -109,6 +142,15 @@ final class TraversalActions implements PathFollower.Output {
         if (slot <= 8) {
             if (!isSafeScaffoldStack(inv.getItem(slot))) {
                 return false;
+            }
+            if (inv.selected != slot) {
+                owner.recordBorrowedScaffold(
+                    inv.selected,
+                    -1,
+                    slot,
+                    PacketEvidenceBus.itemIdOf(inv.getItem(inv.selected)),
+                    PacketEvidenceBus.itemIdOf(inv.getItem(slot))
+                );
             }
             if (!WorldInteractions.selectHotbar(companion, slot).ok()) {
                 return false;
@@ -139,6 +181,13 @@ final class TraversalActions implements PathFollower.Output {
         if (!isSafeScaffoldStack(before)) {
             return false;
         }
+        owner.recordBorrowedScaffold(
+            inv.selected,
+            slot,
+            targetHotbar,
+            PacketEvidenceBus.itemIdOf(inv.getItem(targetHotbar)),
+            PacketEvidenceBus.itemIdOf(before)
+        );
         companion.inventoryMenu.clicked(slot, targetHotbar, ClickType.SWAP, companion);
         companion.inventoryMenu.broadcastChanges();
         if (!ItemStack.matches(before, inv.getItem(targetHotbar))) return false;

@@ -741,4 +741,107 @@ class NavigationTest {
         assertEquals(3, delta(5, 2, 1, 4)) // partial pickup
         assertEquals(3, delta(5, 0, 1, 4)) // split between companion (3) and bystander (2)
     }
+
+    @Test
+    fun `shouldAllowVerifiedJump and clampHazardousHorizontalMotion guard edge jumps and narrow bridges`() {
+        assertTrue(AutonomousInputState.shouldAllowVerifiedJump(true, true, true, true))
+        assertFalse(AutonomousInputState.shouldAllowVerifiedJump(false, true, true, true))
+        assertFalse(AutonomousInputState.shouldAllowVerifiedJump(true, false, true, true))
+        assertFalse(AutonomousInputState.shouldAllowVerifiedJump(true, true, false, true))
+        assertFalse(AutonomousInputState.shouldAllowVerifiedJump(true, true, true, false))
+
+        val both = AutonomousInputState.clampHazardousHorizontalMotion(0.2, 0.15, true, true, true)
+        assertEquals(0.2, both[0], 1e-6)
+        assertEquals(0.15, both[1], 1e-6)
+
+        val xSafe = AutonomousInputState.clampHazardousHorizontalMotion(0.2, 0.15, false, true, false)
+        assertEquals(0.2, xSafe[0], 1e-6)
+        assertEquals(0.0, xSafe[1], 1e-6)
+
+        val zSafe = AutonomousInputState.clampHazardousHorizontalMotion(0.2, 0.15, false, false, true)
+        assertEquals(0.0, zSafe[0], 1e-6)
+        assertEquals(0.15, zSafe[1], 1e-6)
+
+        val corner = AutonomousInputState.clampHazardousHorizontalMotion(0.2, 0.15, false, false, false)
+        assertEquals(0.0, corner[0], 1e-6)
+        assertEquals(0.0, corner[1], 1e-6)
+    }
+
+    @Test
+    fun `isBoxSupportedWithoutTarget detects breaking own footing vs adjacent support`() {
+        fun same(a: BlockPos, b: BlockPos) = a.x == b.x && a.y == b.y && a.z == b.z
+        val ownFloor = BlockPos(0, 63, 0)
+        assertFalse(
+            WorldInteractions.isBoxSupportedWithoutTarget(
+                0.2, 0.8, 0.2, 0.8, 64.0, ownFloor
+            ) { same(it, ownFloor) }
+        )
+
+        val neighborFloor = BlockPos(1, 63, 0)
+        assertTrue(
+            WorldInteractions.isBoxSupportedWithoutTarget(
+                0.7, 1.3, 0.2, 0.8, 64.0, ownFloor
+            ) { same(it, ownFloor) || same(it, neighborFloor) }
+        )
+
+        val slabSupport = BlockPos(0, 64, 0)
+        assertTrue(
+            WorldInteractions.isBoxSupportedWithoutTarget(
+                0.2, 0.8, 0.2, 0.8, 64.5, ownFloor
+            ) { same(it, slabSupport) }
+        )
+    }
+
+    @Test
+    fun `FacingArbitrator lockForTick blocks same-tick same-priority AIM while allowing SELF_RESCUE`() {
+        val arb = FacingArbitrator()
+        val first = arb.step(
+            5, 0f, 0f, 60f, 0f, FacingOwner.AIM,
+            FacingArbitrator.FACING_DAMPING, FacingArbitrator.MAX_YAW_STEP_DEG, FacingArbitrator.MAX_PITCH_STEP_DEG
+        )
+        assertTrue(first.applied())
+        arb.lockForTick(5, FacingOwner.AIM)
+
+        val samePrioBlocked = arb.step(
+            5, first.yaw(), first.pitch(), -60f, 0f, FacingOwner.AIM,
+            FacingArbitrator.FACING_DAMPING, FacingArbitrator.MAX_YAW_STEP_DEG, FacingArbitrator.MAX_PITCH_STEP_DEG
+        )
+        assertFalse(samePrioBlocked.applied())
+        assertEquals(FacingOwner.AIM, samePrioBlocked.owner())
+        assertEquals(first.yaw(), samePrioBlocked.yaw(), 0.01f)
+
+        val rescueOverride = arb.step(
+            5, first.yaw(), first.pitch(), -90f, 0f, FacingOwner.SELF_RESCUE,
+            FacingArbitrator.FACING_DAMPING, FacingArbitrator.MAX_YAW_STEP_DEG, FacingArbitrator.MAX_PITCH_STEP_DEG
+        )
+        assertTrue(rescueOverride.applied())
+        assertEquals(FacingOwner.SELF_RESCUE, rescueOverride.owner())
+
+        // Lock clears cleanly on the next tick
+        val nextTick = arb.step(
+            6, rescueOverride.yaw(), rescueOverride.pitch(), 90f, 0f, FacingOwner.AIM,
+            FacingArbitrator.FACING_DAMPING, FacingArbitrator.MAX_YAW_STEP_DEG, FacingArbitrator.MAX_PITCH_STEP_DEG
+        )
+        assertTrue(nextTick.applied())
+        assertEquals(FacingOwner.AIM, nextTick.owner())
+
+        arb.lockForTick(6, FacingOwner.AIM)
+        arb.clearAll()
+        assertEquals(FacingOwner.NONE, arb.lastOwner)
+        val afterClear = arb.step(
+            6, 0f, 0f, 45f, 0f, FacingOwner.AIM,
+            FacingArbitrator.FACING_DAMPING, FacingArbitrator.MAX_YAW_STEP_DEG, FacingArbitrator.MAX_PITCH_STEP_DEG
+        )
+        assertTrue(afterClear.applied())
+    }
+
+    @Test
+    fun `isActualPlacementSideEffect separates door open from consumed block or bucket placement`() {
+        assertFalse(WorldInteractions.isActualPlacementSideEffect(false, true, false, false))
+        assertFalse(WorldInteractions.isActualPlacementSideEffect(true, true, false, false))
+        assertFalse(WorldInteractions.isActualPlacementSideEffect(true, false, true, false))
+        assertFalse(WorldInteractions.isActualPlacementSideEffect(true, false, false, true))
+        assertTrue(WorldInteractions.isActualPlacementSideEffect(true, true, false, true))
+        assertTrue(WorldInteractions.isActualPlacementSideEffect(true, false, true, true))
+    }
 }
