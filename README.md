@@ -1,6 +1,6 @@
 <div align="center">
 
-# GeminiOVO
+# GeminiOVO 2.0 · Forge
 
 [English](README_EN.md) · [**简体中文**](README.md)
 
@@ -15,7 +15,17 @@ GeminiOVO 是面向 **Minecraft Java 1.20.1（Forge 47.4.10）** 的进程内生
 
 [通用交互架构](<docs/00. 顶层：伙伴通用交互.md>) · [按需获取与增量处理](<docs/16. 感知：按需获取与增量处理.md>)
 
-## 环境与构建
+## 安装 2.0
+
+[下载 Forge 模组 JAR](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.0.0/geminiovo-1.20.1-2.0.0.jar) · [版本说明与 SHA-256 校验文件](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.0.0)
+
+1. 关闭游戏或专用服务器。将 `geminiovo-1.20.1-2.0.0.jar` 放入实际使用的实例的 `mods` 目录，移出旧版 GeminiOVO JAR。使用整合包时请检查实例目录。
+2. 用 Java 17 和 Forge 47.4.10 启动 Minecraft 1.20.1，进入存档。首次使用执行 `/geminiovo bind`，再执行 `/geminiovo pair`。配对链接仅供本机受信任的客户端使用。
+3. 将配对配置导入支持 Streamable HTTP 的 MCP 客户端，调用 `companion_join` 和 `companion_status` 确认伙伴在线。用 `/geminiovo stop` 可在游戏中随时停手。
+
+从 1.x 升级时，停用旧的启动命令和 MCP 配置，再用游戏生成的新地址配对。2.0 的伙伴和 MCP 服务都运行在 Forge 进程中，直连无需 Node.js。已使用 Forge 预览版的玩家可保留原存档和 `~/.gemini-ovo-forge/`。
+
+## 从源码构建
 
 Forge 构建与检查使用 JDK 17。离线检查不能证明实际游戏中的动作和动画表现。
 

@@ -1,6 +1,6 @@
 <div align="center">
 
-# GeminiOVO
+# GeminiOVO 2.0 · Forge
 
 [**English**](README_EN.md) · [简体中文](README.md)
 
@@ -13,7 +13,17 @@
 
 GeminiOVO is an in-process **Minecraft Java 1.20.1 (Forge 47.4.10)** survival companion mod. The companion persists inside your world save as a real `ServerPlayer`, executes bounded multi-step plans via its embedded Kotlin `PlanEngine`, and exposes a loopback-only Streamable HTTP MCP endpoint (default `http://127.0.0.1:38472/mcp`) for MCP-capable AI clients.
 
-## Requirements & Build
+## Install 2.0
+
+[Download the Forge JAR](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.0.0/geminiovo-1.20.1-2.0.0.jar) · [Release notes and SHA-256 checksums](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.0.0)
+
+1. Close the game or dedicated server. Remove older GeminiOVO JARs from the active instance's `mods` directory and put `geminiovo-1.20.1-2.0.0.jar` there. Modpacks usually have their own instance directory.
+2. Launch Minecraft 1.20.1 with Java 17 and Forge 47.4.10. Enter the world and run `/geminiovo bind` on first use, then `/geminiovo pair`. Keep the pairing link private.
+3. Import the pairing configuration into a trusted local Streamable HTTP MCP client. Call `companion_join` and `companion_status` to verify the companion is online. Use `/geminiovo stop` to interrupt work in-game.
+
+When upgrading from 1.x, disable the previous launch command and MCP entry, then pair again from the game. Forge runs both the companion and the MCP service. Direct connections require no Node.js installation. Forge preview users can keep their world and `~/.gemini-ovo-forge/` settings.
+
+## Build from source
 
 - **Required**: JDK 17 (on Windows with non-ASCII paths, point `JAVA_HOME` to JDK 17), Minecraft Java 1.20.1, Forge 47.4.10.
 - **Node.js (optional)**: only needed when using `plugin/forge-mcp-bridge.mjs` to bridge stdio MCP clients to the Forge HTTP endpoint (zero dependencies, uses built-in `fetch`).
