@@ -1914,13 +1914,7 @@ final class SurvivalActionHandler {
 
     TickOutcome executeSay(MinecraftServer server, CompanionPlayer companion, PlanStepDto step) {
         String text = step.text() != null ? step.text() : "";
-        Object rawEmotion = step.rawExtras().get("emotion");
-        String emotion = rawEmotion != null ? String.valueOf(rawEmotion) : null;
-        Object rawInt = step.rawExtras().get("intensity");
-        Double intensity = (rawInt instanceof Number num) ? num.doubleValue() : null;
-        ActionExecutor.emitCompanionSay(
-            server, companion.getGameProfile().getName(), text, emotion, intensity, exec.speakListener
-        );
+        ActionExecutor.emitCompanionSay(server, companion.getGameProfile().getName(), text);
         return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, "Sent chat message"));
     }
 

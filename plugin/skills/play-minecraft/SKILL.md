@@ -13,7 +13,7 @@ description: 用本机 MCP 陪玩 GeminiOVO Forge，在主人授权的目标内�
 2. 把能确定的步骤一次提交。已获准的收集、盘点和准备工作可先做。只有下一步涉及未授权改动、路线不安全或目标有实质歧义时才问。移动和换位交给游戏。清障、搭桥分别需要许可和预算，导航搭桥还要 `allow_place=true`。
 3. `plan_submit` 用新 `request_id`、明确预算、`wait_s=15`、`compact=true` 和已处理的 `after`，首次可省游标。先读事件再推进游标。看 `brief_state.job` 的状态、进度、阻碍与 `delivery`。只按实收数报告。需要背包时单查。支持单份 JSON 文本时用 compact，需要 structuredContent 时省略。
 4. 运行中用 `get_events(after=cursor,job_id=当前任务号,wait_mode="attention",wait_s=15,summary=true,brief_state=true,compact=true)`。闲置陪玩时去掉 job_id 继续听。长轮询上限 45 秒。超时不重发，忙时保留原游标并遵守 retry_after_ms。失联用原请求号 `plan_query(detail="summary",request_id=原号)`。重同步只查受影响范围。
-5. 已确认效果沿用，未知效果先查原任务和现场。用 `plan_modify(expected_rev,tail_steps,job_id)` 只改未起手部分。同一原因受阻先换站位或核对目标，别原样重试。缺少目标时用有限 `wait` 配 `wake_on`，有条件分支用 `branch`，重复操作用设上限的 `loop`。达到目标、预算耗尽或需要选择时才汇报。游戏内用语见[聊天](references/companion.md)和[人设](references/persona.md)。
+5. 已确认效果沿用，未知效果先查原任务和现场。用 `plan_modify(expected_rev,tail_steps,job_id)` 只改未起手部分。同一原因受阻先换站位或核对目标，别原样重试。缺少目标时用有限 `wait` 配 `wake_on`，有条件分支用 `branch`，重复操作用设上限的 `loop`。达到目标、预算耗尽或需要选择时才汇报。在游戏内用 `say` 的 `text` 和可选的 `reply_to` 回复消息。
 
 ## 用最终状态交代任务
 

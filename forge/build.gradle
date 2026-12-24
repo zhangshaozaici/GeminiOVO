@@ -232,11 +232,15 @@ tasks.register('verifyModJar') {
              "${root}/planning/PlanEngine.class",
              "${root}/client/CompanionSkinClient.class",
              "${root}/network/GeminiNetwork.class",
-             "${root}/tts/AnifLiveTtsEngine.class",
              "${root}/shaded/kotlin/jvm/internal/Intrinsics.class"].each { name ->
                 if (!zip.getEntry(name)) throw new GradleException("Missing ${name} in the release JAR")
             }
             zip.entries().each { entry ->
+                if (entry.name.startsWith("${root}/tts/") || entry.name.endsWith('/tts.json')
+                        || entry.name == 'tts.json' || entry.name.endsWith('TtsControlPacket.class')
+                        || entry.name.endsWith('SpeakPacket.class')) {
+                    throw new GradleException("Local-only entry in release JAR: ${entry.name}")
+                }
                 if (entry.name == 'AcceptanceHarness.class' || entry.name.endsWith('/AcceptanceHarness.class')) {
                     throw new GradleException("Forbidden test harness class in release JAR: ${entry.name}")
                 }

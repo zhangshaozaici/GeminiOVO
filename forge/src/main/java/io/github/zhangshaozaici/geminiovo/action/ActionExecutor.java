@@ -48,7 +48,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
-import java.util.function.Consumer;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
 
@@ -58,32 +57,11 @@ import java.util.function.Predicate;
  */
 public final class ActionExecutor {
 
-    public record SpeakEvent(String text, @Nullable String emotion, double intensity) {}
-
-    public static void emitCompanionSay(
-        MinecraftServer server,
-        String companionName,
-        String text,
-        @Nullable String emotion,
-        @Nullable Double intensity,
-        @Nullable Consumer<SpeakEvent> speakListener
-    ) {
+    public static void emitCompanionSay(MinecraftServer server, String companionName, String text) {
         String safeText = text != null ? text : "";
         server.getPlayerList().broadcastSystemMessage(
             Component.literal("<" + companionName + "> " + safeText), false
         );
-        if (speakListener != null && !safeText.isBlank()) {
-            String normEmotion = emotion != null ? emotion.trim() : null;
-            if (normEmotion != null && normEmotion.isEmpty()) {
-                normEmotion = null;
-            }
-            double normIntensity = (intensity != null && Double.isFinite(intensity))
-                ? Math.max(0.0, Math.min(1.0, intensity)) : 1.0;
-            try {
-                speakListener.accept(new SpeakEvent(safeText, normEmotion, normIntensity));
-            } catch (Exception ignored) {
-            }
-        }
     }
 
     public record TickOutcome(StepExecutionStatus status, String detail, @Nullable String opId) {
@@ -269,7 +247,6 @@ public final class ActionExecutor {
     BooleanSupplier isStoppedSupplier = () -> false;
     IntSupplier remainingBreakBudgetSupplier = () -> 0;
     IntSupplier remainingPlaceBudgetSupplier = () -> 0;
-    @Nullable volatile Consumer<SpeakEvent> speakListener = null;
 
     @Nullable BlockPosDto openContainerPos = null;
     @Nullable String openContainerDimension = null;
@@ -448,10 +425,6 @@ public final class ActionExecutor {
     ) {
         this.remainingBreakBudgetSupplier = remainingBreakBudget != null ? remainingBreakBudget : () -> 0;
         this.remainingPlaceBudgetSupplier = remainingPlaceBudget != null ? remainingPlaceBudget : () -> 0;
-    }
-
-    public void setSpeakListener(@Nullable Consumer<SpeakEvent> listener) {
-        this.speakListener = listener;
     }
 
     @Nullable
