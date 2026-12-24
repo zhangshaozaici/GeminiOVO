@@ -514,6 +514,11 @@ public final class ObservationStore {
                 out.put(e.getKey(), deepCopyValue(e.getValue()));
             }
         }
+        // Observation deltas never patch the event stream. Only the current envelope owns it.
+        for (String key : List.of("events", "cursor", "resync_required", "earliest_seq")) {
+            if (response.containsKey(key)) out.put(key, deepCopyValue(response.get(key)));
+            else out.remove(key);
+        }
         if (baseFullPayload.containsKey("observed_at_tick") && response.containsKey("observed_at_tick")) {
             out.put("observed_at_tick", deepCopyValue(response.get("observed_at_tick")));
         }

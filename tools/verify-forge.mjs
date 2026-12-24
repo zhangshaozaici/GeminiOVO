@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
   throw Error("Observer opens Minecraft and may capture the mouse. Run only on an available desktop with --open-game-window.");
@@ -464,6 +464,91 @@ async function drive() {
       "stop cancels unfinished objective and accepts a new one");
     origin = (await call("companion_status")).position;
   }
+  if (mode === "all" || mode === "initiative") {
+    const { x, y: base, z } = (await call("companion_status")).position;
+    const y = base + 8;
+    const lever = { x: x + 6, y, z: z + 1 };
+    child.stdin.write([
+      "clear @a", "difficulty peaceful",
+      "fill " + [x-3,y-1,z-3,x+9,y-1,z+4].join(" ") + " stone",
+      "setblock " + [lever.x,y,lever.z].join(" ") + " lever[face=floor,powered=false]",
+      "tp @a " + [x+0.5,y,z+0.5].join(" "), ""
+    ].join("\n"));
+    for (let i = 0; i < 40 && (await call("companion_status")).position.y !== y; i++) await sleep(75);
+    const idle = (after, wait_s = 4) => call("get_events", { after, wait_s, wait_mode: "initiative", compact: true });
+    const initial = await idle((await call("get_events")).cursor);
+    const scene = response => response.events.findLast(e => e.type === "idle_scene");
+    check(scene(initial)?.scene_id && initial.brief_state.position.y === y, "idle context before any instruction");
+    const still = await idle(initial.cursor, 1.2);
+    check(!scene(still) && !still.brief_state, "unchanged surroundings do not resend a scene or state");
+    const waiting = idle(still.cursor);
+    child.stdin.write("summon minecraft:item " + [x+6.5,y+0.2,z+0.5].join(" ") +
+      ' {Item:{id:"minecraft:clay_ball",Count:4b},PickupDelay:0s}\n');
+    const offer = await waiting;
+    const resource = "minecraft:clay_ball";
+    check(scene(offer)?.drops?.[resource] === 4, "nearby supply wakes the controller without owner chat");
+    const args = { request_id: "scene-pickup", scene_id: scene(offer).scene_id, after: offer.cursor,
+      wait_s: 12, compact: true, watch_items: [resource, "minecraft:coal"],
+      budget: { max_ticks: 190, max_steps: 8, break_budget: 0, place_budget: 0 },
+      steps: [{ id: "gather", type: "loop", max_iterations: 3, condition: "drop_present", item_id: resource, radius: 8,
+        body_steps: [{ id: "take", type: "collect_drops", item_id: resource, radius: 8 }] },
+        { id: "inspect", type: "branch", condition: "block_present", pos: lever, block_ids: ["minecraft:lever"],
+          then_steps: [{ id: "press", type: "use_block", pos: lever, empty_hand: true }] }] };
+    const result = await call("plan_submit", args);
+    const inventory = await call("observe", { scope: "inventory", after: offer.cursor, compact: true });
+    const powered = async () => (await call("observe", { scope: "blocks", block_pos: lever, radius: 1,
+      vertical_radius: 1, item_filter: "minecraft:lever", detail: "full" })).blocks.blocks[0]?.properties.powered;
+    const counts = result.brief_state?.inventory_counts;
+    if (result.status !== "completed") console.log("scene", result.status, result.brief_state?.job?.pause_reason);
+    check(result.status === "completed" && counts?.[resource] === 4 && counts["minecraft:coal"] === 0 &&
+      result.brief_state.free_slots === 35 && inventory.inventory.some(i => i.item_id === resource && i.count === 4) &&
+      inventory.events.some(e => e.job_id === result.job_id && e.type === "plan_completed") && await powered() === "true",
+      "one submission chooses using live drops and block, returns selected counts and preserves events");
+    const duplicate = await call("plan_submit", { ...args, wait_s: 0 });
+    check(duplicate.deduplicated && duplicate.job_id === result.job_id, "consumed scene still deduplicates before validation");
+    const stale = async (id, scene_id) => {
+      const r = await rpc("tools/call", { name: "plan_submit", arguments: { ...args, scene_id, request_id: id } });
+      return JSON.parse(r.content[0].text).error_code === "STALE_SCENE";
+    };
+    const next = await idle(inventory.cursor);
+    await call("stop");
+    check(await stale("stale-after-stop", scene(next).scene_id) && !(await call("companion_status")).active_job_id,
+      "stopping discards an idle proposal even before it has a job");
+    const unknown = await call("plan_submit", { request_id: "unknown-target", wait_s: 5, compact: true,
+      steps: [{ id: "check", type: "branch", condition: "!block_present", pos: lever,
+        block_ids: ["geminiovo:unregistered_probe"], then_steps: [{ id: "toggle", type: "use_block", pos: lever }] }] });
+    check(unknown.status === "paused" && unknown.brief_state?.job.pause_reason === "unknown_effects" &&
+      await powered() === "true", "negation of an unknown target cannot authorize an action");
+
+    // Force a full hotbar, then occupy the newly emptied hand between verified presses.
+    child.stdin.write(Array.from({ length: 9 }, (_, slot) =>
+      "item replace entity @a hotbar." + slot + " with minecraft:stick 1\n").join(""));
+    const stock = async () => (await call("observe", { scope: "inventory", compact: true })).inventory;
+    for (let i = 0; i < 40 && (await stock()).filter(i => i.item_id === "minecraft:stick").length !== 9; i++) await sleep(50);
+    const hold = call("plan_submit", { request_id: "empty-hand", wait_s: 10, compact: true,
+      budget: { max_ticks: 160, max_steps: 1, break_budget: 0, place_budget: 0 },
+      watch_items: ["minecraft:stick","minecraft:coal"],
+      steps: [{ id: "press", type: "use_block", pos: lever, empty_hand: true, use_ticks: 48 }] });
+    for (let i = 0; i < 50 && await powered() !== "false"; i++) await sleep(35);
+    child.stdin.write("item replace entity @a weapon.mainhand with minecraft:coal 1\n");
+    const finished = await hold;
+    const job = await call("plan_query", { job_id: finished.job_id });
+    const clicks = job.receipt.operations.filter(o => o.kind === "use_block");
+    const after = await stock();
+    check(job.status === "completed" && clicks.length === 12 && clicks.every((o, i) =>
+      !i || o.issued_at_tick - clicks[i-1].issued_at_tick >= 4) && await powered() === "true" &&
+      after.some(i => i.item_id === "minecraft:coal" && i.slot >= 9) &&
+      after.filter(i => i.item_id === "minecraft:stick").length === 9 &&
+      finished.brief_state.inventory_counts["minecraft:coal"] === 1,
+      "hand occupied during hold is emptied safely, all stacks and press spacing verified", { clicks: clicks.length });
+    const full = await call("observe", { scope: "inventory", include_menu: true, compact: true });
+    const bytes = obj => Buffer.byteLength(JSON.stringify(obj));
+    const watched = bytes({ inventory_counts: finished.brief_state.inventory_counts, free_slots: finished.brief_state.free_slots });
+    check(watched < bytes(full), "compare stock information with the separate slot and menu query",
+      { watchedBytes: watched, inventoryMenuBytes: bytes(full) });
+    console.log("Stock feedback bytes", watched, "separate inventory and menu bytes", bytes(full));
+    origin = (await call("companion_status")).position;
+  }
   if (mode === "all" || mode === "continuity") {
     const { x, y: base, z } = (await call("companion_status")).position;
     const y = base + 9;
@@ -553,6 +638,87 @@ async function drive() {
       "real hostile hit at the edge leaves the player on the platform");
     child.stdin.write("difficulty peaceful\n");
     origin = rescued.position;
+  }
+  if (mode === "all" || mode === "footing") {
+    const { x, y: base, z } = (await call("companion_status")).position;
+    const y = base + 8;
+    const at = (dx, dy, dz) => ({ x: x + dx, y: y + dy, z: z + dz });
+    const lever = at(-5, 1, 1);
+    const read = async (name, pos) => (await call("observe", { scope: "blocks", block_pos: pos,
+      radius: 1, vertical_radius: 1, detail: "full", item_filter: "minecraft:" + name })).blocks.blocks
+      .find(b => b.pos.x === pos.x && b.pos.y === pos.y && b.pos.z === pos.z);
+    // A full-height approach and a 15/16-height floor with outlines but no body collision above it.
+    child.stdin.write([
+      "clear @a",
+      "scoreboard objectives add ovo_crouch minecraft.custom:minecraft.sneak_time",
+      "item replace entity @a weapon.mainhand with minecraft:wheat_seeds 1",
+      `fill ${x-6} ${y} ${z-5} ${x+6} ${y} ${z+6} stone`,
+      `fill ${x-4} ${y-1} ${z-4} ${x+4} ${y-1} ${z+4} oak_slab[type=bottom]`,
+      `fill ${x-4} ${y} ${z-4} ${x+4} ${y} ${z+4} farmland[moisture=7]`,
+      `fill ${x-4} ${y+1} ${z-4} ${x+4} ${y+1} ${z+4} wheat[age=0]`,
+      `setblock ${x-1} ${y+1} ${z} air`,
+      `setblock ${x-1} ${y} ${z} water`,
+      `setblock ${lever.x} ${lever.y} ${lever.z} lever[face=floor,powered=false]`,
+      `tp @a ${x-4.5} ${y+1} ${z+6.5}`, ""
+    ].join("\n"));
+    for (let i = 0; i < 40 && (await call("companion_status")).position.y !== y + 1; i++) await sleep(100);
+    const start = (await call("companion_status")).position;
+    check(start.x === x-5 && start.y === y+1 && start.z === z+6 &&
+      (await read("lever", lever))?.properties.powered === "false" &&
+      await read("farmland", at(2, 0, -2)) && await read("wheat", at(2, 1, -2)), "partial floor fixture ready");
+    const run = async (id, step) => {
+      const result = await call("plan_submit", { request_id: id, wait_s: 12, steps: [{ id, ...step }],
+        budget: { max_steps: 1, max_ticks: 200, break_budget: 0, place_budget: 0 } });
+      const query = await call("plan_query", { job_id: result.job_id, detail: "summary" });
+      const here = (await call("companion_status")).position;
+      if (result.status !== "completed" || query.status !== "completed" || query.completed_steps !== 1) {
+        const expanded = query.detail?.match(/expanded=\d+/)?.[0] ?? "no expansion count";
+        throw Error(`${id} ${query.status} (${query.pause_reason}, ${expanded}) at offset ${here.x-x},${here.y-y},${here.z-z}`);
+      }
+      return here;
+    };
+    // Read the game's own per-tick statistic. Retain only the count, never player names or log lines.
+    const sneakTicks = async () => {
+      let tail = "";
+      const receive = chunk => { tail = (tail + chunk).slice(-2048); };
+      child.stdout.on("data", receive);
+      try {
+        child.stdin.write("scoreboard players get @a[limit=1] ovo_crouch\n");
+        for (let i = 0; i < 40; i++) {
+          await sleep(75);
+          const score = tail.match(/\b(\d+) \[ovo_crouch\]/);
+          if (score) return Number(score[1]);
+        }
+        throw Error("No vanilla sneak_time reading after explicit sneak");
+      } finally {
+        child.stdout.off("data", receive);
+      }
+    };
+    const held = await run("held-sneak", { type: "move_to", pos: at(-3, 1, 6), range: 0.45, sneak: true });
+    const baseline = await sneakTicks();
+    check(held.x === x-3 && held.z === z+6 && held.y === y+1 && baseline > 0,
+      "explicit sneak advances vanilla sneak time", { ticks: baseline });
+    const rim = await run("along-rim", { type: "move_to", pos: at(-1, 1, 6), range: 0.45 });
+    const added = await sneakTicks() - baseline;
+    check(rim.x === x-1 && rim.z === z+6 && rim.y === y+1 && added === 0,
+      "supported walk parallel to a drop adds no sneak ticks", { ticks: added });
+    for (const [id, dx, dy, dz] of [
+      ["flat-control", 2, 1, 5], ["enter-partial", 2, 1, -2],
+      ["cross-partial", 0, 1, -2], ["reported-foot", 3, 0, 1]
+    ]) {
+      const here = await run(id, { type: "move_to", pos: at(dx, dy, dz), range: 0.45 });
+      check(here.x === x + dx && here.z === z + dz && here.y === (id === "flat-control" ? y+1 : y),
+        id + " reaches the expected foot cell");
+    }
+    const hand = (await call("get_events", { brief_state: true, summary: true })).brief_state.main_hand;
+    check(hand?.item_id === "minecraft:wheat_seeds" && hand.count === 1, "approach starts with a placeable item");
+    const after = await run("reach-from-partial", { type: "use_block", pos: lever, auto_approach: true, empty_hand: true });
+    const seeds = (await call("observe", { scope: "inventory", item_filter: "minecraft:wheat_seeds" })).inventory;
+    check(seeds.reduce((n, item) => n + item.count, 0) === 1, "empty-hand interaction preserves the held item");
+    check(after.x < x && after.y >= y && (await read("lever", lever))?.properties.powered === "true" &&
+      await read("farmland", at(2, 0, -2)) && await read("wheat", at(2, 1, -2)),
+      "approach from a partial floor reaches the lever with the crossing intact");
+    origin = after;
   }
   if (mode === "all" || mode === "stop") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });

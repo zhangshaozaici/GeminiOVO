@@ -107,6 +107,7 @@ public final class EventCursor {
     private final Semaphore blockingPollPermits;
     private long nextSeq = 1L;
     private long latestAttentionSeq = 0L;
+    private long latestSceneSeq = 0L;
     private final List<EventItem> buffer = new ArrayList<>();
     private final LinkedHashSet<String> settledJobIds = new LinkedHashSet<>();
 
@@ -143,6 +144,7 @@ public final class EventCursor {
         if (isWakeEventLocked(item)) {
             latestAttentionSeq = seq;
         }
+        if ("idle_scene".equals(type)) latestSceneSeq = seq;
         while (buffer.size() > MAX_BUFFER) {
             buffer.remove(0);
         }
@@ -203,6 +205,7 @@ public final class EventCursor {
         buffer.clear();
         settledJobIds.clear();
         latestAttentionSeq = 0L;
+        latestSceneSeq = 0L;
         notifyAll();
     }
 
@@ -242,7 +245,8 @@ public final class EventCursor {
     }
 
     private PollResult poll(long afterSeq, double waitSeconds, String waitMode, boolean summary, String jobId) {
-        boolean attention = "attention".equalsIgnoreCase(waitMode);
+        boolean initiative = "initiative".equalsIgnoreCase(waitMode);
+        boolean attention = initiative || "attention".equalsIgnoreCase(waitMode);
         double safeWait = Double.isFinite(waitSeconds) ? waitSeconds : 0.0;
         long waitMs = (long) Math.max(0.0, Math.min(safeWait, 45.0) * 1000.0);
         long deadline = System.currentTimeMillis() + waitMs;
@@ -253,7 +257,7 @@ public final class EventCursor {
                 synchronized (this) {
                     long earliest = earliestSeqLocked();
                     boolean resyncRequired = isResyncRequiredLocked(afterSeq);
-                    boolean ready = resyncRequired || (!attention
+                    boolean ready = resyncRequired || (initiative && latestSceneSeq > afterSeq) || (!attention
                         ? (currentCursorLocked() > afterSeq || waitMs <= 0)
                         : readyForJob(afterSeq, jobId));
                     if (ready) {

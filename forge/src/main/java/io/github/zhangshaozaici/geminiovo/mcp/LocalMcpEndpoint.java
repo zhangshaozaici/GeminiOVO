@@ -48,6 +48,9 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class LocalMcpEndpoint {
     public static final String MCP_PROTOCOL_VERSION = "2025-11-25";
     public static final int DEFAULT_MCP_PORT = 38472;
+    public static final String PLAY_GUIDANCE = "陪玩时主动观察并决定下一件有用的事，直接执行，无需逐步请示。主人新消息优先，喊停立即 stop，等新意图，不重做旧任务。"
+        + "先接续未完目标，空闲用 get_events(wait_mode=initiative,after=已读游标,wait_s=45,compact=true)，按 idle_scene 和现场选择目标。"
+        + "自主提交带 scene_id，过期先看新消息。遵守保护和预算，不擅拆已有设施。";
 
     private static final Gson GSON = new GsonBuilder().serializeNulls().create();
 
@@ -309,10 +312,10 @@ public final class LocalMcpEndpoint {
         result.put("protocolVersion", MCP_PROTOCOL_VERSION);
         result.put("capabilities", Map.of("tools", Map.of("listChanged", false)));
         result.put("serverInfo", Map.of("name", "geminiovo-forge", "version", modVersion));
-        result.put("instructions", "Join with companion_join, then companion_status. Batch authorized steps with plan_submit "
-            + "(request_id, budget, wait_s=15, after, compact=true). Read events and brief_state.job, including delivery. "
-            + "While idle use get_events(wait_mode=attention, summary=true, brief_state=true). "
-            + "Observe with want_delta=true then reuse snapshot_id as base_id. Query actions only for unknown parameters. Stop immediately on owner request.");
+        result.put("instructions", "Join with companion_join, then companion_status. " + PLAY_GUIDANCE
+            + " plan_submit(request_id,budget,wait_s=30,after,compact=true,watch_items) 一次交目标 objective 或连续 steps。"
+            + "用 branch/loop 就地判断，空手右键用 empty_hand=true。读 events、brief_state.job.delivery 和 inventory_counts。"
+            + "运行中按 job_id 续等 attention，勿重发。observe 可带 after 省去空轮询，同范围复查用 base_id=上次 snapshot_id。");
         sendJson(ex, 200, jsonRpcResult(idEl, result));
     }
 

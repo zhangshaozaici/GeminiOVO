@@ -1222,17 +1222,8 @@ public final class PathFollower {
             return FollowStatus.MOVING;
         }
 
-        boolean sneak = (action == WaypointAction.SNEAK) || companion.isHeldSneak();
-        if (sneak && !companion.isHeldSneak() && dist > 0.65 && !companion.isInWater()) {
-            double stepDist = Math.min(0.35, dist);
-            double projX = companion.getX() + (dx / dist) * stepDist;
-            double projZ = companion.getZ() + (dz / dist) * stepDist;
-            if (companion.hasSafeFootprint(companion.getX(), companion.getZ())
-                && companion.hasSafeFootprint(projX, projZ)
-                && !companion.hasLethalOrDeepDropAhead(projX, projZ)) {
-                sneak = false;
-            }
-        }
+        boolean sneak = companion.isHeldSneak()
+            || (action == WaypointAction.SNEAK && (companion.isInWater() || companion.needsEdgeSneak(dx, dz)));
         boolean climbUp = false;
         boolean climbDown = false;
         boolean swimUp = false;

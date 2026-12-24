@@ -879,7 +879,8 @@ public final class ActionExecutor {
             : null;
         InteractionHand hand = parseHand(nextStep.hand());
         InteractionHand effectiveHand = hand != null ? hand : InteractionHand.MAIN_HAND;
-        ClipContext.Fluid fluidMode = (kind == TargetReachPolicy.ActionKind.USE_BLOCK && hand != null)
+        ClipContext.Fluid fluidMode = (kind == TargetReachPolicy.ActionKind.USE_BLOCK && hand != null
+            && !ActionRegistry.requiresEmptyHand(nextStep))
             ? TargetReachPolicy.fluidModeForHeldItem(companion.getItemInHand(hand), kind)
             : ClipContext.Fluid.NONE;
 
@@ -1003,7 +1004,7 @@ public final class ActionExecutor {
             InteractionHand effectiveStepHand = stepHand != null ? stepHand : InteractionHand.MAIN_HAND;
             InteractionHand hintHand = hint.hand() != null ? hint.hand() : InteractionHand.MAIN_HAND;
             ClipContext.Fluid expectedFluid = (step != null && "use_block".equals(step.type())
-                && companion != null && stepHand != null)
+                && companion != null && stepHand != null && !ActionRegistry.requiresEmptyHand(step))
                 ? TargetReachPolicy.fluidModeForHeldItem(companion.getItemInHand(stepHand), TargetReachPolicy.ActionKind.USE_BLOCK)
                 : ClipContext.Fluid.NONE;
             boolean valid = step != null && level != null && companion != null && !isStoppedSupplier.getAsBoolean()

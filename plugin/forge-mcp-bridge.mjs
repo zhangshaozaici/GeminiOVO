@@ -287,6 +287,7 @@ async function submitSplitPlan(msg, generation) {
       after,
       active: isActiveJobStatus(payload.status),
       compact: args.compact === true,
+      watchItems: args.watch_items,
       waitS,
       generation,
     };
@@ -329,6 +330,7 @@ async function waitForSplitPlan(ctx) {
         wait_mode: "attention",
         summary: true,
         brief_state: true,
+        watch_items: ctx.watchItems,
         ...(ctx.compact && { compact: true }),
       };
       if (ctx.jobId) {

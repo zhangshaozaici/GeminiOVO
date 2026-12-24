@@ -552,6 +552,19 @@ public final class CompanionPlayer extends ServerPlayer {
             return false;
         }
 
+        public static boolean needsEdgeSneak(
+            FootprintSampler sampler, double x, double feetY, double z, double halfWidth, double dx, double dz
+        ) {
+            // Near a waypoint, shorten the probe without treating proximity itself as an edge.
+            double distance = Math.hypot(dx, dz);
+            double scale = distance > 0.35 ? 0.35 / distance : 1.0;
+            double px = x + dx * scale;
+            double pz = z + dz * scale;
+            return !hasSafeFootprint(sampler, x, feetY, z, halfWidth, false)
+                || !hasSafeFootprint(sampler, px, feetY, pz, halfWidth, false)
+                || hasLethalOrDeepDropAhead(sampler, px, feetY, pz, halfWidth);
+        }
+
         public static boolean isProjectedMotionSafe(
             FootprintSampler sampler,
             double x,
@@ -1212,6 +1225,12 @@ public final class CompanionPlayer extends ServerPlayer {
     public boolean hasSafeFootprint(double x, double z, boolean allowSneakOverhang) {
         return AutonomousInputState.hasSafeFootprint(
             liveFootprintSampler(), x, getY(), z, getBbWidth() * 0.5 - 0.01, allowSneakOverhang
+        );
+    }
+
+    public boolean needsEdgeSneak(double dx, double dz) {
+        return AutonomousInputState.needsEdgeSneak(
+            liveFootprintSampler(), getX(), getY(), getZ(), getBbWidth() * 0.5 - 0.01, dx, dz
         );
     }
 

@@ -715,12 +715,25 @@ public final class WorldActionHandler {
         if (!level.hasChunkAt(pos.toBlockPos())) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Target block chunk is unloaded"));
         }
-        if (repeat != null && (!repeat.matches(level, companion, hand, pos) || companion.isUsingItem()
-            || companion.containerMenu != companion.inventoryMenu)) {
+        boolean emptyHand = ActionRegistry.requiresEmptyHand(step);
+        if (repeat != null && !repeat.matchesTarget(level, pos)) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                "Held click interrupted by a change of target, hand or menu"));
+                "Held click target changed"));
         }
-        ClipContext.Fluid fluidMode = TargetReachPolicy.fluidModeForHeldItem(
+        if ((repeat != null || emptyHand) && (companion.isUsingItem() || companion.containerMenu != companion.inventoryMenu
+            || !companion.inventoryMenu.getCarried().isEmpty())) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                "use_block interrupted by active item use, open menu or occupied cursor"));
+        }
+        var held = repeat != null || emptyHand || step.itemId() != null
+            ? PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(hand)) : null;
+        var handAction = held == null ? BlockRepeat.HandAction.READY
+            : BlockRepeat.checkHand(repeat, held, emptyHand, step.itemId());
+        if (handAction == BlockRepeat.HandAction.STOP || (emptyHand && hand != InteractionHand.MAIN_HAND)) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                "use_block hand mismatch: holding " + held.itemId()));
+        }
+        ClipContext.Fluid fluidMode = emptyHand ? ClipContext.Fluid.NONE : TargetReachPolicy.fluidModeForHeldItem(
             companion.getItemInHand(hand), TargetReachPolicy.ActionKind.USE_BLOCK
         );
         AccessPolicy.ContainerAccess access = exec.accessPolicy.checkContainerAccess(level, pos);
@@ -750,13 +763,16 @@ public final class WorldActionHandler {
         if (exec.shouldDeferWorldWrite(currentTick)) {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Aligned for use_block at " + pos.key());
         }
+        if (handAction == BlockRepeat.HandAction.CLEAR_MAIN_HAND) {
+            return prepareEmptyHand(level, companion, step, currentTick);
+        }
         aimWaitTicks = 0;
         exec.stepState.actionIssued = true;
         var previousMenu = companion.containerMenu;
         var beforeBlock = level.getBlockState(pos.toBlockPos()).getBlock();
         var beforeItem = companion.getItemInHand(hand).getItem();
         WorldInteractions.ActionResult res = WorldInteractions.useBlockWithHit(
-            level, companion, exec.accessPolicy, pos, face, hand, remainingPlaceBudget, liveLook
+            level, companion, exec.accessPolicy, pos, face, hand, remainingPlaceBudget, liveLook, held
         );
         if (companion.containerMenu == companion.inventoryMenu) {
             if (exec.evidenceBus != null && previousMenu != companion.inventoryMenu) {
@@ -777,7 +793,7 @@ public final class WorldActionHandler {
         int remaining = repeat == null ? (step.useTicks() == null ? 0 : step.useTicks()) : repeat.remainingTicks();
         if (remaining > BlockRepeat.INTERVAL && res.status() == WorldInteractions.Status.COMPLETED_ACTION
             && !res.placedSideEffect() && previousMenu == companion.inventoryMenu && companion.containerMenu == previousMenu
-            && !companion.isUsingItem() && companion.getItemInHand(hand).getItem() == beforeItem
+            && !companion.isUsingItem() && (emptyHand || companion.getItemInHand(hand).getItem() == beforeItem)
             && level.getBlockState(pos.toBlockPos()).is(beforeBlock)) {
             repeat = BlockRepeat.afterClick(level, companion, hand, pos, currentTick, remaining);
             exec.markWorldWrite(currentTick);
@@ -787,6 +803,43 @@ public final class WorldActionHandler {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), op);
         }
         return settleUseBlockResult(exec, companion, res, currentTick);
+    }
+
+    /** Prepare once, then recheck the target, permissions and actual hand before the next click. */
+    private TickOutcome prepareEmptyHand(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long tick) {
+        var inventory = companion.getInventory();
+        int free = inventory.getFreeSlot();
+        if (free < 0 || free >= 36) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
+                "empty_hand needs a free hotbar or main inventory slot"));
+        }
+        if (exec.isStoppedSupplier.getAsBoolean() || companion.containerMenu != companion.inventoryMenu
+            || !companion.inventoryMenu.getCarried().isEmpty() || companion.isUsingItem()) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Cannot change hand now"));
+        }
+        int selected = inventory.selected;
+        ItemStack before = companion.getMainHandItem().copy();
+        String op;
+        if (free < 9) {
+            var selection = WorldInteractions.selectHotbar(companion, free);
+            op = exec.recordOp("select_hotbar", selection.ok() ? EffectsState.CONFIRMED : EffectsState.NONE,
+                1, selection.ok() ? 1 : 0, selection.detail(), tick);
+            if (!selection.ok()) return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, selection.detail(), op));
+        } else {
+            var swap = exec.survivalHandler.performSelfSwapSync(level, companion, step.id(), free, selected, tick);
+            if (!swap.ok()) return exec.finishStep(companion, swap.outcome());
+            op = swap.opId();
+            exec.invalidateBorrowedScaffoldForSlot(selected);
+        }
+        exec.markWorldWrite(tick);
+        exec.invalidateBorrowedScaffoldForSlot(free);
+        if (!companion.getMainHandItem().isEmpty() || !ItemStack.matches(before, inventory.getItem(free < 9 ? selected : free))
+            || companion.containerMenu != companion.inventoryMenu || !companion.inventoryMenu.getCarried().isEmpty()) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                "Could not verify empty hand and preserved stack", op));
+        }
+        exec.recordExplicitToolSelection(companion, null, inventory.selected);
+        return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Main hand ready for use_block", op);
     }
 
     TickOutcome executeHarvestBlocks(

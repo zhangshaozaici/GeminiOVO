@@ -1096,19 +1096,46 @@ object PlanEngine {
         return PlanTickOutput(next, PlanDecision.IssueAction(activeState.stepIndex, dispatchedStep, rule))
     }
 
+    private fun loopLimit(state: PlanState, step: PlanStepDto): Int =
+        minOf(step.maxIterations ?: 1, state.budget.maxLoops.takeIf { it > 0 } ?: Int.MAX_VALUE)
+
+    /** Read only the current step's facts, never a skipped arm or an exhausted loop. */
+    @JvmStatic
+    fun localWatchFor(state: PlanState, step: PlanStepDto): String? {
+        if (!state.stepStarted && state.budget.maxSteps > 0 && state.executedActionCount >= state.budget.maxSteps) return null
+        if (step.type == "loop" && (state.loopIterations[step.id] ?: 0) >= loopLimit(state, step)) return null
+        return ActionRegistry.localWatchType(step)
+    }
+
+    private fun controlCondition(step: PlanStepDto, input: PlanTickInput): Boolean? {
+        if (ActionRegistry.localWatchType(step) == null) return evaluateCondition(step.condition, input)
+        val present = when (input.recentStepOutputs[LOCAL_WATCH_PREFIX + step.id]?.get("status")) {
+            "matched" -> true
+            "not_matched" -> false
+            else -> return null
+        }
+        return if (step.condition.trim().startsWith("!")) !present else present
+    }
+
+    private fun conditionProblem(step: PlanStepDto, input: PlanTickInput): String {
+        val detail = input.recentStepOutputs[LOCAL_WATCH_PREFIX + step.id]?.get("detail")
+        return "${step.type} condition '${step.condition}' cannot be determined from confirmed facts" +
+            (detail?.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: "")
+    }
+
     private fun expandBranch(
         state: PlanState,
         step: PlanStepDto,
         nextTicks: Int,
         input: PlanTickInput
     ): PlanTickOutput {
-        val condResult = evaluateCondition(step.condition, input)
+        val condResult = controlCondition(step, input)
         if (condResult == null) {
             val rule = "branch_unknown_condition_${step.id}"
             val next = state.recordDecision(
                 newStatus = JobStatus.PAUSED,
                 newPauseReason = PauseReason.UNKNOWN_EFFECTS,
-                newDetail = "Branch condition '${step.condition}' cannot be determined from confirmed facts",
+                newDetail = conditionProblem(step, input),
                 newTicksElapsed = nextTicks,
                 rule = rule
             )
@@ -1141,26 +1168,24 @@ object PlanEngine {
         input: PlanTickInput
     ): PlanTickOutput {
         val prevCount = state.loopIterations[step.id] ?: 0
-        val stepLimit = step.maxIterations ?: 1
-        val budgetLimit = if (state.budget.maxLoops > 0) state.budget.maxLoops else stepLimit
-        val limit = minOf(stepLimit, budgetLimit)
+        val limit = loopLimit(state, step)
 
-        val shouldContinue = if (step.condition.isNullOrBlank()) {
+        val shouldContinue = if (prevCount >= limit || step.condition.isNullOrBlank()) {
             prevCount < limit
         } else {
-            val evaluated = evaluateCondition(step.condition, input)
+            val evaluated = controlCondition(step, input)
             if (evaluated == null) {
                 val rule = "loop_unknown_cond_${step.id}"
                 val paused = state.recordDecision(
                     newStatus = JobStatus.PAUSED,
                     newPauseReason = PauseReason.UNKNOWN_EFFECTS,
-                    newDetail = "Loop condition unknown for '${step.id}'",
+                    newDetail = conditionProblem(step, input),
                     newTicksElapsed = nextTicks,
                     rule = rule
                 )
                 return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, paused.detail, rule))
             }
-            evaluated && prevCount < limit
+            evaluated
         }
 
         if (!shouldContinue) {
