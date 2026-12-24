@@ -568,6 +568,15 @@ public final class SelfRescueController {
         }
         boolean falling = companion.getY() < level.getMinBuildHeight()
             || (!companion.isGrounded() && !inWater && !inLava && companion.getDeltaMovement().y < -0.1);
+        // Knockback lifts the feet out of the ground sampler's height range. Recheck the
+        // selected landing surface at its own height and keep steering through descent.
+        if (lastThreatPos != null && !inWater && !inLava && !companion.isPassenger()
+            && !companion.onClimbable() && !companion.isSleeping() && !companion.isFallFlying()) {
+            BlockPosDto landing = impactLanding(level, companion);
+            if (landing != null) {
+                return steerRetreat(companion, landing, RescueKind.RETREAT_HOSTILE, "Steering back onto support after impact");
+            }
+        }
         if (falling) {
             cancelActiveRescue(companion);
             return new RescueResult(RescueKind.NONE, false, "No supported retreat while falling", null);
@@ -728,6 +737,60 @@ public final class SelfRescueController {
             this.trappedHazardNeedsDecision = true;
             return noRetreatResult(kind, reason);
         }
+        return steerRetreat(companion, target, kind, reason);
+    }
+
+    @Nullable
+    private BlockPosDto impactLanding(ServerLevel level, CompanionPlayer player) {
+        var velocity = player.getDeltaMovement();
+        if (player.isGrounded()) {
+            if (lastRetreatTarget != null && activeKind == RescueKind.RETREAT_HOSTILE
+                && !player.hasSafeFootprint(player.getX(), player.getZ())
+                && safeLanding(level, lastRetreatTarget.toBlockPos())
+                && safeRetreatPath(level, player, lastRetreatTarget.toBlockPos())) return lastRetreatTarget;
+            if (velocity.y <= 0 || velocity.horizontalDistanceSqr() < 0.0004
+                || !player.hasLethalOrDeepDropAhead(player.getX() + velocity.x * 3, player.getZ() + velocity.z * 3)) {
+                return null;
+            }
+        } else if (lastRetreatTarget != null && activeKind == RescueKind.RETREAT_HOSTILE) {
+            BlockPos target = lastRetreatTarget.toBlockPos();
+            if (player.getY() >= target.getY() && player.position().distanceToSqr(
+                    net.minecraft.world.phys.Vec3.atBottomCenterOf(target)) <= 25
+                && safeLanding(level, target)) return lastRetreatTarget;
+        } else {
+            return null;
+        }
+        if (!player.isGrounded()) return null;
+        // Back into the platform, even if that means temporarily moving closer to the attacker.
+        double speed = velocity.horizontalDistance();
+        BlockPos best = null;
+        double bestScore = Double.NEGATIVE_INFINITY;
+        for (int dx = -2; dx <= 2; dx++) for (int dz = -2; dz <= 2; dz++) {
+            BlockPos candidate = player.blockPosition().offset(dx, 0, dz);
+            if (!safeLanding(level, candidate) || !safeRetreatPath(level, player, candidate)) continue;
+            double x = candidate.getX() + 0.5 - player.getX(), z = candidate.getZ() + 0.5 - player.getZ();
+            double score = -(x * velocity.x + z * velocity.z) / speed - 0.25 * (x * x + z * z);
+            if (TerrainSnapshot.hasGroundMargin(level, candidate)) score += 2;
+            if (score > bestScore) {
+                bestScore = score;
+                best = candidate;
+            }
+        }
+        return best == null ? null : BlockPosDto.from(best);
+    }
+
+    private static boolean safeLanding(ServerLevel level, BlockPos pos) {
+        if (!level.hasChunkAt(pos)) return false;
+        var floor = level.getBlockState(pos.below());
+        var feet = level.getBlockState(pos);
+        var head = level.getBlockState(pos.above());
+        return EntityAndSurvivalInteractions.isSafeLandingClearance(
+            !floor.getCollisionShape(level, pos.below()).isEmpty(), TerrainSnapshot.isHazardBlock(floor),
+            feet.getCollisionShape(level, pos).isEmpty(), TerrainSnapshot.isHazardBlock(feet),
+            head.getCollisionShape(level, pos.above()).isEmpty(), TerrainSnapshot.isHazardBlock(head));
+    }
+
+    private RescueResult steerRetreat(CompanionPlayer companion, BlockPosDto target, RescueKind kind, String reason) {
         this.trappedHazardNeedsDecision = false;
         this.lastRetreatTarget = target;
         boolean wasRescueEating = this.rescueStartedEating;
@@ -748,8 +811,10 @@ public final class SelfRescueController {
         float yaw = dist > 0.05 ? (float) (Math.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0F : companion.getYRot();
         this.activeKind = kind;
         this.rescueControlsMovement = true;
+        boolean partial = companion.isGrounded() && !inWater && companion.getDeltaMovement().y <= 0
+            && !companion.hasSafeFootprint(companion.getX(), companion.getZ());
         return new RescueResult(kind, true, reason, target,
-            new Motion(vx, vz, stepUp || inWater, false, false, false, false, inWater, yaw, 0.0F));
+            new Motion(vx, vz, stepUp || inWater, false, partial, false, false, inWater, yaw, 0.0F));
     }
 
     private RescueResult executeDefensiveEat(
@@ -1029,10 +1094,20 @@ public final class SelfRescueController {
 
     private static boolean safeRetreatPath(ServerLevel level, CompanionPlayer companion, BlockPos target) {
         double dx = target.getX() + 0.5 - companion.getX(), dz = target.getZ() + 0.5 - companion.getZ();
-        int samples = Math.max(1, (int) Math.ceil(Math.hypot(dx, dz) / 0.35));
+        double distance = Math.hypot(dx, dz);
+        if (distance > 7) return false;
+        int samples = Math.max(1, (int) Math.ceil(distance / 0.35));
+        boolean overhang = !companion.hasSafeFootprint(companion.getX(), companion.getZ())
+            && companion.hasSafeFootprint(companion.getX(), companion.getZ(), true);
         for (int i = 1; i <= samples; i++) {
             double t = (double)i / samples;
-            if (!companion.hasSafeFootprint(companion.getX() + dx * t, companion.getZ() + dz * t)) return false;
+            double x = companion.getX() + dx * t, z = companion.getZ() + dz * t;
+            if (companion.hasSafeFootprint(x, z)) {
+                overhang = false;
+            } else if (!overhang || distance * t > companion.getBbWidth() || i == samples
+                || !companion.hasSafeFootprint(x, z, true)) {
+                return false;
+            }
         }
         return true;
     }

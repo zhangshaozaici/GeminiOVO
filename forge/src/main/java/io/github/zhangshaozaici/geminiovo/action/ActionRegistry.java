@@ -233,7 +233,7 @@ public final class ActionRegistry {
             "use_block", "world", false, false, true, true, false, false,
             ActionRegistry::validateUseBlock,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Right-click pos. Optional face plus aim uses block-local u,v (N/S=x,y E/W=z,y up/down=x,z), tolerance defaults to 1/16. View limits in degrees."
+            "Right-click pos. use_ticks repeats every 4 ticks only on verified change, stopping on a new target, hand item or menu. Optional face plus aim uses block-local u,v (N/S=x,y E/W=z,y up/down=x,z), tolerance defaults to 1/16. View limits in degrees."
         ));
         register(m, new ActionSpec(
             "select_hotbar", "inventory", false, true, false, false, false, false,
@@ -367,7 +367,7 @@ public final class ActionRegistry {
             Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false),
             List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand")));
         md.put("use_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "aim", "hand", "sneak", "auto_approach", "allow_place"),
+            List.of("face", "aim", "hand", "sneak", "auto_approach", "allow_place", "use_ticks", "end_mode"),
             Map.of("hand", "main_hand", "auto_approach", true),
             List.of(), Map.of("id", "ub1", "type", "use_block", "pos", pos, "face", "north", "hand", "main_hand")));
         md.put("select_hotbar", new ActionMetadata(List.of("hotbar_slot"), Map.of(), List.of(),
@@ -664,6 +664,11 @@ public final class ActionRegistry {
         }
         if (s.hand() != null && !VALID_HANDS.contains(s.hand().trim().toLowerCase(Locale.ROOT))) {
             return "Invalid use_block hand '" + s.hand() + "'";
+        }
+        if (s.useTicks() != null && s.useTicks() < 0) return "use_block requires non-negative use_ticks";
+        Object end = s.rawExtras().get("end_mode");
+        if (end != null && !"release".equals(end)) {
+            return "use_block ends on release. Use use_item for sustained hold or cancel";
         }
         return null;
     }

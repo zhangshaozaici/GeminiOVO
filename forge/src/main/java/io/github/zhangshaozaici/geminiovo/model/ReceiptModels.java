@@ -52,6 +52,11 @@ public final class ReceiptModels {
         public boolean isSettled() {
             return isTerminal() || this == BLOCKED || this == PAUSED;
         }
+
+        public String settlementEvent() {
+            if (!isSettled()) throw new IllegalStateException("Job has not settled: " + wire);
+            return "plan_" + wire;
+        }
     }
 
     public enum PauseReason {

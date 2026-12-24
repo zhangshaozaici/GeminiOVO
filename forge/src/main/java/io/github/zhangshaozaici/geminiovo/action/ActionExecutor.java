@@ -257,6 +257,8 @@ public final class ActionExecutor {
             survivalHandler.clearHeldUse(player);
         }
         player.stepFacingToward(motion.yaw(), motion.pitch(), CompanionPlayer.FacingOwner.SELF_RESCUE);
+        // The suspended step reasserts its own posture on resume.
+        player.setHeldSneak(false);
         player.setMovementMotion(motion.vx(), motion.vz(), motion.jump(), false, motion.sneak(), false, false, motion.swimUp());
     }
 
@@ -618,8 +620,13 @@ public final class ActionExecutor {
         long dispatchedTick,
         @Nullable HarvestLoopPlanner.HarvestSession harvest,
         @Nullable String dimension,
-        @Nullable SuspendedSmelt smelt
+        @Nullable SuspendedSmelt smelt,
+        @Nullable BlockRepeat repeat
     ) {
+        public SuspendedStep(PlanStepDto step, long dispatchedTick, @Nullable HarvestLoopPlanner.HarvestSession harvest,
+                             @Nullable String dimension, @Nullable SuspendedSmelt smelt) {
+            this(step, dispatchedTick, harvest, dimension, smelt, null);
+        }
         public SuspendedStep(
             PlanStepDto step,
             long dispatchedTick,
@@ -680,7 +687,7 @@ public final class ActionExecutor {
                 : null;
             SuspendedStep base = worldHandler.suspend(stepState);
             String dim = smelt != null ? openContainerDimension : base.dimension();
-            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt);
+            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt, base.repeat());
         }
         clearStep(companion, true);
         if (companion == null || companion.containerMenu == null || companion.containerMenu.getCarried().isEmpty()) {
@@ -861,8 +868,10 @@ public final class ActionExecutor {
             return;
         }
         PlanStepDto current = stepState.activeStep;
-        if (current != null && target.equals(current.targetPos()) && ActionRegistry.get(current.type()).mutatesWorld()) {
-            // The next click depends on a world state that does not exist yet.
+        if (current != null && ActionRegistry.get(current.type()).mutatesWorld()
+                && (target.equals(current.targetPos()) || "move_to".equals(nextStep.type()))) {
+            // A route also depends on the terrain between its endpoints. Wait until
+            // the pending write and any movement into position have settled.
             invalidatePreparedLookahead();
             return;
         }
@@ -1046,12 +1055,16 @@ public final class ActionExecutor {
                     case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
                     default -> null;
                 };
-                this.pathFollower.seedPreparedRoute(
+                boolean accepted = this.pathFollower.seedPreparedRoute(
                     hint.targetPos(), mode, kind, hint.requestedFace(), null, hint.fluidMode(),
                     hint.standPos(), hint.hitCandidate(), hint.waypoints(), hint.actions(),
                     BlockPosDto.from(companion.blockPosition())
                 );
-                this.lookaheadHits++;
+                if (accepted) this.lookaheadHits++;
+                else {
+                    this.lookaheadInvalidations++;
+                    this.wastedPathExpansions++;
+                }
             } else if (valid && hint.hitCandidate() != null && hint.hitCandidate().reachable()) {
                 this.activeDirectHint = hint;
                 this.lookaheadHits++;
@@ -1430,6 +1443,11 @@ public final class ActionExecutor {
                     "Waiting for reach budget on " + targetPos.key());
             }
             this.approachAimWaitTicks = 0;
+            // A walkable cell centre cannot expose the outer face below our feet.
+            if (kind == TargetReachPolicy.ActionKind.PLACE && !selfObstructed) {
+                TickOutcome lean = worldHandler.maybeLeanOutForPlace(level, companion, targetPos, face);
+                if (lean != null) return lean;
+            }
             if (kind == TargetReachPolicy.ActionKind.CONTAINER
                 && (!shouldAutoApproach(step) || "transfer_item".equals(step.type()))) {
                 return finishStep(companion, new TickOutcome(StepExecutionStatus.PATH_BLOCKED, candidate.failureReason()));

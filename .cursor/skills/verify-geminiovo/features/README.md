@@ -10,6 +10,7 @@ Use [Launch and Doctor](../SKILL.md) before driving. Each command creates and cl
 | [Long input sequence](series.md) | `node tools/verify-forge.mjs series` | Verify 100 changed targets with one plan, no break or place budget |
 | [Continuous replacement](batch.md) | `node tools/verify-forge.mjs batch` | Six steps, changed cells, consumption and request deduplication |
 | [Precise clicks](precision.md) | `node tools/verify-forge.mjs precision` | Native state, conflicting intent, item count, movement and seven-step handoff |
+| [Held clicks and exposed edges](precision.md) | `node tools/verify-forge.mjs continuity` | Lever state and write ticks, failure event, exact bridging cell, cost and elevation after impact |
 | [Visible player](precision.md) | `node tools/verify-forge.mjs observer --open-game-window` | Opt-in remote render events on a dedicated desktop |
 | [Goal and recovery](plan.md) | `node tools/verify-forge.mjs objective` | One final state, real supply changes, explicit permissions and cancellation |
 | [Stop and reopen](stop.md) | `node tools/verify-forge.mjs stop` | New work before and after restart, old task stays cancelled |

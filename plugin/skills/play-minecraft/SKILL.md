@@ -41,6 +41,10 @@ description: 用本机 MCP 陪玩 GeminiOVO Forge，在主人授权的目标内�
 
 只替换已授权的目标和预算。批量采集用 max_blocks，依赖产物前核实实际掉落。坐标写对象，place_block 指向最终占用格，点击已有方块用 use_block。
 
+连续右键同一方块用一次 `use_block` 配 `use_ticks`，每 4 刻最多一击，先用短窗口确认效果。潜行加 `sneak=true`。目标、手持或窗口改变就核对现场。生成掉落、拾取和交付分别确认，别在宿主循环重发单击。持续使用手中物品用 `use_item`。向外铺时给目标空格和支撑面的外法线，开启自动接近，伙伴可潜行探身。
+
+主人指定材料时先查配方，按原料与产出数选 `recipe_id`，核实库存差值。只给产物可能选中其他原料。指定高度、朝向时用 `expect_state` 约束，按最终属性验收。
+
 简单点击让伙伴自动选点。精确操作先看可见面和目标属性。break_block、use_block、place_block 可给 face 和 aim。u、v 是所点方块格内沿世界正轴的 0..1 坐标，南北面用 X/Y，东西面用 Z/Y，上下面用 X/Z。tolerance 默认每轴 1/16 格。可选 yaw、pitch 及各自的 _tolerance，单位为度。放置时 face 是支撑面的外法线，expect_state 只写必须满足的属性字符串。冲突后先读现场，禁止去掉约束盲目重试。
 
 ```json

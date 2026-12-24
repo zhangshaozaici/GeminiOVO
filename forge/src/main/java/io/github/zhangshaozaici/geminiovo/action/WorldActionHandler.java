@@ -53,6 +53,7 @@ public final class WorldActionHandler {
     // WorldActionHandler-exclusive state (kept out of shared ActionExecutor.StepExecutionState)
     private int aimWaitTicks = 0;
     private int placeLeanTicks = 0;
+    @Nullable private BlockRepeat repeat;
     private int supportRelocateTicks = 0;
     @Nullable private HarvestLoopPlanner.HarvestSession harvestSession = null;
     @Nullable private HarvestLoopPlanner.ScannedTarget activeHarvestTarget = null;
@@ -78,12 +79,13 @@ public final class WorldActionHandler {
     }
 
     ActionExecutor.SuspendedStep suspend(StepExecutionState state) {
-        return new ActionExecutor.SuspendedStep(state.activeStep, state.stepDispatchedTick, harvestSession, harvestDimId);
+        return new ActionExecutor.SuspendedStep(state.activeStep, state.stepDispatchedTick, harvestSession, harvestDimId, null, repeat);
     }
 
     void resume(ActionExecutor.SuspendedStep saved) {
         harvestSession = saved.harvest();
         harvestDimId = saved.dimension();
+        repeat = saved.repeat();
     }
 
     void resetState() {
@@ -92,6 +94,7 @@ public final class WorldActionHandler {
         }
         this.aimWaitTicks = 0;
         this.placeLeanTicks = 0;
+        this.repeat = null;
         this.supportRelocateTicks = 0;
         this.harvestSession = null;
         this.activeHarvestTarget = null;
@@ -706,8 +709,16 @@ public final class WorldActionHandler {
         if (exec.isStoppedSupplier.getAsBoolean()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stopped before use_block"));
         }
+        if (repeat != null && currentTick < repeat.nextTick()) {
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Holding right click");
+        }
         if (!level.hasChunkAt(pos.toBlockPos())) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Target block chunk is unloaded"));
+        }
+        if (repeat != null && (!repeat.matches(level, companion, hand, pos) || companion.isUsingItem()
+            || companion.containerMenu != companion.inventoryMenu)) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                "Held click interrupted by a change of target, hand or menu"));
         }
         ClipContext.Fluid fluidMode = TargetReachPolicy.fluidModeForHeldItem(
             companion.getItemInHand(hand), TargetReachPolicy.ActionKind.USE_BLOCK
@@ -742,6 +753,8 @@ public final class WorldActionHandler {
         aimWaitTicks = 0;
         exec.stepState.actionIssued = true;
         var previousMenu = companion.containerMenu;
+        var beforeBlock = level.getBlockState(pos.toBlockPos()).getBlock();
+        var beforeItem = companion.getItemInHand(hand).getItem();
         WorldInteractions.ActionResult res = WorldInteractions.useBlockWithHit(
             level, companion, exec.accessPolicy, pos, face, hand, remainingPlaceBudget, liveLook
         );
@@ -760,6 +773,18 @@ public final class WorldActionHandler {
         }
         if (res.placedSideEffect()) {
             exec.recordPlaceUsed(1);
+        }
+        int remaining = repeat == null ? (step.useTicks() == null ? 0 : step.useTicks()) : repeat.remainingTicks();
+        if (remaining > BlockRepeat.INTERVAL && res.status() == WorldInteractions.Status.COMPLETED_ACTION
+            && !res.placedSideEffect() && previousMenu == companion.inventoryMenu && companion.containerMenu == previousMenu
+            && !companion.isUsingItem() && companion.getItemInHand(hand).getItem() == beforeItem
+            && level.getBlockState(pos.toBlockPos()).is(beforeBlock)) {
+            repeat = BlockRepeat.afterClick(level, companion, hand, pos, currentTick, remaining);
+            exec.markWorldWrite(currentTick);
+            companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+            String op = exec.recordOp("use_block", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
+            exec.stepState.actionIssued = false;
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), op);
         }
         return settleUseBlockResult(exec, companion, res, currentTick);
     }
@@ -1092,7 +1117,7 @@ public final class WorldActionHandler {
     }
 
     @Nullable
-    private TickOutcome maybeLeanOutForPlace(
+    TickOutcome maybeLeanOutForPlace(
         ServerLevel level,
         CompanionPlayer companion,
         BlockPosDto pos,
@@ -1105,15 +1130,16 @@ public final class WorldActionHandler {
         double dx = lean.x - companion.getX();
         double dz = lean.z - companion.getZ();
         double dist = Math.hypot(dx, dz);
-        if (dist <= 0.08 || this.placeLeanTicks >= MAX_AIM_WAIT_TICKS) {
-            this.placeLeanTicks = 0;
+        if (dist <= 0.055 || this.placeLeanTicks >= MAX_AIM_WAIT_TICKS || !companion.isGrounded()) {
             return null;
         }
         this.placeLeanTicks++;
         double speed = Math.min(0.10, dist);
         companion.setHeldSneak(true);
         companion.setMovementMotion((dx / dist) * speed, (dz / dist) * speed, false, false, true, false, false, false);
-        companion.stepFacingToward(Vec3.atCenterOf(pos.toBlockPos()), CompanionPlayer.FacingOwner.AIM);
+        Vec3 center = Vec3.atCenterOf(pos.toBlockPos());
+        companion.stepFacingToward(new Vec3(2 * lean.x - center.x, center.y, 2 * lean.z - center.z),
+            CompanionPlayer.FacingOwner.AIM);
         return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Leaning out to place at " + pos.key());
     }
 

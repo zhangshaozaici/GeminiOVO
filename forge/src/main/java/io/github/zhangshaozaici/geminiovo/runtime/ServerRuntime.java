@@ -1065,6 +1065,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 "radius", integer,
                 "block_ids", Map.of("type", "array", "items", Map.of("type", "string")),
                 "max_blocks", Map.of("type", "integer", "minimum", 1, "maximum", HarvestLoopPlanner.MAX_BLOCKS_LIMIT),
+                "use_ticks", Map.of("type", "integer", "minimum", 0, "description",
+                    "use_item duration or use_block repeat window (one verified click per 4 ticks, stop on hand/target/menu change)"),
                 "on_fail", Map.of("type", "string", "enum", ActionRegistry.VALID_ON_FAIL)
             ))
         );

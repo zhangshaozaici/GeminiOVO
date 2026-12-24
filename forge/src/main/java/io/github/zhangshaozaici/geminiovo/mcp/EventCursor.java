@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.mcp;
 
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobStatus;
 import javax.annotation.Nullable;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -26,37 +27,19 @@ public final class EventCursor {
         "owner_chat",
         "companion_hurt",
         "companion_died",
-        "plan_completed",
-        "plan_paused",
-        "plan_blocked",
-        "plan_failed",
-        "plan_stopped",
         "late_evidence",
         "protection_changed",
         "owner_nearby",
         "delivery_updated"
     );
 
-    private static final Set<String> SETTLED_PLAN_TYPES = Set.of(
-        "plan_completed",
-        "plan_paused",
-        "plan_blocked",
-        "plan_failed",
-        "plan_stopped"
-    );
-
-    private static final Set<String> SETTLED_STATUSES = Set.of(
-        "completed",
-        "paused",
-        "blocked",
-        "failed",
-        "stopped",
-        "cancelled",
-        "canceled"
-    );
+    private static final Map<String, String> SETTLEMENTS = java.util.Arrays.stream(JobStatus.values())
+        .filter(JobStatus::isSettled)
+        .collect(java.util.stream.Collectors.toUnmodifiableMap(JobStatus::wire, JobStatus::settlementEvent));
+    private static final Set<String> SETTLED_PLAN_TYPES = Set.copyOf(SETTLEMENTS.values());
 
     public static boolean isAttentionType(String type) {
-        return type != null && ATTENTION_TYPES.contains(type);
+        return type != null && (ATTENTION_TYPES.contains(type) || SETTLED_PLAN_TYPES.contains(type));
     }
 
     public static boolean isAttentionEvent(@Nullable EventItem item) {
@@ -138,6 +121,9 @@ public final class EventCursor {
     public synchronized EventItem publish(String type, long tick, Map<String, Object> fields) {
         long seq = nextSeq++;
         Map<String, Object> safeFields = fields == null ? Map.of() : new LinkedHashMap<>(fields);
+        if (SETTLED_PLAN_TYPES.contains(type) && safeFields.get("status") instanceof String status) {
+            type = SETTLEMENTS.getOrDefault(status, type);
+        }
         EventItem item = new EventItem(seq, type, tick, Instant.now().toString(), safeFields);
         buffer.add(item);
         Object rawJobId = safeFields.get("job_id");
@@ -193,7 +179,8 @@ public final class EventCursor {
             return false;
         }
         Object status = fields.get("status");
-        if (status instanceof String s && SETTLED_STATUSES.contains(s.toLowerCase(Locale.ROOT))) {
+        if (status instanceof String s && (SETTLEMENTS.containsKey(s.toLowerCase(Locale.ROOT))
+                || "cancelled".equalsIgnoreCase(s) || "canceled".equalsIgnoreCase(s))) {
             return false;
         }
         Object rawJobId = fields.get("job_id");

@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
   throw Error("Observer opens Minecraft and may capture the mouse. Run only on an available desktop with --open-game-window.");
@@ -463,6 +463,96 @@ async function drive() {
       (await call("plan_query", { job_id: interrupted.job_id, detail: "summary" })).status === "stopped",
       "stop cancels unfinished objective and accepts a new one");
     origin = (await call("companion_status")).position;
+  }
+  if (mode === "all" || mode === "continuity") {
+    const { x, y: base, z } = (await call("companion_status")).position;
+    const y = base + 9;
+    const lever = { x: x + 1, y, z };
+    const outside = { x, y: y - 1, z: z - 1 };
+    const read = async (name, pos) => (await call("observe", { scope: "blocks", block_pos: pos,
+      radius: 1, vertical_radius: 1, detail: "full", item_filter: "minecraft:" + name })).blocks.blocks
+      .find(b => b.pos.x === pos.x && b.pos.y === pos.y && b.pos.z === pos.z);
+    child.stdin.write("clear @a\nfill " + [x-2,y-1,z,x+2,y-1,z+3].join(" ") + " stone\n" +
+      "setblock " + [x+1,y,z].join(" ") + " lever[face=floor,powered=false]\n" +
+      "tp @a " + [x+0.5,y,z+0.5].join(" ") + "\n");
+    for (let i = 0; i < 40 && (await call("companion_status")).position.y !== y; i++) await sleep(100);
+    check((await read("lever", lever))?.properties.powered === "false", "raised edge and unpowered lever ready");
+    const act = async (id, step, places = 0) => {
+      const result = await call("plan_submit", { request_id: id, steps: [{ id, ...step }], wait_s: 9,
+        budget: { max_ticks: 140, max_steps: 1, place_budget: places, break_budget: 0 } });
+      const job = await call("plan_query", { job_id: result.job_id });
+      console.log(id, job.status, job.receipt?.operations?.length, job.detail?.replace(/[^a-zA-Z ]/g, "").slice(0,100));
+      return { result, job };
+    };
+    const miss = await act("unchanged", { type: "use_block", pos: { x, y: y - 1, z }, face: "up" });
+    const held = await act("repeat", { type: "use_block", pos: lever, use_ticks: 8, end_mode: "release" });
+    const off = (await read("lever", lever))?.properties.powered === "false";
+    const hold = async id => {
+      const r = await call("plan_submit", { request_id: id, steps: [{ id, type: "use_block", pos: lever, use_ticks: 120 }],
+        budget: { max_steps: 1, max_ticks: 160, break_budget: 0, place_budget: 0 } });
+      for (let i = 0; i < 50; i++) {
+        if ((await read("lever", lever))?.properties.powered === "true") return r.job_id;
+        await sleep(35);
+      }
+      throw Error("No first press on lever");
+    };
+    const interrupted = await hold("interrupt");
+    await call("stop");
+    const stopped = await call("plan_query", { job_id: interrupted });
+    await sleep(500);
+    const afterStop = await call("plan_query", { job_id: interrupted });
+    const writes = stopped.receipt.operations.length;
+    check(stopped.status === "stopped" && writes > 0 && writes < 30 && afterStop.receipt.operations.length === writes &&
+      (await read("lever", lever))?.properties.powered === String(writes % 2 === 1),
+      "stop preserves settled presses and emits no delayed click");
+    child.stdin.write("setblock " + [x+1,y,z].join(" ") + " lever[face=floor,powered=false]\n");
+    for (let i = 0; i < 40 && (await read("lever", lever))?.properties.powered !== "false"; i++) await sleep(50);
+    const replaced = await hold("replacement");
+    child.stdin.write("setblock " + [x+1,y,z].join(" ") + " minecraft:stone_button[face=floor,powered=false]\n");
+    await sleep(550);
+    const changed = await call("plan_query", { job_id: replaced });
+    check(changed.status === "failed" && changed.receipt.operations.length >= 1 &&
+      (await read("stone_button", lever))?.properties.powered === "false", "replacement is never clicked by the old hold");
+    child.stdin.write("give @a minecraft:cobblestone 1\n");
+    const count = async () => (await call("observe", { scope: "inventory", item_filter: "minecraft:cobblestone" }))
+      .inventory.reduce((n, item) => n + item.count, 0);
+    for (let i = 0; i < 40 && await count() !== 1; i++) await sleep(100);
+    check(await count() === 1, "single building block ready");
+    const edge = await act("overhang", { type: "place_block", pos: outside, face: "north",
+      auto_equip: true, item_id: "minecraft:cobblestone", auto_approach: true, sneak: true }, 1);
+    await sleep(400);
+    const pos = (await call("companion_status")).position;
+    check(edge.job.status === "completed" && pos.y === y && await read("cobblestone", outside) &&
+      await count() === 0, "outward placement uses the exposed side without falling or double spending");
+    const ops = held.job.receipt.operations;
+    check(off && held.job.status === "completed" && ops.length === 2 &&
+      ops.every(op => op.effects === "confirmed") && ops[1].issued_at_tick - ops[0].issued_at_tick >= 4,
+      "eight ticks of use produce two confirmed clicks four ticks apart");
+    check(miss.job.status === "failed" && miss.result.events.some(event =>
+      event.type === "plan_failed" && event.job_id === miss.job.job_id && event.status === "failed"),
+      "unchanged target publishes a failure for its own job");
+    // An attacker on the platform knocks the player towards the drop. The destination
+    // beside the attacker has support even when the airborne player's feet do not.
+    child.stdin.write("difficulty normal\nsummon minecraft:husk " + [x-1,y,z+2.5].join(" ") +
+      " {NoAI:1b,Silent:1b,PersistenceRequired:1b}\ntp @a " + [x-1,y,z+0.42].join(" ") + "\n");
+    await sleep(400);
+    const hp = (await call("companion_status")).health;
+    child.stdin.write("damage @a[limit=1] 2 minecraft:mob_attack by @e[type=husk,sort=nearest,limit=1]\n");
+    let peak = y, low = y, minHealth = hp;
+    for (let i = 0; i < 25; i++) {
+      await sleep(60);
+      const sample = await call("companion_status");
+      minHealth = Math.min(minHealth, sample.health);
+      const here = sample.position;
+      peak = Math.max(peak, here.y);
+      low = Math.min(low, here.y);
+    }
+    const rescued = await call("companion_status");
+    console.log("Edge impact", hp - minHealth, "rise", peak-y, "drop", y-low, "inward", rescued.position.z-z);
+    check(minHealth < hp && low === y && rescued.position.z >= z && rescued.position.y === y,
+      "real hostile hit at the edge leaves the player on the platform");
+    child.stdin.write("difficulty peaceful\n");
+    origin = rescued.position;
   }
   if (mode === "all" || mode === "stop") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });

@@ -1562,7 +1562,6 @@ public final class ActionControl {
                         false, -1L, entry.state.getSteps(), entry.state.getLoopIterations(),
                         "immediate_local_stop"
                     );
-                    syncDedup(entry);
                     entry.settledAtMs = System.currentTimeMillis();
                     entry.stoppedAtTick = currentTick;
                     lastCompletedTaskDurationMs = Math.max(1L, entry.settledAtMs - entry.submittedAtMs);
@@ -1570,6 +1569,7 @@ public final class ActionControl {
                         stoppedTodoJobIds.add(entry.jobId);
                     }
                     clearJobVolatileState(entry);
+                    syncDedup(entry);
                 }
                 activeJobId = null;
             }
@@ -1630,10 +1630,12 @@ public final class ActionControl {
                     false, -1L, entry.state.getSteps(), entry.state.getLoopIterations(),
                     "invalidate_world_interrupt"
                 );
-                syncDedup(entry);
                 entry.settledAtMs = System.currentTimeMillis();
                 lastCompletedTaskDurationMs = Math.max(1L, entry.settledAtMs - entry.submittedAtMs);
                 clearJobVolatileState(entry);
+                activeJobId = null;
+                syncDedup(entry);
+                publishSettlement(entry);
                 changed = true;
             }
             activeJobId = null;
@@ -1661,11 +1663,12 @@ public final class ActionControl {
                 false, -1L, qe.state.getSteps(), qe.state.getLoopIterations(),
                 newStatus == JobStatus.STOPPED ? "queued_stopped_to_todo" : "queued_invalidated"
             );
-            syncDedup(qe);
             qe.settledAtMs = System.currentTimeMillis();
             if (newStatus == JobStatus.STOPPED) qe.stoppedAtTick = currentTick;
             if (addToStoppedTodos && !stoppedTodoJobIds.contains(qe.jobId)) stoppedTodoJobIds.add(qe.jobId);
             clearJobVolatileState(qe);
+            syncDedup(qe);
+            if (newStatus == JobStatus.INVALIDATED) publishSettlement(qe);
             changed = true;
         }
         return changed;
@@ -2010,22 +2013,8 @@ public final class ActionControl {
                         notifyPersist = true;
                     }
 
-                    JobStatus settledStatus = entry.state.getStatus();
-                    String eventType = switch (settledStatus) {
-                        case COMPLETED -> "plan_completed";
-                        case BLOCKED -> "plan_blocked";
-                        case STOPPED -> "plan_stopped";
-                        default -> "plan_paused";
-                    };
-                    Map<String, Object> ev = new LinkedHashMap<>();
-                    ev.put("job_id", entry.jobId);
-                    ev.put("status", settledStatus.wire());
-                    ev.put("pause_reason", entry.state.getPauseReason() == null ? null : entry.state.getPauseReason().wire());
-                    ev.put("detail", entry.state.getDetail());
-                    ev.put("resumable", false);
-                    ev.put("terminal", settledStatus.isTerminal());
                     publishJobSnapshot(entry);
-                    eventPublisher.publish(eventType, ev);
+                    publishSettlement(entry);
 
                     if (!cancelling && !(decision instanceof PlanDecision.Stop) && !(decision instanceof PlanDecision.Invalidate)) {
                         promoteNextEligibleJob();
@@ -2508,6 +2497,21 @@ public final class ActionControl {
         lastWakeSmeltSlotCount = -1;
         lastObservedFurnaceMenuGen = -1L;
         lastObservedFurnaceState = "";
+    }
+
+    private void publishSettlement(JobEntry entry) {
+        JobStatus status = entry.state.getStatus();
+        // Preserve the in-process stop notification for invalidated jobs. EventCursor
+        // derives the distinct MCP event from status without sending two notifications.
+        String type = status == JobStatus.INVALIDATED ? "plan_stopped" : status.settlementEvent();
+        Map<String, Object> ev = new LinkedHashMap<>();
+        ev.put("job_id", entry.jobId);
+        ev.put("status", status.wire());
+        ev.put("pause_reason", entry.state.getPauseReason() == null ? null : entry.state.getPauseReason().wire());
+        ev.put("detail", entry.state.getDetail());
+        ev.put("resumable", false);
+        ev.put("terminal", status.isTerminal());
+        eventPublisher.publish(type, ev);
     }
 
     private void clearJobVolatileState(JobEntry entry) {

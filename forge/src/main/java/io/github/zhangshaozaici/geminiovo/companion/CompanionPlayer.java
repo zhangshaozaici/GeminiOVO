@@ -584,6 +584,13 @@ public final class CompanionPlayer extends ServerPlayer {
             return true;
         }
 
+        public static boolean countersImpulse(double ix, double iz, double vx, double vz) {
+            // Normalized dot product: reject sideways shortcuts, including diagonal movement
+            // that would add a new outward component to a predominantly inward correction.
+            double dot = ix * vx + iz * vz;
+            return dot < 0 && dot * dot >= 0.81 * (ix * ix + iz * iz) * (vx * vx + vz * vz);
+        }
+
         public static boolean canSprintNow(boolean wantsSprinting, boolean usingItem, int foodLevel) {
             return wantsSprinting && !usingItem && foodLevel > 6;
         }
@@ -1337,6 +1344,13 @@ public final class CompanionPlayer extends ServerPlayer {
         boolean combinedSafe = !evalEdge || isProjectedMotionSafe(
             inertia.x, inertia.z, vx, vz, inputState.hasMovementInput, effectiveWantsSneak
         );
+        // A positive vertical impulse bypasses vanilla's ground sneak clamp. Suppressing
+        // a verified inward input here would leave the entire outward knockback intact.
+        if (!combinedSafe && inertia.y > 0 && !jumpAllowed && inputState.hasMovementInput
+                && AutonomousInputState.countersImpulse(inertia.x, inertia.z, vx, vz)
+                && isProjectedMotionSafe(0, 0, vx, vz, true, false)) {
+            combinedSafe = true;
+        }
         boolean safeFootprint = !evalEdge || inputState.hasMovementInput || combinedSafe;
         boolean lethalOrDeep = evalEdge && inputState.hasMovementInput && !jumpAllowed && !combinedSafe;
         boolean edgeBrake = AutonomousInputState.shouldApplyEdgeBrake(

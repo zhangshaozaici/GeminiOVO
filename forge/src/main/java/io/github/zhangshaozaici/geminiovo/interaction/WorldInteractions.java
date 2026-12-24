@@ -16,6 +16,7 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.BoatItem;
@@ -35,6 +36,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.common.capabilities.ForgeCapabilities;
 import net.minecraftforge.fluids.FluidStack;
@@ -1070,6 +1072,11 @@ public final class WorldInteractions {
         boolean mayPlace = mayPlaceOrModifyAdjacent(held);
         boolean canFallbackToItemUse = needsItemUseFallback(held);
 
+        // A synchronous block callback can eject an item without consuming the click or
+        // changing the block. Compare only entities on/next to this block, before any fallback.
+        AABB dropArea = new AABB(mcPos).inflate(0.6);
+        List<ItemEntity> dropsBefore = level.getEntitiesOfClass(ItemEntity.class, dropArea);
+
         InteractionResult result = companion.gameMode.useItemOn(companion, level, held, effectiveHand, hit);
         companion.inventoryMenu.broadcastChanges();
         if (companion.containerMenu != null) {
@@ -1082,6 +1089,8 @@ public final class WorldInteractions {
             beBefore, fluidCapBefore, effectiveHand, handBefore, invFpBefore,
             menuBefore, containerIdBefore
         );
+
+        if (changes.isEmpty() && hasNewDrop(level, dropArea, dropsBefore)) changes.add("item_spawned");
 
         // Vanilla parity: when useItemOn returns PASS with zero effect for fluid/surface items
         // (empty/filled buckets, glass bottles, lily pads, boats, fluid containers), fall through
@@ -1102,6 +1111,7 @@ public final class WorldInteractions {
                     beBefore, fluidCapBefore, effectiveHand, handBefore, invFpBefore,
                     menuBefore, containerIdBefore
                 );
+                if (changes.isEmpty() && hasNewDrop(level, dropArea, dropsBefore)) changes.add("item_spawned");
             }
         }
 
@@ -1148,6 +1158,13 @@ public final class WorldInteractions {
             null,
             placedSideEffect
         );
+    }
+
+    private static boolean hasNewDrop(ServerLevel level, AABB area, List<ItemEntity> before) {
+        // Both reads surround a single call on the server thread. Never count a later
+        // pickup, an old drop, or the size of this stack as delivery or inventory gain.
+        return !level.getEntitiesOfClass(ItemEntity.class, area,
+            e -> e.isAlive() && !e.getItem().isEmpty() && e.tickCount == 0 && !before.contains(e)).isEmpty();
     }
 
     private static BlockPos resolveUseBlockAdjacentPos(
