@@ -75,12 +75,6 @@ public final class EntityAndSurvivalInteractions {
         FAILED
     }
 
-    public record EntityCheckResult(Status status, String detail, @Nullable Entity entity) {
-        public boolean ok() {
-            return status == Status.OK && entity != null;
-        }
-    }
-
     public record FoodSelectResult(
         Status status,
         String detail,
@@ -277,6 +271,44 @@ public final class EntityAndSurvivalInteractions {
         };
     }
 
+    /**
+     * Step types compatible with keeping an explicit cross-step held item use active.
+     * All other step types (menus, containers, break/place/drop, combat, hotbar/equip changes)
+     * must cancel the held use via stopUsingItem() rather than releasing or keeping it active.
+     */
+    public static boolean isStepCompatibleWithHeldUse(@Nullable String stepType) {
+        return "move_to".equals(stepType)
+            || "follow".equals(stepType)
+            || "look_at".equals(stepType)
+            || "use_item".equals(stepType);
+    }
+
+    /**
+     * Checks whether an active held use matches a subsequent use_item step's job, hand,
+     * main-hand hotbar slot, and item identity before reusing the original hold session.
+     */
+    public static boolean matchesHeldUseIdentity(
+        @Nullable String heldJobId,
+        @Nullable String currentJobId,
+        InteractionHand heldHand,
+        InteractionHand requestedHand,
+        int heldHotbarSlot,
+        int currentHotbarSlot,
+        String heldItemId,
+        @Nullable String currentItemId
+    ) {
+        if (heldJobId != null && currentJobId != null && !heldJobId.equals(currentJobId)) {
+            return false;
+        }
+        if (heldHand != requestedHand) {
+            return false;
+        }
+        if (heldHand == InteractionHand.MAIN_HAND && heldHotbarSlot != currentHotbarSlot) {
+            return false;
+        }
+        return currentItemId != null && !currentItemId.isEmpty() && heldItemId.equals(currentItemId);
+    }
+
     public static UseVerificationResult verifySustainedUseOutcome(
         SustainedUseAction terminalAction,
         boolean handChanged,
@@ -291,15 +323,41 @@ public final class EntityAndSurvivalInteractions {
         int targetUseTicks,
         String reason
     ) {
-        List<String> changes = new ArrayList<>(8);
+        return verifySustainedUseOutcome(
+            terminalAction, handChanged, inventoryCountChanged, foodOrSaturationIncreased,
+            healthOrEffectsChanged, cooldownStarted, projectileSpawned, becameBlocking,
+            positionChanged, elapsedTicks, targetUseTicks, reason, false
+        );
+    }
+
+    public static UseVerificationResult verifySustainedUseOutcome(
+        SustainedUseAction terminalAction,
+        boolean handChanged,
+        boolean inventoryCountChanged,
+        boolean foodOrSaturationIncreased,
+        boolean healthOrEffectsChanged,
+        boolean cooldownStarted,
+        boolean projectileSpawned,
+        boolean becameBlocking,
+        boolean positionChanged,
+        long elapsedTicks,
+        int targetUseTicks,
+        String reason,
+        boolean hitConfirmed
+    ) {
+        List<String> changes = new ArrayList<>(10);
         if (handChanged) changes.add("hand_changed");
         if (inventoryCountChanged) changes.add("inventory_changed");
         if (foodOrSaturationIncreased) changes.add("food_or_saturation");
         if (healthOrEffectsChanged) changes.add("health_or_effects");
         if (cooldownStarted) changes.add("cooldown_started");
         if (projectileSpawned) changes.add("projectile_launched");
+        if (hitConfirmed) changes.add("hit_confirmed");
         if (positionChanged) changes.add("position_changed");
         boolean stateChanged = !changes.isEmpty();
+        if (terminalAction == SustainedUseAction.RELEASE && projectileSpawned && !hitConfirmed) {
+            changes.add("hit_not_observed");
+        }
         if (becameBlocking) changes.add("blocking_active");
         String evidenceSuffix = changes.isEmpty() ? "no_state_change" : String.join(",", changes);
 
@@ -311,7 +369,10 @@ public final class EntityAndSurvivalInteractions {
                     "Sustained use_item ended naturally without observed state change after " + elapsedTicks + " ticks");
             case RELEASE -> {
                 if (stateChanged) {
-                    yield new UseVerificationResult(true, true, "released_confirmed",
+                    String tag = hitConfirmed
+                        ? (projectileSpawned ? "released_projectile_hit" : "released_hit_confirmed")
+                        : (projectileSpawned ? "released_projectile_launched" : "released_confirmed");
+                    yield new UseVerificationResult(true, true, tag,
                         "Released use_item after " + elapsedTicks + " ticks (" + evidenceSuffix + ")");
                 }
                 if (becameBlocking) {
@@ -873,21 +934,6 @@ public final class EntityAndSurvivalInteractions {
         return new EntityAimCheckResult(Status.OK, "", target, aim);
     }
 
-    public static EntityCheckResult checkAttackPreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        @Nullable ServerPlayer boundOwner,
-        @Nullable String entityUuid,
-        @Nullable String entityType,
-        double maxReach
-    ) {
-        EntityAimCheckResult res = checkAttackPreconditionsDetailed(
-            level, companion, accessPolicy, boundOwner, entityUuid, entityType, maxReach
-        );
-        return new EntityCheckResult(res.status(), res.detail(), res.ok() || res.status() == Status.IN_PROGRESS ? res.entity() : null);
-    }
-
     public static AttackOutcome performAttackDetailed(
         CompanionPlayer companion,
         Entity target,
@@ -949,11 +995,6 @@ public final class EntityAndSurvivalInteractions {
         );
     }
 
-    public static ActionStatusResult performAttack(CompanionPlayer companion, Entity target) {
-        AttackOutcome out = performAttackDetailed(companion, target, target.getBoundingBox().getCenter());
-        return new ActionStatusResult(out.status(), out.detail());
-    }
-
     public static EntityAimCheckResult checkUseEntityPreconditionsDetailed(
         ServerLevel level,
         CompanionPlayer companion,
@@ -987,21 +1028,6 @@ public final class EntityAndSurvivalInteractions {
         return new EntityAimCheckResult(Status.OK, "", target, aim);
     }
 
-    public static EntityCheckResult checkUseEntityPreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        @Nullable String entityUuid,
-        @Nullable String entityType,
-        double maxReach,
-        boolean requireMountable
-    ) {
-        EntityAimCheckResult res = checkUseEntityPreconditionsDetailed(
-            level, companion, accessPolicy, entityUuid, entityType, maxReach, requireMountable
-        );
-        return new EntityCheckResult(res.status(), res.detail(), res.ok() ? res.entity() : null);
-    }
-
     public static EntityInteractResult performInteractEntityDetailed(
         CompanionPlayer companion,
         Entity target,
@@ -1021,7 +1047,6 @@ public final class EntityAndSurvivalInteractions {
         if (aimPoint != null) {
             companion.stepFacingToward(aimPoint, CompanionPlayer.FacingOwner.AIM);
         }
-        companion.swing(hand, true);
         Vec3 relHit = (aimPoint != null ? aimPoint : target.getBoundingBox().getCenter()).subtract(target.position());
         InteractionResult res = ForgeHooks.onInteractEntityAt(companion, target, relHit, hand);
         if (res == null) {
@@ -1030,6 +1055,7 @@ public final class EntityAndSurvivalInteractions {
         if (res == InteractionResult.PASS) {
             res = companion.interactOn(target, hand);
         }
+        WorldInteractions.swingAfterUse(companion, hand, res);
         companion.inventoryMenu.broadcastChanges();
         if (companion.containerMenu != null) {
             companion.containerMenu.broadcastChanges();
@@ -1070,11 +1096,6 @@ public final class EntityAndSurvivalInteractions {
             Status.FAILED, false, false, false, false,
             "interactOn caused no change on " + entityTypeIdOf(target) + " (" + res + ")"
         );
-    }
-
-    public static ActionStatusResult performInteractEntity(CompanionPlayer companion, Entity target, InteractionHand hand) {
-        EntityInteractResult out = performInteractEntityDetailed(companion, target, hand, target.getBoundingBox().getCenter());
-        return new ActionStatusResult(out.status(), out.detail());
     }
 
     public static ActionStatusResult performDismount(CompanionPlayer companion) {

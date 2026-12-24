@@ -59,13 +59,31 @@ public final class ActionRegistry {
         "break_block", "place_block", "use_block", "harvest_blocks",
         "open_container", "craft", "smelt", "attack_entity", "use_entity", "sleep", "mount_entity"
     );
+    private static final Set<String> SNEAK_ACTIONS = Set.of("move_to", "place_block", "use_block");
     private static final Set<String> VALID_EQUIP_SLOTS = Set.of(
         "mainhand", "offhand", "head", "chest", "legs", "feet", "auto"
     );
     private static final Set<String> VALID_USE_END_MODES = Set.of("release", "cancel", "hold");
     private static final Set<String> AUTO_EQUIP_ACTIONS = Set.of("break_block", "place_block", "harvest_blocks");
     private static final Set<String> SKIP_IF_AIR_ACTIONS = Set.of("break_block", "harvest_blocks");
-    private static final Set<String> CONTROL_FLOW_ACTIONS = Set.of("branch", "loop", "wait");
+    public static final Set<String> SKIPPABLE_ON_FAIL_ACTIONS = Set.of("break_block", "harvest_blocks");
+    public static final Set<String> LOCAL_WATCH_WAKE_TYPES = Set.of(
+        "block_changed", "block_present", "entity_present", "drop_present"
+    );
+    public static final int MAX_LOCAL_WAIT_TICKS = 1200;
+    public static final int MAX_LOCAL_BLOCK_WATCH_RADIUS = 8;
+    public static final int MAX_LOCAL_ENTITY_WATCH_RADIUS = 16;
+    public static final int DEFAULT_LOCAL_BLOCK_WATCH_RADIUS = 0;
+    public static final int DEFAULT_LOCAL_ENTITY_WATCH_RADIUS = 8;
+
+    public static boolean isLocalWatchWakeSpec(@Nullable String wakeOn) {
+        if (wakeOn == null) return false;
+        return LOCAL_WATCH_WAKE_TYPES.contains(wakeOn.trim().toLowerCase(Locale.ROOT));
+    }
+
+    public static boolean isSkippableOnFail(@Nullable String type) {
+        return type != null && SKIPPABLE_ON_FAIL_ACTIONS.contains(type);
+    }
 
     public record ActionSpec(
         String type,
@@ -172,8 +190,8 @@ public final class ActionRegistry {
         register(m, new ActionSpec(
             "wait", "control", false, false, false, false, false, false,
             ActionRegistry::validateWait,
-            s -> s.wakeOn() != null ? withWakeOn(s, s.wakeOn().trim()) : s,
-            "Hold execution for a bounded number of server ticks or until wake_on event."
+            ActionRegistry::canonicalizeWait,
+            "Hold execution for a bounded number of server ticks or until wake_on event/bounded local target watch (block_changed|block_present|entity_present|drop_present)."
         ));
         register(m, new ActionSpec(
             "branch", "control", false, false, false, false, false, false,
@@ -203,19 +221,19 @@ public final class ActionRegistry {
             "break_block", "world", false, false, true, true, true, false,
             ActionRegistry::validateRequirePos,
             UnaryOperator.identity(),
-            "Break an unprotected block at target coordinates using break_budget."
+            "Break an unprotected block at target coordinates using break_budget (supports on_fail='skip' if missing before any write)."
         ));
         register(m, new ActionSpec(
             "place_block", "world", false, true, true, true, false, true,
             ActionRegistry::validatePlaceBlock,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Place a block from companion inventory onto an unprotected face using place_budget."
+            "Place into pos using place_budget. Optional face plus aim {u,v,tolerance?,yaw?,yaw_tolerance?,pitch?,pitch_tolerance?} on support. expect_state is a map of property strings, checked before and after."
         ));
         register(m, new ActionSpec(
             "use_block", "world", false, false, true, true, false, false,
             ActionRegistry::validateUseBlock,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Right-click / interact with an unprotected block at target coordinates."
+            "Right-click pos. use_ticks repeats every 4 ticks only on verified change, stopping on a new target, hand item or menu. Optional face plus aim uses block-local u,v (N/S=x,y E/W=z,y up/down=x,z), tolerance defaults to 1/16. View limits in degrees."
         ));
         register(m, new ActionSpec(
             "select_hotbar", "inventory", false, true, false, false, false, false,
@@ -285,7 +303,7 @@ public final class ActionRegistry {
             "harvest_blocks", "world", false, false, true, true, true, false,
             ActionRegistry::validateHarvestBlocks,
             ActionRegistry::canonicalizeHarvestBlocks,
-            "Harvest exact matching blocks within radius 1..8 of target pos (origin) up to max_blocks (1..64) using break_budget."
+            "Harvest exact matching blocks within radius 1..8 of target pos (origin) up to max_blocks (1..64) using break_budget (supports on_fail='skip' if zero-write unreachable)."
         ));
         register(m, new ActionSpec(
             "equip_item", "inventory", false, true, false, true, false, false,
@@ -312,7 +330,7 @@ public final class ActionRegistry {
         md.put("look_at", new ActionMetadata(List.of("pos"), List.of("from_step_ref"), Map.of(), List.of(),
             Map.of("id", "l1", "type", "look_at", "pos", pos)));
         md.put("move_to", new ActionMetadata(List.of("pos"),
-            List.of("range", "sprint", "allow_clear", "allow_place", "from_step_ref"), Map.of("range", 2.2), List.of(),
+            List.of("range", "sprint", "sneak", "allow_clear", "allow_place", "from_step_ref"), Map.of("range", 2.2), List.of(),
             Map.of("id", "m1", "type", "move_to", "pos", pos)));
         md.put("follow", new ActionMetadata(List.of(),
             List.of("allow_clear", "allow_place", "max_wait_ticks", "ticks", "sprint"), Map.of("range", 2.5), List.of(),
@@ -329,7 +347,8 @@ public final class ActionRegistry {
             Map.of("id", "dl1", "type", "deliver_to_owner", "item_id", "minecraft:oak_log", "count", 1)));
         md.put("say", new ActionMetadata(List.of("text"), List.of("reply_to", "emotion", "intensity"),
             Map.of("intensity", 1.0), List.of(), Map.of("id", "s1", "type", "say", "text", "done")));
-        md.put("wait", new ActionMetadata(List.of(), List.of("ticks", "wake_on", "max_wait_ticks", "range"),
+        md.put("wait", new ActionMetadata(List.of(),
+            List.of("ticks", "wake_on", "max_wait_ticks", "range", "pos", "radius", "block_ids", "entity_type", "entity_uuid", "item_id", "item_tag", "dimension_id"),
             Map.of("ticks", 1), List.of(), Map.of("id", "w1", "type", "wait", "ticks", 10)));
         md.put("branch", new ActionMetadata(List.of("condition", "then_steps"), List.of("else_steps"), Map.of(), List.of(),
             Map.of("id", "b1", "type", "branch", "condition", "has_item:minecraft:oak_log", "then_steps", List.of(Map.of("id", "s1", "type", "say", "text", "ok")))));
@@ -340,16 +359,16 @@ public final class ActionRegistry {
             Map.of("click_type", "PICKUP"), List.of(),
             Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
         md.put("break_block", new ActionMetadata(List.of("pos"),
-            List.of("auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_place"),
+            List.of("face", "aim", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_place"),
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
             List.of(), Map.of("id", "bb1", "type", "break_block", "pos", pos)));
         md.put("place_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "hand", "auto_approach", "auto_equip", "on_fail", "allow_place"),
-            Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false, "on_fail", "fail"),
+            List.of("face", "aim", "expect_state", "hand", "sneak", "auto_approach", "auto_equip", "allow_place"),
+            Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false),
             List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand")));
         md.put("use_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "hand", "auto_approach", "on_fail", "allow_place"),
-            Map.of("hand", "main_hand", "auto_approach", true, "on_fail", "fail"),
+            List.of("face", "aim", "hand", "sneak", "auto_approach", "allow_place", "use_ticks", "end_mode"),
+            Map.of("hand", "main_hand", "auto_approach", true),
             List.of(), Map.of("id", "ub1", "type", "use_block", "pos", pos, "face", "north", "hand", "main_hand")));
         md.put("select_hotbar", new ActionMetadata(List.of("hotbar_slot"), Map.of(), List.of(),
             Map.of("id", "sh1", "type", "select_hotbar", "hotbar_slot", 0)));
@@ -388,12 +407,12 @@ public final class ActionRegistry {
             Map.of("id", "hb1", "type", "harvest_blocks", "pos", Map.of("x", 12, "y", 66, "z", -4), "radius", 3,
                 "block_ids", List.of("minecraft:oak_log"), "order", "nearest", "max_blocks", 6,
                 "auto_approach", true, "auto_equip", true, "skip_if_air", true)));
-        md.put("equip_item", new ActionMetadata(List.of("item_id|item_tag"), List.of("hotbar_slot", "slot", "on_fail"),
-            Map.of("slot", "mainhand", "on_fail", "fail"), List.of(),
+        md.put("equip_item", new ActionMetadata(List.of("item_id|item_tag"), List.of("hotbar_slot", "slot"),
+            Map.of("slot", "mainhand"), List.of(),
             Map.of("id", "eq1", "type", "equip_item", "item_id", "minecraft:iron_axe", "slot", "mainhand")));
         md.put("collect_drops", new ActionMetadata(List.of(),
-            List.of("pos", "radius", "item_id", "item_tag", "max_wait_ticks", "on_fail"),
-            Map.of("radius", 6, "max_wait_ticks", 100, "on_fail", "fail"), List.of(),
+            List.of("pos", "radius", "item_id", "item_tag", "max_wait_ticks"),
+            Map.of("radius", 6, "max_wait_ticks", 100), List.of(),
             Map.of("id", "cd1", "type", "collect_drops", "radius", 6)));
         return Collections.unmodifiableMap(md);
     }
@@ -415,6 +434,11 @@ public final class ActionRegistry {
 
     public static Collection<ActionSpec> all() {
         return REGISTRY.values();
+    }
+
+    public static boolean requiresPosition(String type) {
+        ActionMetadata metadata = METADATA.get(type);
+        return metadata != null && metadata.requiredParams().contains("pos");
     }
 
     public static Set<String> allTypes() {
@@ -464,6 +488,7 @@ public final class ActionRegistry {
             item.put("unsafe_to_preempt", spec.unsafeToPreempt());
             item.put("requires_break_budget", spec.requiresBreakBudget());
             item.put("requires_place_budget", spec.requiresPlaceBudget());
+            item.put("skippable_on_fail", isSkippableOnFail(spec.type()));
             item.put("example", meta == null ? Map.of("id", "s1", "type", spec.type()) : meta.example());
             entries.add(item);
         }
@@ -640,6 +665,11 @@ public final class ActionRegistry {
         if (s.hand() != null && !VALID_HANDS.contains(s.hand().trim().toLowerCase(Locale.ROOT))) {
             return "Invalid use_block hand '" + s.hand() + "'";
         }
+        if (s.useTicks() != null && s.useTicks() < 0) return "use_block requires non-negative use_ticks";
+        Object end = s.rawExtras().get("end_mode");
+        if (end != null && !"release".equals(end)) {
+            return "use_block ends on release. Use use_item for sustained hold or cancel";
+        }
         return null;
     }
 
@@ -692,7 +722,128 @@ public final class ActionRegistry {
         if (s.maxWaitTicks() != null && s.maxWaitTicks() < 0) {
             return "wait step '" + s.id() + "' max_wait_ticks must be non-negative";
         }
+        if (s.wakeOn() != null) {
+            String normWake = s.wakeOn().trim().toLowerCase(Locale.ROOT);
+            for (String localType : LOCAL_WATCH_WAKE_TYPES) {
+                if (normWake.startsWith(localType + ":")) {
+                    return "wait step '" + s.id() + "' local watch wake_on must be '" + localType + "' with structured scope params";
+                }
+            }
+            if (LOCAL_WATCH_WAKE_TYPES.contains(normWake)) {
+                return validateLocalWatchWait(s, normWake);
+            }
+        }
         return null;
+    }
+
+    private static String validateLocalWatchWait(PlanStepDto s, String normWake) {
+        if (s.ticks() != null && (s.ticks() <= 0 || s.ticks() > MAX_LOCAL_WAIT_TICKS)) {
+            return "wait step '" + s.id() + "' " + normWake + " ticks must be in 1.." + MAX_LOCAL_WAIT_TICKS;
+        }
+        if (s.maxWaitTicks() != null && (s.maxWaitTicks() <= 0 || s.maxWaitTicks() > MAX_LOCAL_WAIT_TICKS)) {
+            return "wait step '" + s.id() + "' " + normWake + " max_wait_ticks must be in 1.." + MAX_LOCAL_WAIT_TICKS;
+        }
+        if (s.range() != null && s.range() <= 0.0) {
+            return "wait step '" + s.id() + "' " + normWake + " range must be positive";
+        }
+        if (s.dimensionId() != null && s.dimensionId().isBlank()) {
+            return "wait step '" + s.id() + "' " + normWake + " dimension_id must not be blank";
+        }
+        return switch (normWake) {
+            case "block_changed" -> {
+                if (s.targetPos() == null) {
+                    yield "wait step '" + s.id() + "' block_changed requires pos";
+                }
+                if (s.radius() != null && (s.radius() < 0 || s.radius() > MAX_LOCAL_BLOCK_WATCH_RADIUS)) {
+                    yield "wait step '" + s.id() + "' block_changed radius must be in 0.." + MAX_LOCAL_BLOCK_WATCH_RADIUS;
+                }
+                for (String bid : s.blockIds()) {
+                    if (!isExactResourceId(bid)) {
+                        yield "wait step '" + s.id() + "' block_changed block_ids must contain exact block IDs; got '" + bid + "'";
+                    }
+                }
+                yield null;
+            }
+            case "block_present" -> {
+                if (s.targetPos() == null) {
+                    yield "wait step '" + s.id() + "' block_present requires pos";
+                }
+                if (s.radius() != null && (s.radius() < 0 || s.radius() > MAX_LOCAL_BLOCK_WATCH_RADIUS)) {
+                    yield "wait step '" + s.id() + "' block_present radius must be in 0.." + MAX_LOCAL_BLOCK_WATCH_RADIUS;
+                }
+                if (s.blockIds().isEmpty()) {
+                    yield "wait step '" + s.id() + "' block_present requires non-empty block_ids";
+                }
+                for (String bid : s.blockIds()) {
+                    if (!isExactResourceId(bid)) {
+                        yield "wait step '" + s.id() + "' block_present block_ids must contain exact block IDs; got '" + bid + "'";
+                    }
+                }
+                yield null;
+            }
+            case "entity_present" -> {
+                boolean hasUuid = s.entityUuid() != null && !s.entityUuid().isBlank();
+                boolean hasType = s.entityType() != null && !s.entityType().isBlank();
+                if (!hasUuid && !hasType) {
+                    yield "wait step '" + s.id() + "' entity_present requires entity_uuid or entity_type";
+                }
+                if (s.entityUuid() != null && s.entityUuid().isBlank()) {
+                    yield "wait step '" + s.id() + "' entity_present entity_uuid must not be blank";
+                }
+                if (hasType && !isExactResourceId(s.entityType())) {
+                    yield "wait step '" + s.id() + "' entity_present entity_type must be an exact entity ID; got '" + s.entityType() + "'";
+                }
+                if (s.radius() != null && (s.radius() < 1 || s.radius() > MAX_LOCAL_ENTITY_WATCH_RADIUS)) {
+                    yield "wait step '" + s.id() + "' entity_present radius must be in 1.." + MAX_LOCAL_ENTITY_WATCH_RADIUS;
+                }
+                yield null;
+            }
+            case "drop_present" -> {
+                if (s.radius() != null && (s.radius() < 1 || s.radius() > MAX_LOCAL_ENTITY_WATCH_RADIUS)) {
+                    yield "wait step '" + s.id() + "' drop_present radius must be in 1.." + MAX_LOCAL_ENTITY_WATCH_RADIUS;
+                }
+                if (s.itemId() != null && !isExactResourceId(s.itemId())) {
+                    yield "wait step '" + s.id() + "' drop_present item_id must be an exact item ID; got '" + s.itemId() + "'";
+                }
+                if (s.itemTag() != null && s.itemTag().isBlank()) {
+                    yield "wait step '" + s.id() + "' drop_present item_tag must not be blank";
+                }
+                yield null;
+            }
+            default -> null;
+        };
+    }
+
+    private static PlanStepDto canonicalizeWait(PlanStepDto s) {
+        if (s.wakeOn() == null) {
+            return s;
+        }
+        String trimmedWake = s.wakeOn().trim();
+        String normWake = isLocalWatchWakeSpec(trimmedWake) ? trimmedWake.toLowerCase(Locale.ROOT) : trimmedWake;
+        List<String> src = s.blockIds();
+        boolean trimBlocks = false;
+        for (String bid : src) {
+            if (bid != null && !bid.equals(bid.trim())) {
+                trimBlocks = true;
+                break;
+            }
+        }
+        List<String> normBlocks = src;
+        if (trimBlocks) {
+            List<String> copy = new ArrayList<>(src.size());
+            for (String bid : src) {
+                copy.add(bid == null ? null : bid.trim());
+            }
+            normBlocks = copy;
+        }
+        if (Objects.equals(s.wakeOn(), normWake) && !trimBlocks) {
+            return s;
+        }
+        return copyStep(
+            s, s.range(), s.sprint(), s.direction(), s.itemId(), s.count(), s.hand(), s.clickType(),
+            normWake, s.menuOrigin(), s.selfViewId(),
+            normBlocks, s.order(), s.autoApproach(), s.autoEquip(), s.skipIfAir(), s.onFail()
+        );
     }
 
     private static String validateUseItem(PlanStepDto s) {
@@ -757,8 +908,19 @@ public final class ActionRegistry {
 
     private static String validateModifiers(PlanStepDto s) {
         String type = s.type();
+        if ("break_block".equals(type) && s.face() != null && !VALID_FACES.contains(s.face().trim().toLowerCase(Locale.ROOT)))
+            return "Invalid break_block face";
         if (s.allowPlace() != null && !ALLOW_PLACE_ACTIONS.contains(type)) {
             return type + " step '" + s.id() + "' does not support allow_place";
+        }
+        if (s.rawExtras().containsKey("sneak")) {
+            Object rawSneak = s.rawExtras().get("sneak");
+            if (!SNEAK_ACTIONS.contains(type)) {
+                return type + " step '" + s.id() + "' does not support sneak";
+            }
+            if (!(rawSneak instanceof Boolean)) {
+                return "Invalid sneak '" + rawSneak + "' on " + type + " step '" + s.id() + "'; expected boolean";
+            }
         }
         if (s.autoApproach() != null && !AUTO_APPROACH_ACTIONS.contains(type)) {
             return type + " step '" + s.id() + "' does not support auto_approach";
@@ -777,8 +939,9 @@ public final class ActionRegistry {
             if (!VALID_ON_FAIL.contains(normOnFail)) {
                 return "Invalid on_fail '" + s.onFail() + "' on " + type + " step '" + s.id() + "'; expected 'fail' or 'skip'";
             }
-            if ("skip".equals(normOnFail) && CONTROL_FLOW_ACTIONS.contains(type)) {
-                return "Control-flow " + type + " step '" + s.id() + "' does not support on_fail='skip'";
+            if ("skip".equals(normOnFail) && !isSkippableOnFail(type)) {
+                return type + " step '" + s.id() + "' does not support on_fail='skip' (supported: "
+                    + String.join(", ", SKIPPABLE_ON_FAIL_ACTIONS.stream().sorted().toList()) + ")";
             }
         }
         return null;
@@ -959,14 +1122,6 @@ public final class ActionRegistry {
             wakeOn, s.fromStepRef(), s.allowClear(),
             menuOrigin, selfViewId,
             s.radius(), blockIds, order, s.maxBlocks(), autoApproach, autoEquip, skipIfAir, onFail, s.allowPlace()
-        );
-    }
-
-    private static PlanStepDto withWakeOn(PlanStepDto s, @Nullable String wakeOn) {
-        return copyStep(
-            s, s.range(), s.sprint(), s.direction(), s.itemId(), s.count(), s.hand(), s.clickType(),
-            wakeOn, s.menuOrigin(), s.selfViewId(),
-            s.blockIds(), s.order(), s.autoApproach(), s.autoEquip(), s.skipIfAir(), s.onFail()
         );
     }
 

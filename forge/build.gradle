@@ -43,6 +43,20 @@ minecraft {
         }
         server {
             args '--nogui'
+            if (System.getenv('GEMINI_OVO_VERIFY_DIR')) {
+                workingDirectory file(System.getenv('GEMINI_OVO_VERIFY_DIR'))
+                property 'geminiovo.mcp.port', '0'
+                property 'geminiovo.home', new File(System.getenv('GEMINI_OVO_VERIFY_DIR'), 'home').absolutePath
+            }
+        }
+    }
+}
+
+tasks.withType(JavaExec).configureEach {
+    if (name == 'runServer' && System.getenv('GEMINI_OVO_VERIFY_DIR')) {
+        standardInput = System.in
+        if (System.getenv('GEMINI_OVO_VERIFY_JFR') == 'true') {
+            jvmArgs '-XX:StartFlightRecording=settings=profile,filename=server.jfr,dumponexit=true,maxsize=128m'
         }
     }
 }
@@ -59,6 +73,8 @@ repositories {
 dependencies {
     minecraft "net.minecraftforge:forge:${minecraft_version}-${forge_version}"
 
+    // ForgeGradle's development server has a separate module layer. Annotations are already provided.
+    minecraftLibrary("org.jetbrains.kotlin:kotlin-stdlib:${kotlin_version}") { transitive = false }
     shade "org.jetbrains.kotlin:kotlin-stdlib:${kotlin_version}"
     shade "org.jetbrains:annotations:24.0.1"
 
@@ -162,8 +178,7 @@ def assertWinJdk17IfNonAsciiPath = {
     }
 }
 
-tasks.named('test', Test).configure {
-    inputs.file('../plugin/skills/play-minecraft/SKILL.md').withPropertyName('drivingExamples')
+tasks.withType(Test).configureEach {
     useJUnitPlatform()
     reports.html.required = false
     doFirst(assertWinJdk17IfNonAsciiPath)
@@ -171,40 +186,35 @@ tasks.named('test', Test).configure {
         events 'failed', 'skipped'
         exceptionFormat 'full'
     }
+    def gateName = name
     afterSuite { suite, result ->
         if (!suite.parent) {
-            logger.lifecycle("Forge: ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
+            logger.lifecycle("${gateName}: ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
             if (!result.testCount || result.skippedTestCount) {
-                throw new GradleException('Forge CI requires executable tests with no skipped cases.')
+                throw new GradleException("${gateName} requires executable tests with no skipped cases.")
             }
         }
     }
 }
 
-tasks.register('reviewGate', Test) {
+def review = tasks.register('reviewGate', Test) {
     group = 'verification'
-    description = 'Runs core-only architecture and global review invariant guards.'
+    description = 'Runs core architecture and global review invariants.'
     testClassesDirs = sourceSets.test.output.classesDirs
     classpath = sourceSets.test.runtimeClasspath
-    useJUnitPlatform()
-    reports.html.required = false
+    // Source-reading guards must rerun even if javac emits identical bytecode.
+    inputs.files(sourceSets.main.allSource).withPropertyName('guardedSources')
     filter {
         includeTestsMatching '*ForgeArchitectureGuardTest'
         failOnNoMatchingTests = true
     }
-    doFirst(assertWinJdk17IfNonAsciiPath)
-    testLogging {
-        events 'failed', 'skipped'
-        exceptionFormat 'full'
-    }
-    afterSuite { suite, result ->
-        if (!suite.parent) {
-            logger.lifecycle("ReviewGate: ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
-            if (!result.testCount || result.skippedTestCount) {
-                throw new GradleException('ReviewGate requires executable guard tests with no skipped cases.')
-            }
-        }
-    }
+}
+
+tasks.named('test', Test).configure {
+    dependsOn review
+    // This suite always runs via its own prerequisite, once per build.
+    exclude '**/ForgeArchitectureGuardTest.class'
+    inputs.file('../plugin/skills/play-minecraft/SKILL.md').withPropertyName('drivingExamples')
 }
 
 // Verify the reobfuscated distribution, never the slim development JAR.
@@ -244,6 +254,6 @@ tasks.register('verifyModJar') {
 tasks.named('check') {
     dependsOn 'reviewGate', 'verifyModJar'
     doLast {
-        if (tasks.test.state.noSource) throw new GradleException('Forge CI found no tests.')
+        if (tasks.test.state.noSource || review.get().state.noSource) throw new GradleException('Forge CI found an empty suite.')
     }
 }

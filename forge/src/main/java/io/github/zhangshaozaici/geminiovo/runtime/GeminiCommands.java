@@ -27,7 +27,6 @@ import java.util.function.UnaryOperator;
  * - /geminiovo bind             : bind current player as local owner in <home>/binding.json
  * - /geminiovo status           : display MCP endpoint, binding, and companion status
  * - /geminiovo stop             : bound owner immediate stop
- * - /geminiovo resume           : bound owner explicit resume
  * - /geminiovo private <x y z>  : mark chest (and double-chest partner) private
  * - /geminiovo unprivate <x y z>: remove private mark from chest
  * - /geminiovo skin ...         : inspect, reload, reset, or set companion skin PNG
@@ -122,7 +121,6 @@ public final class GeminiCommands {
                         ? rt.getOwnerRegistry().getOwnerName() : "(unbound)";
                     String msg = "[GeminiOVO] Owner=" + owner
                         + " | CompanionPresent=" + rt.getCompanionLifecycle().isPresent()
-                        + " | Stopped=" + rt.getActionControl().isStopped()
                         + " | MCP=" + rt.getEndpointUrl();
                     ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
                     return 1;
@@ -147,28 +145,7 @@ public final class GeminiCommands {
                     }
                     rt.onCommandStateChanged(true);
                     GeminiNetwork.broadcastTtsControl(player.getServer(), "stop", null, null);
-                    ctx.getSource().sendSuccess(() -> Component.literal("[GeminiOVO] Companion stopped and locked"), false);
-                    return 1;
-                }))
-            .then(Commands.literal("resume")
-                .executes(ctx -> {
-                    ServerPlayer player = ctx.getSource().getPlayerOrException();
-                    ServerRuntime rt = GeminiOVO.getRuntime();
-                    if (rt == null) {
-                        ctx.getSource().sendFailure(Component.literal("[GeminiOVO] Runtime not active"));
-                        return 0;
-                    }
-                    var resumeRes = rt.getActionControl().unlockByBoundOwnerInGame(
-                        player.getUUID(),
-                        "owner_command",
-                        rt.getServerTickCount()
-                    );
-                    if (!resumeRes.ok()) {
-                        ctx.getSource().sendFailure(Component.literal("[GeminiOVO] " + resumeRes.message()));
-                        return 0;
-                    }
-                    rt.onCommandStateChanged(true);
-                    ctx.getSource().sendSuccess(() -> Component.literal("[GeminiOVO] Stop lock cleared"), false);
+                    ctx.getSource().sendSuccess(() -> Component.literal("[GeminiOVO] Current and queued actions cancelled"), false);
                     return 1;
                 }))
             .then(Commands.literal("private")

@@ -1,10 +1,13 @@
 package io.github.zhangshaozaici.geminiovo.mcp;
 
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobStatus;
 import javax.annotation.Nullable;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Semaphore;
@@ -16,6 +19,7 @@ import java.util.concurrent.Semaphore;
  */
 public final class EventCursor {
     public static final int MAX_BUFFER = 512;
+    public static final int MAX_SETTLED_JOBS = 1024;
     public static final int MAX_CONCURRENT_BLOCKING_POLLS = 2;
     public static final long DEFAULT_RETRY_AFTER_MS = 250L;
 
@@ -23,34 +27,38 @@ public final class EventCursor {
         "owner_chat",
         "companion_hurt",
         "companion_died",
-        "plan_completed",
-        "plan_paused",
-        "plan_blocked",
-        "plan_stopped",
         "late_evidence",
         "protection_changed",
         "owner_nearby",
-        "stop_unlocked",
         "delivery_updated"
     );
 
+    private static final Map<String, String> SETTLEMENTS = java.util.Arrays.stream(JobStatus.values())
+        .filter(JobStatus::isSettled)
+        .collect(java.util.stream.Collectors.toUnmodifiableMap(JobStatus::wire, JobStatus::settlementEvent));
+    private static final Set<String> SETTLED_PLAN_TYPES = Set.copyOf(SETTLEMENTS.values());
+
     public static boolean isAttentionType(String type) {
-        return type != null && ATTENTION_TYPES.contains(type);
+        return type != null && (ATTENTION_TYPES.contains(type) || SETTLED_PLAN_TYPES.contains(type));
     }
 
     public static boolean isAttentionEvent(@Nullable EventItem item) {
         if (item == null) {
             return false;
         }
-        return isAttentionType(item.type()) || isDecisionRequiredSelfRescue(item);
+        return isAttentionEvent(item.type(), item.fields());
+    }
+
+    public static boolean isAttentionEvent(@Nullable String type, @Nullable Map<String, Object> fields) {
+        return isAttentionType(type) || isDecisionRequiredSelfRescue(type, fields);
     }
 
     private static boolean isDecisionRequiredSelfRescue(EventItem item) {
-        if (!"self_rescue".equals(item.type())) {
-            return false;
-        }
-        Map<String, Object> fields = item.fields();
-        if (fields == null || fields.isEmpty()) {
+        return isDecisionRequiredSelfRescue(item.type(), item.fields());
+    }
+
+    private static boolean isDecisionRequiredSelfRescue(@Nullable String type, @Nullable Map<String, Object> fields) {
+        if (!"self_rescue".equals(type) || fields == null || fields.isEmpty()) {
             return false;
         }
         return Boolean.TRUE.equals(fields.get("requires_decision"))
@@ -100,6 +108,7 @@ public final class EventCursor {
     private long nextSeq = 1L;
     private long latestAttentionSeq = 0L;
     private final List<EventItem> buffer = new ArrayList<>();
+    private final LinkedHashSet<String> settledJobIds = new LinkedHashSet<>();
 
     public EventCursor() {
         this(MAX_CONCURRENT_BLOCKING_POLLS);
@@ -112,9 +121,26 @@ public final class EventCursor {
     public synchronized EventItem publish(String type, long tick, Map<String, Object> fields) {
         long seq = nextSeq++;
         Map<String, Object> safeFields = fields == null ? Map.of() : new LinkedHashMap<>(fields);
+        if (SETTLED_PLAN_TYPES.contains(type) && safeFields.get("status") instanceof String status) {
+            type = SETTLEMENTS.getOrDefault(status, type);
+        }
         EventItem item = new EventItem(seq, type, tick, Instant.now().toString(), safeFields);
         buffer.add(item);
-        if (isAttentionEvent(item)) {
+        Object rawJobId = safeFields.get("job_id");
+        if (rawJobId instanceof String jobId && !jobId.isBlank()) {
+            if (SETTLED_PLAN_TYPES.contains(type)) {
+                settledJobIds.remove(jobId);
+                settledJobIds.add(jobId);
+                while (settledJobIds.size() > MAX_SETTLED_JOBS) {
+                    var it = settledJobIds.iterator();
+                    it.next();
+                    it.remove();
+                }
+            } else if ("plan_queued".equals(type) || "plan_started".equals(type) || "plan_resumed".equals(type)) {
+                settledJobIds.remove(jobId);
+            }
+        }
+        if (isWakeEventLocked(item)) {
             latestAttentionSeq = seq;
         }
         while (buffer.size() > MAX_BUFFER) {
@@ -122,6 +148,47 @@ public final class EventCursor {
         }
         notifyAll();
         return item;
+    }
+
+    public synchronized boolean isWakeEvent(@Nullable Map<String, Object> event) {
+        if (event == null || !(event.get("type") instanceof String type)) {
+            return false;
+        }
+        return isWakeEvent(type, event);
+    }
+
+    public synchronized boolean isWakeEvent(@Nullable String type, @Nullable Map<String, Object> fields) {
+        if (!isAttentionEvent(type, fields)) {
+            return false;
+        }
+        if ("delivery_updated".equals(type)) {
+            return !isMidJobPartialDeliveryLocked(fields);
+        }
+        return true;
+    }
+
+    private boolean isWakeEventLocked(EventItem item) {
+        return isWakeEvent(item.type(), item.fields());
+    }
+
+    private boolean isMidJobPartialDeliveryLocked(@Nullable Map<String, Object> fields) {
+        if (fields == null || fields.isEmpty()) {
+            return false;
+        }
+        if (Boolean.TRUE.equals(fields.get("terminal"))) {
+            return false;
+        }
+        Object status = fields.get("status");
+        if (status instanceof String s && (SETTLEMENTS.containsKey(s.toLowerCase(Locale.ROOT))
+                || "cancelled".equalsIgnoreCase(s) || "canceled".equalsIgnoreCase(s))) {
+            return false;
+        }
+        Object rawJobId = fields.get("job_id");
+        if (rawJobId instanceof String jobId && !jobId.isBlank() && settledJobIds.contains(jobId)) {
+            return false;
+        }
+        Object remaining = fields.get("remaining");
+        return remaining instanceof Number n && Double.isFinite(n.doubleValue()) && n.doubleValue() > 0.0;
     }
 
     public synchronized long currentCursor() {
@@ -134,16 +201,9 @@ public final class EventCursor {
 
     public synchronized void clear() {
         buffer.clear();
+        settledJobIds.clear();
         latestAttentionSeq = 0L;
         notifyAll();
-    }
-
-    public synchronized PollResult busyResult(long afterSeq) {
-        long current = currentCursorLocked();
-        long earliest = earliestSeqLocked();
-        boolean resyncRequired = isResyncRequiredLocked(afterSeq);
-        long busyCursor = afterSeq > current ? current : Math.max(0L, afterSeq);
-        return new PollResult(busyCursor, List.of(), resyncRequired, earliest, true, DEFAULT_RETRY_AFTER_MS);
     }
 
     public PollResult poll(long afterSeq, double waitSeconds, String waitMode) {
@@ -159,13 +219,17 @@ public final class EventCursor {
         return poll(afterSeq, waitSeconds, "attention", true, jobId);
     }
 
+    public PollResult pollForJob(long afterSeq, double waitSeconds, boolean summary, String jobId) {
+        return poll(afterSeq, waitSeconds, "attention", summary, jobId);
+    }
+
     private boolean readyForJob(long afterSeq, @Nullable String jobId) {
         if (latestAttentionSeq <= afterSeq) return false;
         if (jobId == null) return true;
         for (int i = buffer.size() - 1; i >= 0; i--) {
             EventItem item = buffer.get(i);
             if (item.seq() <= afterSeq) break;
-            if (!isAttentionEvent(item)) continue;
+            if (!isWakeEventLocked(item)) continue;
             if ("plan_stopped".equals(item.type()) || !isJobScopedAttentionType(item.type())) return true;
             Object rawEvJobId = item.fields().get("job_id");
             if (rawEvJobId instanceof String evJobId && !evJobId.isBlank()) {

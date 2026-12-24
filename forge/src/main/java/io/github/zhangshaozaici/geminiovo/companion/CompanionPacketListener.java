@@ -7,8 +7,10 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.minecraft.world.entity.RelativeMovement;
 
 import javax.annotation.Nullable;
+import java.util.Set;
 
 /**
  * Minimal in-process packet listener attached to CompanionPlayer.
@@ -21,6 +23,14 @@ public final class CompanionPacketListener extends ServerGamePacketListenerImpl 
     @Override
     public void tick() {
         this.resetPosition();
+    }
+
+    @Override
+    public void teleport(double x, double y, double z, float yaw, float pitch, Set<RelativeMovement> relative) {
+        // Vanilla receives absolute server coordinates. The relative flags only encode
+        // the outbound packet. This player has no peer to clear a pending teleport.
+        player.absMoveTo(x, y, z, yaw, pitch);
+        resetPosition();
     }
 
     @Override

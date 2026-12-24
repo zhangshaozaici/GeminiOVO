@@ -67,7 +67,8 @@ data class PlanTickInput @JvmOverloads constructor(
     val foodLevel: Int = companionFood,
     val ownerSameDimension: Boolean = true,
     val inventoryChangeSeq: Long = -1L,
-    val menuChangeSeq: Long = -1L
+    val menuChangeSeq: Long = -1L,
+    val objectiveAdvice: Objective.Advice? = null
 )
 
 /**
@@ -154,8 +155,11 @@ data class PlanState @JvmOverloads constructor(
     val deliveryTarget: Int = 0,
     val deliveryRemaining: Int = 0,
     val lastCountedTick: Long = Long.MIN_VALUE,
-    val activeSkippedSteps: Set<String> = skippedSteps
+    val activeSkippedSteps: Set<String> = skippedSteps,
+    val objective: Objective? = null
 ) {
+    fun withObjective(value: Objective?): PlanState = copy(objective = value)
+
     /** Keep the original target at task scope. Individual operations retain their own deficits. */
     fun taskReceipt(receipt: JobReceiptView): JobReceiptView {
         val remaining = deliveryGapOr(receipt)

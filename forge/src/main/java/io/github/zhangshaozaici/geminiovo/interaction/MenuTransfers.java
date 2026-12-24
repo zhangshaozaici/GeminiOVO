@@ -46,16 +46,6 @@ public final class MenuTransfers {
         public boolean ok() { return status == OpenStatus.OPENED; }
     }
 
-    public record BaselineSnapshot(
-        int containerId,
-        int containerSlotCount,
-        int totalContainerItemCount,
-        int totalCompanionItemCount,
-        int carriedCount,
-        Map<Integer, Integer> menuSlotCounts,
-        Map<Integer, Integer> playerSlotCounts
-    ) {}
-
     public enum ClickOutcome {
         ALREADY_SATISFIED,
         VERIFIED_CHANGE,
@@ -564,7 +554,6 @@ public final class MenuTransfers {
             }
         }
 
-        companion.swing(openHand, true);
         boolean prevShift = companion.isShiftKeyDown();
         InteractionResult interactRes;
         try {
@@ -579,6 +568,7 @@ public final class MenuTransfers {
                 companion.setShiftKeyDown(true);
             }
         }
+        WorldInteractions.swingAfterUse(companion, openHand, interactRes);
         if (companion.containerMenu == companion.inventoryMenu) {
             return new OpenResult(OpenStatus.FAILED, -1, 0,
                 "Block at " + pos.key() + " did not open a container menu (" + interactRes + ")");
@@ -599,50 +589,6 @@ public final class MenuTransfers {
 
     static boolean shouldRejectBothHandsOpen(boolean hasMenuProvider, boolean openHandMayModify) {
         return !hasMenuProvider && openHandMayModify;
-    }
-
-    public static BaselineSnapshot captureBaseline(CompanionPlayer companion, @Nullable String itemId) {
-        AbstractContainerMenu menu = companion.containerMenu;
-        int containerSlots = computeContainerSlotCount(menu, companion);
-        Map<Integer, Integer> menuCounts = new HashMap<>();
-        Map<Integer, Integer> playerCounts = new HashMap<>();
-        int totalContainer = 0;
-        int totalPlayer = 0;
-
-        for (int i = 0; i < menu.slots.size(); i++) {
-            Slot slot = menu.slots.get(i);
-            ItemStack st = slot.getItem();
-            int match = matchesItemId(st, itemId) ? st.getCount() : 0;
-            if (!isPlayerInventorySlot(slot, companion)) {
-                menuCounts.put(i, match);
-                totalContainer += match;
-            } else {
-                playerCounts.put(i, match);
-                totalPlayer += match;
-            }
-        }
-        ItemStack carried = menu.getCarried();
-        int carriedCount = matchesItemId(carried, itemId) ? carried.getCount() : 0;
-        return new BaselineSnapshot(
-            menu.containerId,
-            containerSlots,
-            totalContainer,
-            totalPlayer,
-            carriedCount,
-            menuCounts,
-            playerCounts
-        );
-    }
-
-    public static Map<Integer, Integer> captureInventoryMenuSlotCounts(CompanionPlayer companion, @Nullable String itemId) {
-        Map<Integer, Integer> counts = new HashMap<>();
-        AbstractContainerMenu invMenu = companion.inventoryMenu;
-        for (int i = 9; i < Math.min(45, invMenu.slots.size()); i++) {
-            ItemStack st = invMenu.slots.get(i).getItem();
-            int match = matchesItemId(st, itemId) ? st.getCount() : 0;
-            counts.put(i, match);
-        }
-        return counts;
     }
 
     private static boolean matchesItemId(@Nullable ItemStack stack, @Nullable String itemId) {
@@ -1610,21 +1556,4 @@ public final class MenuTransfers {
         return -1;
     }
 
-    public static int computeFreeCapacity(AbstractContainerMenu menu, int dstStart, int dstEnd, ItemStack sample) {
-        if (sample == null || sample.isEmpty()) return 0;
-        int free = 0;
-        int sampleMax = sample.getMaxStackSize();
-        for (int i = dstStart; i < dstEnd; i++) {
-            Slot slot = menu.slots.get(i);
-            if (!slot.mayPlace(sample)) continue;
-            ItemStack st = slot.getItem();
-            int slotCap = Math.min(sampleMax, slot.getMaxStackSize(sample));
-            if (st.isEmpty()) {
-                free += Math.max(0, slotCap);
-            } else if (ItemStack.isSameItemSameTags(st, sample) && st.getCount() < slotCap) {
-                free += (slotCap - st.getCount());
-            }
-        }
-        return free;
-    }
 }

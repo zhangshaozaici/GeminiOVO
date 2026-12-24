@@ -230,7 +230,7 @@ class PlanAndControlTest {
     }
 
     @Test
-    fun `ActionControl enforces bound owner stop lock and forbids unconfirmed resume`(@TempDir dir: Path) {
+    fun `bound owner cancels active and queued work but the next instruction starts immediately`(@TempDir dir: Path) {
         val owners = OwnerRegistry(HomePaths(dir))
         val ownerUuid = UUID.randomUUID()
         val strangerUuid = UUID.randomUUID()
@@ -246,21 +246,23 @@ class PlanAndControlTest {
         assertNull(control.triggerStopByOwner(strangerUuid, "fake", 10L, null))
         assertFalse(control.isStopped)
 
+        val queued = control.submitPlan("w1", "queued", "queued", PlanBudgetDto.defaults(),
+            listOf(step("queued", "say", text = "stale")), true)
         val stopped = control.triggerStopByOwner(ownerUuid, "stop now", 11L, null)
         assertNotNull(stopped)
-        assertTrue(control.isStopped)
         assertEquals(active.jobId(), stopped!!.invalidatedJobId())
-
-        val blocked = control.submitPlan("w1", "r2", "after", PlanBudgetDto.defaults(), listOf(step("s", "say", text = "x")), true)
-        assertFalse(blocked.ok())
-        assertEquals("STOP_LOCKED", blocked.errorCode())
-
-        assertFalse(control.triggerResume(false, "mcp").ok())
-        assertFalse(control.triggerResume(true, "mcp").ok())
-        assertTrue(control.isStopped)
-
-        assertFalse(control.unlockByBoundOwnerInGame(strangerUuid, "chat", 12L).ok())
-        assertTrue(control.unlockByBoundOwnerInGame(ownerUuid, "chat", 13L).ok())
+        assertEquals(JobStatus.STOPPED, control.queryJob(active.jobId(), null)!!.status())
+        assertEquals(JobStatus.STOPPED, control.queryJob(queued.jobId(), null)!!.status())
+        assertTrue(control.listQueuedJobIds().isEmpty())
+        val fresh = control.submitPlan("w1", "r2", "after", PlanBudgetDto.defaults(),
+            listOf(step("s", "say", text = "x")), true)
+        assertTrue(fresh.ok(), fresh.errorCode())
+        assertEquals(fresh.jobId(), control.activeJobId)
+        val old = control.submitPlan("w1", "r1", "work", PlanBudgetDto.defaults(),
+            listOf(step("s", "look_at", pos = BlockPosDto(0, 64, 0))), true)
+        assertTrue(old.deduplicated())
+        assertEquals(JobStatus.STOPPED, old.status())
+        assertEquals(fresh.jobId(), control.activeJobId)
         assertFalse(control.isStopped)
     }
 

@@ -412,10 +412,6 @@ public final class CraftingAndSmelting {
         return menu instanceof AbstractFurnaceMenu;
     }
 
-    public static boolean isKnownCraftingOrFurnaceMenu(@Nullable AbstractContainerMenu menu) {
-        return isKnownCraftingMenu(menu) || isKnownFurnaceMenu(menu);
-    }
-
     public static boolean isMatchingOpenWorkstation(
         boolean expectedMenuType,
         @Nullable BlockPosDto openContainerPos,

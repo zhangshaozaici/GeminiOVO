@@ -8,6 +8,7 @@ import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers;
 import io.github.zhangshaozaici.geminiovo.interaction.RecipeLookup;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ItemView;
+import io.github.zhangshaozaici.geminiovo.model.FluidView;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import io.github.zhangshaozaici.geminiovo.protection.OwnerRegistry;
@@ -68,8 +69,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.PriorityQueue;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -123,11 +127,17 @@ public final class WorldObservation {
         @Nullable List<ItemView> items,
         int slotLimit,
         String capabilitySource,
-        String dimensionId
+        String dimensionId,
+        @Nullable FluidView fluids
     ) {
         public ContainerObservation {
             capabilitySource = (capabilitySource == null || capabilitySource.isBlank()) ? "none" : capabilitySource;
             dimensionId = AccessPolicy.normalizeDimension(dimensionId);
+        }
+
+        public ContainerObservation(BlockPosDto pos, String blockId, String state, String access,
+            @Nullable List<ItemView> items, int slotLimit, String capabilitySource, String dimensionId) {
+            this(pos, blockId, state, access, items, slotLimit, capabilitySource, dimensionId, null);
         }
 
         public ContainerObservation(
@@ -730,10 +740,14 @@ public final class WorldObservation {
         }
 
         BlockEntity be = chunk.getBlockEntity(mcPos);
+        FluidView fluids = StorageViews.block(be);
         StorageReadResult read = readStorageReadOnly(level, mcPos, state, be);
         if (read == null) {
             if (environmentMemory != null) {
                 environmentMemory.removeCluster(dimensionId, List.of(pos));
+            }
+            if (fluids != null) {
+                return new ContainerObservation(pos, blockId, "loaded", "allowed", List.of(), 0, "none", dimensionId, fluids);
             }
             return new ContainerObservation(pos, blockId, "not_container", "allowed", List.of(), 0, "none", dimensionId);
         }
@@ -754,7 +768,7 @@ public final class WorldObservation {
             filtered = read.items().stream().filter(it -> itemFilter.equals(it.itemId())).toList();
         }
         return new ContainerObservation(
-            pos, blockId, "loaded", "allowed", filtered, read.slotLimit(), read.capabilitySource(), dimensionId
+            pos, blockId, "loaded", "allowed", filtered, read.slotLimit(), read.capabilitySource(), dimensionId, fluids
         );
     }
 
@@ -938,7 +952,7 @@ public final class WorldObservation {
         AbstractContainerMenu menu = companion.containerMenu;
         boolean menuOpen = menu != companion.inventoryMenu;
         ItemStack carried = menu.getCarried();
-        ItemView carriedView = carried.isEmpty() ? null : toItemView(-1, carried);
+        ItemView carriedView = carried.isEmpty() ? null : StorageViews.item(-1, carried);
         if (!menuOpen) {
             return new MenuObservation(false, menu.containerId, 0L, null, carriedView, List.of(), Map.of(), "unknown", "");
         }
@@ -1054,7 +1068,7 @@ public final class WorldObservation {
                     : "Self inventory menu is unavailable");
             return unavailableSelfView(snap, true, reason);
         }
-        ItemView carriedView = carriedEmpty ? null : toItemView(-1, carried);
+        ItemView carriedView = carriedEmpty ? null : StorageViews.item(-1, carried);
         AbstractContainerMenu invMenu = companion.inventoryMenu;
         List<SelfMenuSlotView> mainSlots = new ArrayList<>(27);
         List<SelfMenuSlotView> hotbarSlots = new ArrayList<>(9);
@@ -1062,7 +1076,7 @@ public final class WorldObservation {
         for (int i = 9; i < Math.min(36, size); i++) {
             Slot slot = invMenu.slots.get(i);
             ItemStack stack = slot.getItem();
-            ItemView itemView = (stack == null || stack.isEmpty()) ? null : toItemView(i, stack);
+            ItemView itemView = (stack == null || stack.isEmpty()) ? null : StorageViews.item(i, stack);
             int maxStack = (stack == null || stack.isEmpty()) ? slot.getMaxStackSize() : slot.getMaxStackSize(stack);
             boolean mayPickup = slot.mayPickup(companion);
             boolean swapAllowed = carriedEmpty && slot.container == companion.getInventory() && mayPickup;
@@ -1073,7 +1087,7 @@ public final class WorldObservation {
         for (int i = 36; i < Math.min(45, size); i++) {
             Slot slot = invMenu.slots.get(i);
             ItemStack stack = slot.getItem();
-            ItemView itemView = (stack == null || stack.isEmpty()) ? null : toItemView(i, stack);
+            ItemView itemView = (stack == null || stack.isEmpty()) ? null : StorageViews.item(i, stack);
             int maxStack = (stack == null || stack.isEmpty()) ? slot.getMaxStackSize() : slot.getMaxStackSize(stack);
             boolean mayPickup = slot.mayPickup(companion);
             boolean swapAllowed = carriedEmpty && slot.container == companion.getInventory() && mayPickup;
@@ -1141,7 +1155,7 @@ public final class WorldObservation {
             Slot slot = menu.slots.get(i);
             String ownerKind = (slot.container == companionInventory) ? "player" : "container";
             ItemStack stack = slot.getItem();
-            ItemView itemView = stack.isEmpty() ? null : toItemView(i, stack);
+            ItemView itemView = stack.isEmpty() ? null : StorageViews.item(i, stack);
             int maxStackSize = stack.isEmpty() ? slot.getMaxStackSize() : slot.getMaxStackSize(stack);
             boolean mayPickup = companion != null && slot.mayPickup(companion);
             // may_place_carried / may_place_held apply strictly to the live carried / main-hand stack.
@@ -1264,6 +1278,558 @@ public final class WorldObservation {
         @Nullable String matchingBlockIdAt(S section, int localX, int localY, int localZ);
         boolean isProtected(int x, int y, int z, String blockId);
         boolean hasNoProtections();
+    }
+
+    public enum WatchEvalStatus {
+        MATCHED,
+        NOT_MATCHED,
+        UNKNOWN
+    }
+
+    private static final Comparator<BlockPosDto> CANONICAL_POS_ORDER = Comparator
+        .comparingInt(BlockPosDto::x)
+        .thenComparingInt(BlockPosDto::y)
+        .thenComparingInt(BlockPosDto::z);
+
+    public record LocalWatchScope(
+        String dimensionId,
+        BlockPosDto center,
+        int radius,
+        int verticalRadius,
+        Set<String> blockIds
+    ) {
+        public LocalWatchScope {
+            dimensionId = AccessPolicy.normalizeDimension(dimensionId);
+            radius = Math.max(0, radius);
+            verticalRadius = Math.max(0, verticalRadius);
+            if (blockIds == null || blockIds.isEmpty()) {
+                blockIds = Set.of();
+            } else {
+                TreeSet<String> sorted = new TreeSet<>();
+                for (String id : blockIds) {
+                    if (id != null && !id.isBlank()) {
+                        sorted.add(id.trim().toLowerCase(Locale.ROOT));
+                    }
+                }
+                blockIds = Collections.unmodifiableSet(new LinkedHashSet<>(sorted));
+            }
+        }
+
+        public boolean contains(int x, int y, int z) {
+            return Math.abs(x - center.x()) <= radius
+                && Math.abs(y - center.y()) <= verticalRadius
+                && Math.abs(z - center.z()) <= radius;
+        }
+
+        public boolean containsChunk(int cx, int cz) {
+            int minCx = (center.x() - radius) >> 4;
+            int maxCx = (center.x() + radius) >> 4;
+            int minCz = (center.z() - radius) >> 4;
+            int maxCz = (center.z() + radius) >> 4;
+            return cx >= minCx && cx <= maxCx && cz >= minCz && cz <= maxCz;
+        }
+
+        public String scopeKey() {
+            return dimensionId + "@" + center.key() + ":r" + radius + "v" + verticalRadius
+                + (blockIds.isEmpty() ? "" : ":" + String.join(",", blockIds));
+        }
+
+        public static long packChunkKey(int cx, int cz) {
+            return ((long) cx << 32) ^ (cz & 0xffffffffL);
+        }
+
+        public static int unpackChunkX(long key) {
+            return (int) (key >> 32);
+        }
+
+        public static int unpackChunkZ(long key) {
+            return (int) key;
+        }
+    }
+
+    public record LocalBlockSnapshot(
+        LocalWatchScope scope,
+        long policyVersion,
+        long lastUpdatedTick,
+        boolean truncated,
+        int scannedChunks,
+        int cellsScanned,
+        int skippedUnloadedChunks,
+        int skippedProtected,
+        Set<Long> unloadedChunks,
+        Set<BlockPosDto> protectedPositions,
+        Map<BlockPosDto, String> knownBlocks
+    ) {
+        public LocalBlockSnapshot {
+            unloadedChunks = freezeSortedLongs(unloadedChunks);
+            protectedPositions = freezeSortedPositions(protectedPositions);
+            knownBlocks = freezeSortedBlockMap(knownBlocks);
+            skippedUnloadedChunks = unloadedChunks.size();
+            skippedProtected = protectedPositions.size();
+        }
+
+        public boolean hasUnknown() {
+            return truncated || !unloadedChunks.isEmpty() || !protectedPositions.isEmpty();
+        }
+
+        public boolean contentEquals(@Nullable LocalBlockSnapshot other) {
+            if (other == null) return false;
+            return Objects.equals(scope, other.scope)
+                && policyVersion == other.policyVersion
+                && truncated == other.truncated
+                && skippedUnloadedChunks == other.skippedUnloadedChunks
+                && skippedProtected == other.skippedProtected
+                && Objects.equals(unloadedChunks, other.unloadedChunks)
+                && Objects.equals(protectedPositions, other.protectedPositions)
+                && Objects.equals(knownBlocks, other.knownBlocks);
+        }
+
+        public WatchEvalStatus evaluatePresent(Set<String> targetBlockIds) {
+            boolean anyFilter = targetBlockIds != null && !targetBlockIds.isEmpty();
+            for (String blockId : knownBlocks.values()) {
+                if (!anyFilter || targetBlockIds.contains(blockId)) {
+                    return WatchEvalStatus.MATCHED;
+                }
+            }
+            return hasUnknown() ? WatchEvalStatus.UNKNOWN : WatchEvalStatus.NOT_MATCHED;
+        }
+
+        public WatchEvalStatus evaluateChanged(@Nullable LocalBlockSnapshot baseline, Set<String> targetBlockIds) {
+            if (baseline == null
+                || !Objects.equals(baseline.scope(), this.scope)
+                || baseline.policyVersion() != this.policyVersion) {
+                return WatchEvalStatus.UNKNOWN;
+            }
+            boolean anyFilter = targetBlockIds != null && !targetBlockIds.isEmpty();
+            TreeSet<BlockPosDto> union = new TreeSet<>(CANONICAL_POS_ORDER);
+            union.addAll(baseline.knownBlocks.keySet());
+            union.addAll(this.knownBlocks.keySet());
+            for (BlockPosDto pos : union) {
+                long ck = LocalWatchScope.packChunkKey(pos.x() >> 4, pos.z() >> 4);
+                if (baseline.unloadedChunks.contains(ck) || this.unloadedChunks.contains(ck)) {
+                    continue;
+                }
+                if (baseline.protectedPositions.contains(pos) || this.protectedPositions.contains(pos)) {
+                    continue;
+                }
+                String oldId = baseline.knownBlocks.get(pos);
+                String newId = this.knownBlocks.get(pos);
+                if (!Objects.equals(oldId, newId)) {
+                    if (!anyFilter
+                        || (oldId != null && targetBlockIds.contains(oldId))
+                        || (newId != null && targetBlockIds.contains(newId))) {
+                        return WatchEvalStatus.MATCHED;
+                    }
+                }
+            }
+            return (this.hasUnknown() || baseline.hasUnknown())
+                ? WatchEvalStatus.UNKNOWN
+                : WatchEvalStatus.NOT_MATCHED;
+        }
+
+        private static Set<Long> freezeSortedLongs(@Nullable Set<Long> src) {
+            if (src == null || src.isEmpty()) return Set.of();
+            return Collections.unmodifiableSet(new LinkedHashSet<>(new TreeSet<>(src)));
+        }
+
+        private static Set<BlockPosDto> freezeSortedPositions(@Nullable Set<BlockPosDto> src) {
+            if (src == null || src.isEmpty()) return Set.of();
+            TreeSet<BlockPosDto> sorted = new TreeSet<>(CANONICAL_POS_ORDER);
+            sorted.addAll(src);
+            return Collections.unmodifiableSet(new LinkedHashSet<>(sorted));
+        }
+
+        private static Map<BlockPosDto, String> freezeSortedBlockMap(@Nullable Map<BlockPosDto, String> src) {
+            if (src == null || src.isEmpty()) return Map.of();
+            TreeMap<BlockPosDto, String> sorted = new TreeMap<>(CANONICAL_POS_ORDER);
+            sorted.putAll(src);
+            return Collections.unmodifiableMap(new LinkedHashMap<>(sorted));
+        }
+    }
+
+    public static <C, S> LocalBlockSnapshot buildLocalSnapshot(
+        BlockScanGrid<C, S> grid,
+        LocalWatchScope scope,
+        long policyVersion,
+        long tick,
+        int maxCells
+    ) {
+        int safeMaxCells = Math.max(1, maxCells);
+        int minY = Math.max(grid.minBuildHeight(), scope.center().y() - scope.verticalRadius());
+        int maxY = Math.min(grid.maxBuildHeight() - 1, scope.center().y() + scope.verticalRadius());
+        int minCx = (scope.center().x() - scope.radius()) >> 4;
+        int maxCx = (scope.center().x() + scope.radius()) >> 4;
+        int minCz = (scope.center().z() - scope.radius()) >> 4;
+        int maxCz = (scope.center().z() + scope.radius()) >> 4;
+
+        TreeSet<Long> unloadedChunks = new TreeSet<>();
+        TreeSet<BlockPosDto> protectedPositions = new TreeSet<>(CANONICAL_POS_ORDER);
+        TreeMap<BlockPosDto, String> knownBlocks = new TreeMap<>(CANONICAL_POS_ORDER);
+        boolean noProtections = grid.hasNoProtections();
+        boolean truncated = false;
+        int scannedChunks = 0;
+        int cellsScanned = 0;
+
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            int x0 = Math.max(scope.center().x() - scope.radius(), cx << 4);
+            int x1 = Math.min(scope.center().x() + scope.radius(), (cx << 4) + 15);
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                long ck = LocalWatchScope.packChunkKey(cx, cz);
+                C chunk = grid.getLoadedChunk(cx, cz);
+                if (chunk == null) {
+                    unloadedChunks.add(ck);
+                    continue;
+                }
+                if (truncated || minY > maxY) {
+                    continue;
+                }
+                scannedChunks++;
+                int secCount = grid.sectionCount(chunk);
+                if (secCount <= 0) {
+                    continue;
+                }
+                int sLo = Math.max(0, grid.sectionIndex(chunk, minY));
+                int sHi = Math.min(secCount - 1, grid.sectionIndex(chunk, maxY));
+                int z0 = Math.max(scope.center().z() - scope.radius(), cz << 4);
+                int z1 = Math.min(scope.center().z() + scope.radius(), (cz << 4) + 15);
+                outerChunk:
+                for (int secIdx = sLo; secIdx <= sHi; secIdx++) {
+                    S section = grid.getSection(chunk, secIdx);
+                    if (section == null || grid.isSectionSkipped(section)) {
+                        continue;
+                    }
+                    int secBaseY = grid.sectionBaseY(chunk, secIdx);
+                    int sy0 = Math.max(minY, secBaseY);
+                    int sy1 = Math.min(maxY, secBaseY + 15);
+                    for (int y = sy0; y <= sy1; y++) {
+                        int ly = y & 15;
+                        for (int z = z0; z <= z1; z++) {
+                            int lz = z & 15;
+                            for (int x = x0; x <= x1; x++) {
+                                if (cellsScanned >= safeMaxCells) {
+                                    truncated = true;
+                                    break outerChunk;
+                                }
+                                cellsScanned++;
+                                String blockId = grid.matchingBlockIdAt(section, x & 15, ly, lz);
+                                if (blockId == null) {
+                                    continue;
+                                }
+                                BlockPosDto dto = new BlockPosDto(x, y, z);
+                                if (!noProtections && grid.isProtected(x, y, z, blockId)) {
+                                    protectedPositions.add(dto);
+                                } else {
+                                    knownBlocks.put(dto, blockId);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return new LocalBlockSnapshot(
+            scope, policyVersion, tick, truncated, scannedChunks, cellsScanned,
+            unloadedChunks.size(), protectedPositions.size(), unloadedChunks, protectedPositions, knownBlocks
+        );
+    }
+
+    public static <C, S> LocalBlockSnapshot rebuildLocalSnapshotIncremental(
+        @Nullable LocalBlockSnapshot previous,
+        BlockScanGrid<C, S> grid,
+        LocalWatchScope scope,
+        long policyVersion,
+        long tick,
+        @Nullable Set<Long> dirtyChunks,
+        @Nullable Set<BlockPosDto> dirtyPositions,
+        int maxCells
+    ) {
+        if (previous == null
+            || !Objects.equals(previous.scope(), scope)
+            || previous.policyVersion() != policyVersion
+            || previous.truncated()
+            || (dirtyChunks == null && dirtyPositions == null)) {
+            return buildLocalSnapshot(grid, scope, policyVersion, tick, maxCells);
+        }
+        boolean hasDirtyChunks = dirtyChunks != null && !dirtyChunks.isEmpty();
+        boolean hasDirtyPositions = dirtyPositions != null && !dirtyPositions.isEmpty();
+        if (!hasDirtyChunks && !hasDirtyPositions) {
+            return new LocalBlockSnapshot(
+                scope, policyVersion, tick, previous.truncated(), 0, 0,
+                previous.skippedUnloadedChunks(), previous.skippedProtected(),
+                previous.unloadedChunks(), previous.protectedPositions(), previous.knownBlocks()
+            );
+        }
+        int safeMaxCells = Math.max(1, maxCells);
+        int minY = Math.max(grid.minBuildHeight(), scope.center().y() - scope.verticalRadius());
+        int maxY = Math.min(grid.maxBuildHeight() - 1, scope.center().y() + scope.verticalRadius());
+
+        TreeSet<Long> chunksToRescan = new TreeSet<>();
+        if (hasDirtyChunks) {
+            for (Long ck : dirtyChunks) {
+                if (ck != null && scope.containsChunk(LocalWatchScope.unpackChunkX(ck), LocalWatchScope.unpackChunkZ(ck))) {
+                    chunksToRescan.add(ck);
+                }
+            }
+        }
+        List<BlockPosDto> pointPositions = new ArrayList<>();
+        if (hasDirtyPositions) {
+            for (BlockPosDto pos : dirtyPositions) {
+                if (pos == null || !scope.contains(pos.x(), pos.y(), pos.z())) {
+                    continue;
+                }
+                long ck = LocalWatchScope.packChunkKey(pos.x() >> 4, pos.z() >> 4);
+                if (chunksToRescan.contains(ck)) {
+                    continue;
+                }
+                if (previous.unloadedChunks().contains(ck)) {
+                    chunksToRescan.add(ck);
+                    continue;
+                }
+                pointPositions.add(pos);
+            }
+        }
+
+        if (chunksToRescan.isEmpty() && pointPositions.isEmpty()) {
+            return new LocalBlockSnapshot(
+                scope, policyVersion, tick, previous.truncated(), 0, 0,
+                previous.skippedUnloadedChunks(), previous.skippedProtected(),
+                previous.unloadedChunks(), previous.protectedPositions(), previous.knownBlocks()
+            );
+        }
+
+        TreeSet<Long> unloadedChunks = new TreeSet<>(previous.unloadedChunks());
+        TreeSet<BlockPosDto> protectedPositions = new TreeSet<>(CANONICAL_POS_ORDER);
+        protectedPositions.addAll(previous.protectedPositions());
+        TreeMap<BlockPosDto, String> knownBlocks = new TreeMap<>(CANONICAL_POS_ORDER);
+        knownBlocks.putAll(previous.knownBlocks());
+        boolean noProtections = grid.hasNoProtections();
+        Set<Long> touchedLoadedChunks = new LinkedHashSet<>();
+        int cellsScanned = 0;
+
+        for (BlockPosDto pos : pointPositions) {
+            int cx = pos.x() >> 4;
+            int cz = pos.z() >> 4;
+            long ck = LocalWatchScope.packChunkKey(cx, cz);
+            if (chunksToRescan.contains(ck)) {
+                continue;
+            }
+            C chunk = grid.getLoadedChunk(cx, cz);
+            if (chunk == null) {
+                removeChunkEntries(ck, knownBlocks, protectedPositions);
+                unloadedChunks.add(ck);
+                chunksToRescan.add(ck);
+                continue;
+            }
+            if (pos.y() < minY || pos.y() > maxY) {
+                continue;
+            }
+            if (cellsScanned >= safeMaxCells) {
+                return buildLocalSnapshot(grid, scope, policyVersion, tick, safeMaxCells);
+            }
+            touchedLoadedChunks.add(ck);
+            cellsScanned++;
+            knownBlocks.remove(pos);
+            protectedPositions.remove(pos);
+            int secCount = grid.sectionCount(chunk);
+            int secIdx = grid.sectionIndex(chunk, pos.y());
+            if (secIdx >= 0 && secIdx < secCount) {
+                S section = grid.getSection(chunk, secIdx);
+                if (section != null && !grid.isSectionSkipped(section)) {
+                    String blockId = grid.matchingBlockIdAt(section, pos.x() & 15, pos.y() & 15, pos.z() & 15);
+                    if (blockId != null) {
+                        if (!noProtections && grid.isProtected(pos.x(), pos.y(), pos.z(), blockId)) {
+                            protectedPositions.add(pos);
+                        } else {
+                            knownBlocks.put(pos, blockId);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (long ck : chunksToRescan) {
+            removeChunkEntries(ck, knownBlocks, protectedPositions);
+            int cx = LocalWatchScope.unpackChunkX(ck);
+            int cz = LocalWatchScope.unpackChunkZ(ck);
+            C chunk = grid.getLoadedChunk(cx, cz);
+            if (chunk == null) {
+                unloadedChunks.add(ck);
+                continue;
+            }
+            unloadedChunks.remove(ck);
+            if (minY > maxY) {
+                continue;
+            }
+            touchedLoadedChunks.add(ck);
+            int secCount = grid.sectionCount(chunk);
+            if (secCount <= 0) {
+                continue;
+            }
+            int x0 = Math.max(scope.center().x() - scope.radius(), cx << 4);
+            int x1 = Math.min(scope.center().x() + scope.radius(), (cx << 4) + 15);
+            int z0 = Math.max(scope.center().z() - scope.radius(), cz << 4);
+            int z1 = Math.min(scope.center().z() + scope.radius(), (cz << 4) + 15);
+            int sLo = Math.max(0, grid.sectionIndex(chunk, minY));
+            int sHi = Math.min(secCount - 1, grid.sectionIndex(chunk, maxY));
+            for (int secIdx = sLo; secIdx <= sHi; secIdx++) {
+                S section = grid.getSection(chunk, secIdx);
+                if (section == null || grid.isSectionSkipped(section)) {
+                    continue;
+                }
+                int secBaseY = grid.sectionBaseY(chunk, secIdx);
+                int sy0 = Math.max(minY, secBaseY);
+                int sy1 = Math.min(maxY, secBaseY + 15);
+                for (int y = sy0; y <= sy1; y++) {
+                    int ly = y & 15;
+                    for (int z = z0; z <= z1; z++) {
+                        int lz = z & 15;
+                        for (int x = x0; x <= x1; x++) {
+                            if (cellsScanned >= safeMaxCells) {
+                                return buildLocalSnapshot(grid, scope, policyVersion, tick, safeMaxCells);
+                            }
+                            cellsScanned++;
+                            String blockId = grid.matchingBlockIdAt(section, x & 15, ly, lz);
+                            if (blockId == null) {
+                                continue;
+                            }
+                            BlockPosDto dto = new BlockPosDto(x, y, z);
+                            if (!noProtections && grid.isProtected(x, y, z, blockId)) {
+                                protectedPositions.add(dto);
+                            } else {
+                                knownBlocks.put(dto, blockId);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return new LocalBlockSnapshot(
+            scope, policyVersion, tick, false, touchedLoadedChunks.size(), cellsScanned,
+            unloadedChunks.size(), protectedPositions.size(), unloadedChunks, protectedPositions, knownBlocks
+        );
+    }
+
+    private static void removeChunkEntries(
+        long chunkKey,
+        Map<BlockPosDto, String> knownBlocks,
+        Set<BlockPosDto> protectedPositions
+    ) {
+        int cx = LocalWatchScope.unpackChunkX(chunkKey);
+        int cz = LocalWatchScope.unpackChunkZ(chunkKey);
+        knownBlocks.keySet().removeIf(p -> (p.x() >> 4) == cx && (p.z() >> 4) == cz);
+        protectedPositions.removeIf(p -> (p.x() >> 4) == cx && (p.z() >> 4) == cz);
+    }
+
+    public LocalBlockSnapshot observeLocalBlockSnapshot(
+        ServerLevel level,
+        LocalWatchScope scope,
+        long tick,
+        int maxCells
+    ) {
+        return observeLocalBlockSnapshotIncremental(level, null, scope, tick, null, null, maxCells);
+    }
+
+    public LocalBlockSnapshot observeLocalBlockSnapshotIncremental(
+        ServerLevel level,
+        @Nullable LocalBlockSnapshot previous,
+        LocalWatchScope scope,
+        long tick,
+        @Nullable Set<Long> dirtyChunks,
+        @Nullable Set<BlockPosDto> dirtyPositions,
+        int maxCells
+    ) {
+        BlockScanGrid<LevelChunk, LevelChunkSection> liveGrid = createLocalWatchGrid(level, accessPolicy, scope.blockIds());
+        return rebuildLocalSnapshotIncremental(
+            previous, liveGrid, scope, store.currentVersion(), tick, dirtyChunks, dirtyPositions, maxCells
+        );
+    }
+
+    public static BlockScanGrid<LevelChunk, LevelChunkSection> createLocalWatchGrid(
+        ServerLevel level,
+        AccessPolicy accessPolicy,
+        Set<String> blockIds
+    ) {
+        String dimensionId = AccessPolicy.dimensionIdOf(level);
+        AccessPolicy.DimensionModifySnapshot modifySnapshot = accessPolicy.snapshotModifyForDimension(dimensionId);
+        boolean noProtections = modifySnapshot.isEmpty();
+        boolean anyBlock = blockIds == null || blockIds.isEmpty();
+        Set<Block> allowedBlocks = anyBlock ? null : resolveExactBlocks(blockIds);
+        Predicate<BlockState> sectionPred = anyBlock
+            ? s -> !s.isAir()
+            : (allowedBlocks.isEmpty() ? s -> false : s -> !s.isAir() && allowedBlocks.contains(s.getBlock()));
+        Map<Block, String> blockIdCache = new IdentityHashMap<>();
+        LoadedChunkCache<LevelChunk> chunkCache = LoadedChunkCache.forLevel(level);
+        return new BlockScanGrid<>() {
+            @Nullable private Block lastMatchedBlock = null;
+
+            @Override
+            public int minBuildHeight() { return level.getMinBuildHeight(); }
+
+            @Override
+            public int maxBuildHeight() { return level.getMaxBuildHeight(); }
+
+            @Override
+            @Nullable
+            public LevelChunk getLoadedChunk(int cx, int cz) { return chunkCache.getLoadedChunk(cx, cz); }
+
+            @Override
+            public int sectionCount(LevelChunk chunk) { return chunk.getSections().length; }
+
+            @Override
+            public int sectionIndex(LevelChunk chunk, int y) { return chunk.getSectionIndex(y); }
+
+            @Override
+            public int sectionBaseY(LevelChunk chunk, int sectionIndex) {
+                return chunk.getSectionYFromSectionIndex(sectionIndex) << 4;
+            }
+
+            @Override
+            @Nullable
+            public LevelChunkSection getSection(LevelChunk chunk, int sectionIndex) {
+                LevelChunkSection[] sections = chunk.getSections();
+                return (sectionIndex >= 0 && sectionIndex < sections.length) ? sections[sectionIndex] : null;
+            }
+
+            @Override
+            public boolean isSectionSkipped(LevelChunkSection section) {
+                return section.hasOnlyAir() || (!anyBlock && (allowedBlocks.isEmpty() || !section.maybeHas(sectionPred)));
+            }
+
+            @Override
+            @Nullable
+            public String matchingBlockIdAt(LevelChunkSection section, int localX, int localY, int localZ) {
+                BlockState state = section.getBlockState(localX, localY, localZ);
+                if (state.isAir()) return null;
+                Block block = state.getBlock();
+                if (!anyBlock && !allowedBlocks.contains(block)) return null;
+                lastMatchedBlock = block;
+                return blockIdCache.computeIfAbsent(block, WorldObservation::blockIdOfBlock);
+            }
+
+            @Override
+            public boolean isProtected(int x, int y, int z, String blockId) {
+                if (modifySnapshot.isProtected(x, y, z)) return true;
+                if (lastMatchedBlock instanceof ChestBlock) {
+                    return accessPolicy.checkContainerAccess(level, new BlockPosDto(x, y, z))
+                        != AccessPolicy.ContainerAccess.ALLOWED;
+                }
+                return false;
+            }
+
+            @Override
+            public boolean hasNoProtections() { return noProtections; }
+        };
+    }
+
+    private static Set<Block> resolveExactBlocks(Set<String> blockIds) {
+        Set<Block> resolved = new HashSet<>();
+        for (String id : blockIds) {
+            ResourceLocation rl = ResourceLocation.tryParse(id);
+            if (rl != null && ForgeRegistries.BLOCKS.containsKey(rl)) {
+                resolved.add(ForgeRegistries.BLOCKS.getValue(rl));
+            }
+        }
+        return resolved.isEmpty() ? Set.of() : Collections.unmodifiableSet(resolved);
     }
 
     private record ChunkScanTarget(int cx, int cz, int x0, int x1, int z0, int z1, long minHorizDistSq) {}
@@ -1957,6 +2523,8 @@ public final class WorldObservation {
         if (includeTerrain && level != null && origin != null) {
             int size = radius * 2 + 1;
             List<List<String>> rows = new ArrayList<>(size);
+            var loaded = LoadedChunkCache.forLevel(level);
+            var protections = accessPolicy.snapshotModifyForDimension(dimensionId);
             BlockPos.MutableBlockPos feet = new BlockPos.MutableBlockPos();
             BlockPos.MutableBlockPos head = new BlockPos.MutableBlockPos();
             BlockPos.MutableBlockPos below = new BlockPos.MutableBlockPos();
@@ -1968,11 +2536,7 @@ public final class WorldObservation {
                     int z = origin.z() + dz;
                     int cx = x >> 4;
                     int cz = z >> 4;
-                    if (!level.getChunkSource().hasChunk(cx, cz)) {
-                        row.add("UNLOADED");
-                        continue;
-                    }
-                    LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                    LevelChunk chunk = loaded.getLoadedChunk(cx, cz);
                     if (chunk == null) {
                         row.add("UNLOADED");
                         continue;
@@ -1980,21 +2544,19 @@ public final class WorldObservation {
                     feet.set(x, y, z);
                     head.set(x, y + 1, z);
                     below.set(x, y - 1, z);
-                    BlockPosDto feetDto = new BlockPosDto(x, y, z);
-                    BlockPosDto headDto = new BlockPosDto(x, y + 1, z);
                     BlockState feetState = chunk.getBlockState(feet);
-                    BlockEntity feetBe = chunk.getBlockEntity(feet);
-                    boolean isProtected = accessPolicy.isBlockProtectedForModify(dimensionId, feetDto)
-                        || accessPolicy.isBlockProtectedForModify(dimensionId, headDto);
+                    BlockEntity feetBe = feetState.hasBlockEntity() ? chunk.getBlockEntity(feet) : null;
+                    BlockState headState = chunk.getBlockState(head);
+                    boolean isProtected = protections.isProtected(x, y, z) || protections.isProtected(x, y + 1, z);
                     if (!isProtected && feetBe != null && isDiscoverableContainer(feetBe)) {
-                        AccessPolicy.ContainerAccess ca = accessPolicy.checkContainerAccess(level, feetDto);
+                        AccessPolicy.ContainerAccess ca = accessPolicy.checkContainerAccess(level, new BlockPosDto(x, y, z));
                         isProtected = ca == AccessPolicy.ContainerAccess.PRIVATE_DENIED
                             || ca == AccessPolicy.ContainerAccess.ZONE_DENIED;
                     }
                     if (!isProtected) {
-                        BlockEntity headBe = chunk.getBlockEntity(head);
+                        BlockEntity headBe = headState.hasBlockEntity() ? chunk.getBlockEntity(head) : null;
                         if (headBe != null && isDiscoverableContainer(headBe)) {
-                            AccessPolicy.ContainerAccess ca = accessPolicy.checkContainerAccess(level, headDto);
+                            AccessPolicy.ContainerAccess ca = accessPolicy.checkContainerAccess(level, new BlockPosDto(x, y + 1, z));
                             isProtected = ca == AccessPolicy.ContainerAccess.PRIVATE_DENIED
                                 || ca == AccessPolicy.ContainerAccess.ZONE_DENIED;
                         }
@@ -2007,7 +2569,6 @@ public final class WorldObservation {
                         row.add("COMPANION");
                         continue;
                     }
-                    BlockState headState = chunk.getBlockState(head);
                     BlockState belowState = chunk.getBlockState(below);
                     row.add(classifySchematicCell(level, feet, head, below, feetState, headState, belowState, feetBe));
                 }
@@ -2642,7 +3203,7 @@ public final class WorldObservation {
         for (int slot = 0; slot < slots; slot++) {
             ItemStack st = handler.getStackInSlot(slot);
             if (!st.isEmpty()) {
-                items.add(toItemView(slot, st));
+                items.add(StorageViews.item(slot, st));
             }
         }
         return new StorageReadResult(List.copyOf(items), maxLimit, "item_handler");
@@ -2655,7 +3216,7 @@ public final class WorldObservation {
         for (int slot = 0; slot < size; slot++) {
             ItemStack st = container.getItem(slot);
             if (!st.isEmpty()) {
-                items.add(toItemView(slot, st));
+                items.add(StorageViews.item(slot, st));
             }
         }
         return new StorageReadResult(List.copyOf(items), limit, "container");
@@ -2684,36 +3245,6 @@ public final class WorldObservation {
             return DEFAULT_SCAN_LIMIT;
         }
         return Math.min(limit, MAX_SCAN_LIMIT);
-    }
-
-    public static boolean matchesBlockScanFilter(
-        String blockId,
-        Set<String> blockTags,
-        @Nullable String blockIdFilter,
-        @Nullable String blockTagFilter
-    ) {
-        String normId = normalizeLower(blockIdFilter);
-        String normTag = normalizeTagFilter(blockTagFilter);
-        if (normId.isEmpty() && normTag.isEmpty()) {
-            return false;
-        }
-        if (!normId.isEmpty() && !normalizeLower(blockId).equals(normId)) {
-            return false;
-        }
-        if (!normTag.isEmpty()) {
-            boolean tagMatched = false;
-            for (String tag : blockTags) {
-                ResourceLocation rl = ResourceLocation.tryParse(tag);
-                if (rl != null && matchesTagKey(rl, normTag)) {
-                    tagMatched = true;
-                    break;
-                }
-            }
-            if (!tagMatched) {
-                return false;
-            }
-        }
-        return true;
     }
 
     public static String maskProtectedCell(boolean isProtected, String normalLabel) {
@@ -2819,18 +3350,6 @@ public final class WorldObservation {
     private static String normalizeTagFilter(@Nullable String tagFilter) {
         String s = normalizeLower(tagFilter);
         return s.startsWith("#") ? s.substring(1) : s;
-    }
-
-    private static ItemView toItemView(int slot, ItemStack st) {
-        return new ItemView(
-            slot,
-            PacketEvidenceBus.itemIdOf(st),
-            st.getCount(),
-            st.getMaxStackSize(),
-            st.getDamageValue(),
-            st.getMaxDamage(),
-            st.hasTag() ? Integer.toHexString(st.getTag().hashCode()) : ""
-        );
     }
 
     public static String blockIdOf(BlockState state) {

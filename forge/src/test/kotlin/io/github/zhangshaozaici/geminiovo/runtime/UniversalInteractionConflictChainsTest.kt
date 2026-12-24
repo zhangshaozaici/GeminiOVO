@@ -292,7 +292,7 @@ class UniversalInteractionConflictChainsTest {
     }
 
     @Test
-    fun `chain 3 loop skip-then-succeed delivery isolation dual-client delta late pickup and stop lock`(@TempDir tempDir: Path) {
+    fun `chain 3 loop skip-then-succeed delivery isolation dual-client delta late pickup and one-shot stop`(@TempDir tempDir: Path) {
         // 1. Loop iter 1 skip -> iter 2 succeed resolves from_step_ref to round 2 output
         val loopStep = simpleStep(
             id = "lp",
@@ -442,22 +442,20 @@ class UniversalInteractionConflictChainsTest {
         assertTrue(waitSameDim.decision is PlanDecision.WaitTick)
         assertEquals("wait_woken", (waitSameDim.decision as PlanDecision.WaitTick).reason)
 
-        // 5. Owner stop + restart stays stop-locked until bound owner unlocks in game
+        // 5. Carry history through restart, never the previous execution or a global latch.
         val stopOut = control.triggerStop("owner_stop", 25L, null)
         assertTrue(stopOut.stopped())
         val todos = control.exportStoppedTodos()
-        assertTrue(ServerRuntime.shouldKeepStoppedOnStartup(true))
-
         val restarted = ActionControl(ownerRegistry, accessPolicy, OperationJournal(), ActionExecutor(accessPolicy, OperationJournal())) { _, _ -> }
-        restarted.restorePersistedState(true, stopOut.stopGeneration(), "owner_stop", todos)
-        assertTrue(restarted.isStopped())
-        val deniedSubmit = restarted.submitPlan("world-1", "req-after", "after", PlanBudgetDto.defaults(), listOf(simpleStep("x", "say", text = "no")), true)
-        assertFalse(deniedSubmit.ok())
-        assertEquals("STOP_LOCKED", deniedSubmit.errorCode())
-        val deniedMcpResume = restarted.triggerResume(true, "mcp")
-        assertFalse(deniedMcpResume.ok())
-        assertEquals("UNAUTHORIZED", deniedMcpResume.errorCode())
-        assertNull(restarted.unlockByBoundOwnerInGame(ownerUuid, "not_bound", 26L).let { if (it.ok()) it else null })
-        assertTrue(restarted.isStopped())
+        restarted.restoreHistory(stopOut.stopGeneration(), todos)
+        assertFalse(restarted.isStopped())
+        assertNull(restarted.activeJobId)
+        assertTrue(restarted.listQueuedJobIds().isEmpty())
+        assertEquals(todos, restarted.exportStoppedTodos())
+        assertNull(restarted.triggerStopByOwner(ownerUuid, "not_bound", 26L, null))
+        val fresh = restarted.submitPlan("world-1", "req-after", "after", PlanBudgetDto.defaults(),
+            listOf(simpleStep("x", "say", text = "new")), true)
+        assertTrue(fresh.ok(), fresh.errorCode())
+        assertEquals(fresh.jobId(), restarted.activeJobId)
     }
 }

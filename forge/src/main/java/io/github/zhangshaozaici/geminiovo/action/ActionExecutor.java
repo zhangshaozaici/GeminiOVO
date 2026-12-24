@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.action;
 
+import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
@@ -27,6 +28,8 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.inventory.ClickType;
+import net.minecraft.tags.BlockTags;
+import net.minecraftforge.common.ToolActions;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
@@ -37,7 +40,6 @@ import net.minecraft.world.phys.Vec3;
 import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -251,7 +253,12 @@ public final class ActionExecutor {
 
     public void applyRescueMovement(CompanionPlayer player, PathFollower.Motion motion) {
         if (motion == null || isStoppedSupplier.getAsBoolean() || !player.isAlive() || player.isRemoved()) return;
+        if (survivalHandler.hasActiveHeldUse()) {
+            survivalHandler.clearHeldUse(player);
+        }
         player.stepFacingToward(motion.yaw(), motion.pitch(), CompanionPlayer.FacingOwner.SELF_RESCUE);
+        // The suspended step reasserts its own posture on resume.
+        player.setHeldSneak(false);
         player.setMovementMotion(motion.vx(), motion.vz(), motion.jump(), false, motion.sneak(), false, false, motion.swimUp());
     }
 
@@ -414,6 +421,9 @@ public final class ActionExecutor {
         int remainingBreakBudget,
         long currentTick
     ) {
+        if (survivalHandler.hasActiveHeldUse()) {
+            survivalHandler.clearHeldUse(companion);
+        }
         WorldInteractions.BreakTickResult res = tickActiveBreak(level, companion, pos, face, remainingBreakBudget);
         if (res.status() == WorldInteractions.Status.COMPLETED_ACTION) {
             markWorldWrite(currentTick);
@@ -469,6 +479,24 @@ public final class ActionExecutor {
 
     public boolean hasActiveStep() {
         return stepState.activeStep != null;
+    }
+
+    public boolean hasHeldUse() {
+        return survivalHandler.hasHeldUseSession();
+    }
+
+    void invalidateBorrowedScaffoldForHotbarSelection(int hotbarSlot) {
+        BorrowedScaffold borrow = this.borrowedScaffold;
+        if (borrow != null && borrow.targetHotbarSlot() == hotbarSlot) {
+            this.borrowedScaffold = null;
+        }
+    }
+
+    void invalidateBorrowedScaffoldForSlot(int invSlot) {
+        BorrowedScaffold borrow = this.borrowedScaffold;
+        if (borrow != null && (borrow.targetHotbarSlot() == invSlot || borrow.swappedMainSlot() == invSlot)) {
+            this.borrowedScaffold = null;
+        }
     }
 
     public record BorrowedScaffold(
@@ -538,12 +566,22 @@ public final class ActionExecutor {
         if (!alive || !selfMenu || !cursorEmpty) {
             return false;
         }
+        var inv = companion.getInventory();
+        if (companion.isUsingItem() && companion.getUsedItemHand() == InteractionHand.MAIN_HAND
+            && (inv.selected == borrow.targetHotbarSlot() || survivalHandler.isHoldingMainHandSlot(inv.selected))) {
+            return false;
+        }
+        if (this.explicitToolItemId != null
+            && this.explicitToolSlot == borrow.targetHotbarSlot()
+            && this.explicitToolItemId.equals(borrow.scaffoldItemId())) {
+            this.borrowedScaffold = null;
+            return false;
+        }
         this.borrowedScaffold = null;
         if (borrow.targetHotbarSlot() < 0 || borrow.targetHotbarSlot() > 8
             || borrow.prevSelected() < 0 || borrow.prevSelected() > 8) {
             return false;
         }
-        var inv = companion.getInventory();
         String curHotbarId = PacketEvidenceBus.itemIdOf(inv.getItem(borrow.targetHotbarSlot()));
         String curMainId = borrow.swappedMainSlot() >= 0 && borrow.swappedMainSlot() < inv.items.size()
             ? PacketEvidenceBus.itemIdOf(inv.getItem(borrow.swappedMainSlot()))
@@ -582,8 +620,13 @@ public final class ActionExecutor {
         long dispatchedTick,
         @Nullable HarvestLoopPlanner.HarvestSession harvest,
         @Nullable String dimension,
-        @Nullable SuspendedSmelt smelt
+        @Nullable SuspendedSmelt smelt,
+        @Nullable BlockRepeat repeat
     ) {
+        public SuspendedStep(PlanStepDto step, long dispatchedTick, @Nullable HarvestLoopPlanner.HarvestSession harvest,
+                             @Nullable String dimension, @Nullable SuspendedSmelt smelt) {
+            this(step, dispatchedTick, harvest, dimension, smelt, null);
+        }
         public SuspendedStep(
             PlanStepDto step,
             long dispatchedTick,
@@ -644,7 +687,7 @@ public final class ActionExecutor {
                 : null;
             SuspendedStep base = worldHandler.suspend(stepState);
             String dim = smelt != null ? openContainerDimension : base.dimension();
-            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt);
+            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt, base.repeat());
         }
         clearStep(companion, true);
         if (companion == null || companion.containerMenu == null || companion.containerMenu.getCarried().isEmpty()) {
@@ -735,9 +778,17 @@ public final class ActionExecutor {
         ServerLevel level, CompanionPlayer companion, BlockPosDto pos, @Nullable Direction face,
         int remainingBreakBudget, @Nullable TargetReachPolicy.HitCandidate aimHint, @Nullable String expectedBlockId
     ) {
+        return tickActiveBreak(level, companion, pos, face, remainingBreakBudget, aimHint, expectedBlockId, null);
+    }
+
+    WorldInteractions.BreakTickResult tickActiveBreak(
+        ServerLevel level, CompanionPlayer companion, BlockPosDto pos, @Nullable Direction face,
+        int remainingBreakBudget, @Nullable TargetReachPolicy.HitCandidate aimHint, @Nullable String expectedBlockId,
+        @Nullable BlockAim aim
+    ) {
         WorldInteractions.BreakTickResult res = WorldInteractions.breakBlockTick(
             level, companion, accessPolicy, pos, face, remainingBreakBudget, isStoppedSupplier, activeBreakSession,
-            aimHint, expectedBlockId
+            aimHint, expectedBlockId, aim
         );
         this.activeBreakSession = (res.status() == WorldInteractions.Status.IN_PROGRESS) ? res.session() : null;
         return res;
@@ -792,9 +843,8 @@ public final class ActionExecutor {
     }
 
     /**
-     * Read-only single-step lookahead preparation while the current step is still running.
-     * Precomputes reach/standpoint/route candidate for the immediate known subsequent step
-     * without mutating world, inventory, plan state, or current step's aim/hands.
+     * Preview one known step. A plain walk may lead with the view on its final approach.
+     * This never gives a preview permission to click, equip, change the route or start another task.
      */
     public void prepareNextStepLookahead(
         @Nullable ServerLevel level,
@@ -817,6 +867,22 @@ public final class ActionExecutor {
             invalidatePreparedLookahead();
             return;
         }
+        PlanStepDto current = stepState.activeStep;
+        if (current != null && ActionRegistry.get(current.type()).mutatesWorld()
+                && (target.equals(current.targetPos()) || "move_to".equals(nextStep.type()))) {
+            // A route also depends on the terrain between its endpoints. Wait until
+            // the pending write and any movement into position have settled.
+            invalidatePreparedLookahead();
+            return;
+        }
+        if (!companion.onGround()) return;
+        boolean leadView = current != null && "move_to".equals(current.type()) && current.targetPos() != null
+            && !companion.isUsingItem() && !companion.isPassenger() && !hasActiveBreakSession()
+            && !shouldDeferWorldWrite(currentServerTick)
+            && companion.getLastFacingOwner() == CompanionPlayer.FacingOwner.MOVEMENT
+            && companion.position().distanceToSqr(Vec3.atBottomCenterOf(current.targetPos().toBlockPos())) <= 6.25;
+        boolean moving = companion.getDeltaMovement().horizontalDistanceSqr() > 0.0004;
+        if (moving && !leadView) return;
         String type = nextStep.type();
         TargetReachPolicy.ActionKind kind = switch (type) {
             case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
@@ -827,6 +893,7 @@ public final class ActionExecutor {
             default -> null;
         };
         boolean isMove = "move_to".equals(type);
+        if (moving && isMove) return;
         if (kind == null && !isMove) {
             invalidatePreparedLookahead();
             return;
@@ -848,6 +915,9 @@ public final class ActionExecutor {
             originPos, (int) Math.round(eyeY * 16.0)
         );
         if (attemptKey.equals(this.lastLookaheadAttempt)) {
+            if (leadView && preparedNextStep != null && preparedNextStep.hitCandidate() != null) {
+                companion.stepFacingToward(preparedNextStep.hitCandidate().hitVec(), CompanionPlayer.FacingOwner.MOVEMENT);
+            }
             return;
         }
         int rayHeadroom = this.sharedTickBudget.raycastsRemaining() - 16;
@@ -887,37 +957,29 @@ public final class ActionExecutor {
             : null;
         try {
             TargetReachPolicy.HitCandidate directHit = TargetReachPolicy.resolveLive(
-                level, companion, kind, target, explicitSupport, face, null, fluidMode, readBudget, supportFilter
+                level, companion, kind, target, explicitSupport, face, null, fluidMode, readBudget, supportFilter, BlockAim.of(nextStep)
             );
             if (directHit.reachable()) {
+                if (leadView) companion.stepFacingToward(directHit.hitVec(), CompanionPlayer.FacingOwner.MOVEMENT);
                 replacePreparedNextStep(new PreparedStepHint(
                     jobId, planRev, nextStep.id(), type, dimId, target, face, fluidMode,
                     originPos, eyeY, directHit, originPos, List.of(), List.of(), effectiveHand
                 ));
                 return;
             }
-            TerrainSnapshot snap = TerrainSnapshot.capture(level, originPos, target, 6, accessPolicy);
-            PathSearch.InteractionGoal goal = new PathSearch.InteractionGoal(
-                kind, face, null, companion.isShiftKeyDown(), true, null,
-                pathFollower.getLastStandPos(), readBudget, supportFilter, fluidMode
-            );
-            PathSearch.InteractionPathResult iRes = PathSearch.findInteractionPath(
-                snap, originPos, target, 1500, PathSearch.SearchOptions.DEFAULT, goal
-            );
-            if (iRes.found()) {
-                replacePreparedNextStep(new PreparedStepHint(
-                    jobId, planRev, nextStep.id(), type, dimId, target, face, fluidMode,
-                    originPos, eyeY, iRes.hitCandidate(), iRes.standPos(),
-                    iRes.path().waypoints(), iRes.path().actions(), effectiveHand
-                ));
-            } else {
-                replacePreparedNextStep(null);
-            }
+            // The active follower owns expensive interaction routes and validates the live stance.
+            replacePreparedNextStep(null);
         } finally {
             for (int i = 0; i < readBudget.raycastsUsed(); i++) this.sharedTickBudget.tryConsumeRaycast();
             for (int i = 0; i < readBudget.candidatesUsed(); i++) this.sharedTickBudget.tryConsumeCandidate();
             for (int i = 0; i < readBudget.recomputesUsed(); i++) this.sharedTickBudget.tryConsumeRecompute();
         }
+    }
+
+    public static boolean shouldHoldSneakForStep(@Nullable PlanStepDto step) {
+        return step != null
+            && ("move_to".equals(step.type()) || "place_block".equals(step.type()) || "use_block".equals(step.type()))
+            && Boolean.TRUE.equals(step.rawExtras().get("sneak"));
     }
 
     public void startStep(String jobId, PlanStepDto step, long currentTick) {
@@ -935,6 +997,7 @@ public final class ActionExecutor {
         boolean sameJob = Objects.equals(this.lastActiveJobId, jobId);
         abortActiveBreak(companion);
         worldHandler.resetState();
+        survivalHandler.onStartStep(jobId, sameJob, step, companion);
         stepState.reset();
         stepState.activeJobId = jobId;
         stepState.activeStep = step;
@@ -943,6 +1006,9 @@ public final class ActionExecutor {
         this.lastActiveJobId = jobId;
         if (step != null && "harvest_blocks".equals(step.type())) {
             this.lastHarvestSummary = null;
+        }
+        if (companion != null) {
+            companion.setHeldSneak(shouldHoldSneakForStep(step));
         }
         PreparedStepHint hint = this.preparedNextStep;
         this.preparedNextStep = null;
@@ -989,12 +1055,16 @@ public final class ActionExecutor {
                     case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
                     default -> null;
                 };
-                this.pathFollower.seedPreparedRoute(
+                boolean accepted = this.pathFollower.seedPreparedRoute(
                     hint.targetPos(), mode, kind, hint.requestedFace(), null, hint.fluidMode(),
                     hint.standPos(), hint.hitCandidate(), hint.waypoints(), hint.actions(),
                     BlockPosDto.from(companion.blockPosition())
                 );
-                this.lookaheadHits++;
+                if (accepted) this.lookaheadHits++;
+                else {
+                    this.lookaheadInvalidations++;
+                    this.wastedPathExpansions++;
+                }
             } else if (valid && hint.hitCandidate() != null && hint.hitCandidate().reachable()) {
                 this.activeDirectHint = hint;
                 this.lookaheadHits++;
@@ -1042,12 +1112,18 @@ public final class ActionExecutor {
         }
         this.pathFollower.setWriteContext(null, false, null, null, false, null, null, null);
         if (companion != null) {
+            companion.setHeldSneak(false);
+            if (releaseMovement) {
+                survivalHandler.clearHeldUse(companion);
+            }
             if (stopUse && (companion.isUsingItem() || companion.isSustainedItemUseActive())) {
                 companion.clearSustainedItemUse();
             }
             if (releaseMovement) {
                 companion.releaseAutonomousMovement();
             }
+        } else if (releaseMovement) {
+            survivalHandler.clearHeldUse(null);
         }
     }
 
@@ -1071,6 +1147,12 @@ public final class ActionExecutor {
         PlanStepDto step = stepState.activeStep;
         if (step == null) {
             return new TickOutcome(StepExecutionStatus.IDLE, "");
+        }
+        if (shouldHoldSneakForStep(step) && !companion.isHeldSneak()) {
+            companion.setHeldSneak(true);
+        }
+        if (!"use_item".equals(step.type()) && survivalHandler.hasHeldUseSession()) {
+            survivalHandler.observeHeldUseDuringCompatibleStep(level, companion, currentTick);
         }
         return switch (step.type()) {
             case "look_at" -> survivalHandler.executeLookAt(companion, step);
@@ -1340,12 +1422,20 @@ public final class ActionExecutor {
             : null;
         boolean selfObstructed = kind == TargetReachPolicy.ActionKind.PLACE
             && isStandingInsideSolidPlaceTarget(level, companion, step, targetPos);
+        BlockAim aim = BlockAim.of(step);
+        if (!selfObstructed && TargetReachPolicy.resolveLookHitLive(level, companion, kind, targetPos,
+            supportPos, face, null, effectiveFluid, supportFilter, aim).reachable()) {
+            companion.releaseAutonomousMovement();
+            approachAimWaitTicks = 0;
+            stepState.atomicRelocateAttempts = 0;
+            return null;
+        }
         TargetReachPolicy.HitCandidate candidate = selfObstructed
             ? TargetReachPolicy.HitCandidate.unreachable(targetPos, supportPos, face, targetPos,
                 "Companion stands inside placement target " + targetPos.key())
             : TargetReachPolicy.resolveLiveWithPreferredFace(
                 level, companion, kind, targetPos, supportPos, face, preferredFace,
-                null, effectiveFluid, budget, supportFilter
+                null, effectiveFluid, budget, supportFilter, aim
             );
         if (!candidate.reachable()) {
             if (isReachBudgetExhausted(candidate.failureReason())) {
@@ -1353,13 +1443,18 @@ public final class ActionExecutor {
                     "Waiting for reach budget on " + targetPos.key());
             }
             this.approachAimWaitTicks = 0;
+            // A walkable cell centre cannot expose the outer face below our feet.
+            if (kind == TargetReachPolicy.ActionKind.PLACE && !selfObstructed) {
+                TickOutcome lean = worldHandler.maybeLeanOutForPlace(level, companion, targetPos, face);
+                if (lean != null) return lean;
+            }
             if (kind == TargetReachPolicy.ActionKind.CONTAINER
                 && (!shouldAutoApproach(step) || "transfer_item".equals(step.type()))) {
                 return finishStep(companion, new TickOutcome(StepExecutionStatus.PATH_BLOCKED, candidate.failureReason()));
             }
             wirePathFollower(step, false, allowPlaceForStep(step));
             PathFollower.FollowStatus fs = pathFollower.startOrContinueInteraction(
-                level, companion, targetPos, kind, face, null, effectiveFluid, true, accessPolicy
+                level, companion, targetPos, kind, face, null, effectiveFluid, true, accessPolicy, aim
             );
             drainPathFollowerCounters();
             if (fs == PathFollower.FollowStatus.BLOCKED) {
@@ -1388,7 +1483,7 @@ public final class ActionExecutor {
             if (!stillObstructed && (candidate == null || !candidate.reachable())) {
                 candidate = TargetReachPolicy.resolveLiveWithPreferredFace(
                     level, companion, kind, targetPos, supportPos, face, preferredFace,
-                    null, effectiveFluid, budget, supportFilter
+                    null, effectiveFluid, budget, supportFilter, aim
                 );
             }
         }
@@ -1409,7 +1504,7 @@ public final class ActionExecutor {
         companion.releaseAutonomousMovement();
         companion.stepFacingToward(candidate.hitVec(), CompanionPlayer.FacingOwner.AIM);
         TargetReachPolicy.HitCandidate liveLook = TargetReachPolicy.resolveLookHitLive(
-            level, companion, kind, targetPos, supportPos, face, null, effectiveFluid, supportFilter
+            level, companion, kind, targetPos, supportPos, face, null, effectiveFluid, supportFilter, aim
         );
         if (!liveLook.reachable()) {
             this.approachAimWaitTicks++;
@@ -1417,7 +1512,7 @@ public final class ActionExecutor {
                 this.activeDirectHint = null;
                 TargetReachPolicy.HitCandidate alternate = TargetReachPolicy.resolveLiveWithPreferredFace(
                     level, companion, kind, targetPos, supportPos, null, null,
-                    null, effectiveFluid, budget, supportFilter
+                    null, effectiveFluid, budget, supportFilter, aim
                 );
                 if (alternate.reachable() && alternate.hitVec() != null) {
                     companion.stepFacingToward(alternate.hitVec(), CompanionPlayer.FacingOwner.AIM);
@@ -1530,10 +1625,18 @@ public final class ActionExecutor {
                 || (targetHotbarOverride >= 0 && slot != targetHotbarOverride);
             boolean reserved = unreserved <= 0 || (needsSwap && unreserved < stack.getCount());
             candidates.add(new HarvestLoopPlanner.ToolCandidate(
-                kind, menuSlotIndex, hotbarIndex, id, speed, remDur, maxDur, canHarvest, reserved, usable
+                kind, menuSlotIndex, hotbarIndex, id, speed, remDur, maxDur, canHarvest, reserved, usable,
+                targetState != null && matchesMiningAction(targetState, stack)
             ));
         }
         return candidates;
+    }
+
+    private static boolean matchesMiningAction(BlockState state, ItemStack stack) {
+        return (state.is(BlockTags.MINEABLE_WITH_AXE) && stack.canPerformAction(ToolActions.AXE_DIG))
+            || (state.is(BlockTags.MINEABLE_WITH_PICKAXE) && stack.canPerformAction(ToolActions.PICKAXE_DIG))
+            || (state.is(BlockTags.MINEABLE_WITH_SHOVEL) && stack.canPerformAction(ToolActions.SHOVEL_DIG))
+            || (state.is(BlockTags.MINEABLE_WITH_HOE) && stack.canPerformAction(ToolActions.HOE_DIG));
     }
 
     public static String formatHarvestSummary(HarvestLoopPlanner.HarvestSummary s) {
@@ -1636,20 +1739,18 @@ public final class ActionExecutor {
             if (skipUuids != null && skipUuids.contains(ie.getUUID())) return false;
             return matchesDropFilter(stack, itemFilter, itemTagFilter);
         });
-        if (candidates.isEmpty()) {
-            return null;
-        }
         Vec3 compPos = companion.position();
-        if (candidates.size() > 1) {
-            candidates = new ArrayList<>(candidates);
-            candidates.sort(Comparator.comparingDouble(ie -> ie.position().distanceToSqr(compPos)));
-        }
+        ItemEntity best = null;
+        double bestDistance = Double.POSITIVE_INFINITY;
         for (ItemEntity ie : candidates) {
-            if (hasFreeInventorySpace(companion, ie.getItem()) && isSafeDropPosition(level, ie.blockPosition())) {
-                return ie;
+            double distance = ie.position().distanceToSqr(compPos);
+            if (distance < bestDistance && hasFreeInventorySpace(companion, ie.getItem())
+                && isSafeDropPosition(level, ie.blockPosition())) {
+                best = ie;
+                bestDistance = distance;
             }
         }
-        return null;
+        return best;
     }
 
     public static DropStepKind stepTowardDrop(

@@ -4,6 +4,7 @@ import com.mojang.authlib.GameProfile;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ItemView;
+import io.github.zhangshaozaici.geminiovo.perception.StorageViews;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
@@ -25,6 +26,7 @@ import net.minecraftforge.fml.util.ObfuscationReflectionHelper;
 import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 /**
@@ -64,6 +66,9 @@ public final class CompanionLifecycle {
     private CompanionPlayer activePlayer;
     private CompanionConnection activeConnection;
     private boolean holdingChunkTickets;
+    private volatile Map<String, Long> lastJoinMicros = Map.of();
+
+    public Map<String, Long> lastJoinMicros() { return lastJoinMicros; }
     @Nullable private Runnable skinSyncCallback;
 
     public void setSkinSyncCallback(@Nullable Runnable callback) {
@@ -115,7 +120,7 @@ public final class CompanionLifecycle {
         return store.getCompanionName();
     }
 
-    public JoinResult join(@Nullable ServerPlayer boundOwner) {
+    public JoinResult join(@Nullable ServerPlayer boundOwner, @Nullable CompanionConnection.Pending pending) {
         // Idempotent repeat join: never duplicate inventory, never teleport!
         if (activePlayer != null && !activePlayer.isRemoved()) {
             if (!activePlayer.isAlive()) return joinedAfterDeath();
@@ -134,12 +139,15 @@ public final class CompanionLifecycle {
         String name = store.getCompanionName();
         GameProfile profile = new GameProfile(uuid, name);
 
+        long start = System.nanoTime();
         resetEvidenceSession();
-        CompanionConnection conn = new CompanionConnection();
+        CompanionConnection conn = pending == null ? new CompanionConnection() : pending.take();
+        long connectionReady = System.nanoTime();
         CompanionPlayer player = new CompanionPlayer(server, overworld, profile, hooks);
         CompanionPacketListener listener = new CompanionPacketListener(server, conn, player);
         player.connection = listener;
 
+        long playerReady = System.nanoTime();
         // Load vanilla playerdata/<uuid>.dat if it already exists
         CompoundTag savedTag = server.getPlayerList().load(player);
         boolean spawnedFresh = (savedTag == null && !store.isCompanionEverSpawned());
@@ -160,7 +168,9 @@ public final class CompanionLifecycle {
         }
 
         // Register in PlayerList and ServerLevel cleanly using real Minecraft player lifecycle
+        long loaded = System.nanoTime();
         server.getPlayerList().placeNewPlayer(conn, player);
+        long registered = System.nanoTime();
         // Re-attach our CompanionPacketListener so keep-alive never kicks
         player.connection = new CompanionPacketListener(server, conn, player);
         player.setGameMode(GameType.SURVIVAL);
@@ -180,6 +190,9 @@ public final class CompanionLifecycle {
         store.setCompanionWasPresentOnShutdown(true);
 
         applySkinLayersAndSync(player);
+        lastJoinMicros = Map.of("connection", (connectionReady - start) / 1000,
+            "player", (playerReady - connectionReady) / 1000, "load_spawn", (loaded - playerReady) / 1000,
+            "registration", (registered - loaded) / 1000, "sync", (System.nanoTime() - registered) / 1000);
 
         return new JoinResult(
             player.getUUID(),
@@ -332,15 +345,7 @@ public final class CompanionLifecycle {
         for (int i = 0; i < inv.items.size(); i++) {
             ItemStack st = inv.items.get(i);
             if (!st.isEmpty()) {
-                result.add(new ItemView(
-                    i,
-                    PacketEvidenceBus.itemIdOf(st),
-                    st.getCount(),
-                    st.getMaxStackSize(),
-                    st.getDamageValue(),
-                    st.getMaxDamage(),
-                    st.hasTag() ? Integer.toHexString(st.getTag().hashCode()) : ""
-                ));
+                result.add(StorageViews.item(i, st));
             }
         }
         return List.copyOf(result);

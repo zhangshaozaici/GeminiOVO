@@ -151,20 +151,20 @@ class McpAndObservationTest {
     }
 
     @Test
-    fun `EventCursor coalesces summary progress detects overflow resync and wakes on stop_unlocked`() {
+    fun `EventCursor coalesces summary progress detects overflow resync and wakes on plan_stopped`() {
         val cursor = EventCursor()
         cursor.publish("self_rescue", 1L, mapOf("job_id" to "j1", "note" to "first"))
         cursor.publish("self_rescue", 2L, mapOf("job_id" to "j1", "note" to "latest"))
-        cursor.publish("stop_unlocked", 3L, mapOf("source" to "owner_in_game"))
+        cursor.publish("plan_stopped", 3L, mapOf("source" to "owner_in_game"))
 
         val summarized = cursor.poll(0L, 0.0, "immediate", true)
         assertEquals(2, summarized.events().size)
         assertEquals("latest", summarized.events()[0]["note"])
-        assertEquals("stop_unlocked", summarized.events()[1]["type"])
+        assertEquals("plan_stopped", summarized.events()[1]["type"])
 
         val wake = cursor.poll(2L, 0.2, "attention", false)
         assertEquals(1, wake.events().size)
-        assertEquals("stop_unlocked", wake.events()[0]["type"])
+        assertEquals("plan_stopped", wake.events()[0]["type"])
 
         repeat(EventCursor.MAX_BUFFER + 10) { i ->
             cursor.publish("tick_note", 10L + i, mapOf("i" to i))

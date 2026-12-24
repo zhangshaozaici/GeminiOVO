@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.navigation;
 
+import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
 import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
@@ -152,6 +153,7 @@ public final class PathFollower {
     private GoalMode goalMode = GoalMode.MOVE_TO;
     @Nullable private TargetReachPolicy.ActionKind interactionKind = null;
     @Nullable private Direction interactionFace = null;
+    @Nullable private BlockAim interactionAim;
     @Nullable private Double interactionMaxReach = null;
     private ClipContext.Fluid interactionFluidMode = ClipContext.Fluid.NONE;
     @Nullable private List<BlockPosDto> interactionBonusTargets = null;
@@ -511,6 +513,7 @@ public final class PathFollower {
         goalMode = GoalMode.MOVE_TO;
         interactionKind = null;
         interactionFace = null;
+        interactionAim = null;
         interactionMaxReach = null;
         interactionFluidMode = ClipContext.Fluid.NONE;
         interactionBonusTargets = null;
@@ -723,7 +726,7 @@ public final class PathFollower {
     ) {
         return startOrContinueInternal(
             level, companion, target, range, sprinting, policy, true, allowClear, breakBudget,
-            GoalMode.MOVE_TO, null, null, null, ClipContext.Fluid.NONE, null
+            GoalMode.MOVE_TO, null, null, null, ClipContext.Fluid.NONE, null, null
         );
     }
 
@@ -759,11 +762,26 @@ public final class PathFollower {
         boolean sprinting,
         @Nullable AccessPolicy policy
     ) {
+        return startOrContinueInteraction(level, companion, target, actionKind, requestedFace, maxReachOverride, fluidMode, sprinting, policy, null);
+    }
+
+    public FollowStatus startOrContinueInteraction(
+        ServerLevel level,
+        CompanionPlayer companion,
+        BlockPosDto target,
+        TargetReachPolicy.ActionKind actionKind,
+        @Nullable Direction requestedFace,
+        @Nullable Double maxReachOverride,
+        @Nullable ClipContext.Fluid fluidMode,
+        boolean sprinting,
+        @Nullable AccessPolicy policy,
+        @Nullable BlockAim aim
+    ) {
         return startOrContinueInternal(
             level, companion, target,
             TargetReachPolicy.effectiveReach(actionKind, maxReachOverride),
             sprinting, policy, false, this.allowClear, this.remainingBreakBudget,
-            GoalMode.INTERACTION, actionKind, requestedFace, maxReachOverride, fluidMode, null
+            GoalMode.INTERACTION, actionKind, requestedFace, maxReachOverride, fluidMode, null, aim
         );
     }
 
@@ -784,7 +802,7 @@ public final class PathFollower {
             level, companion, target,
             TargetReachPolicy.effectiveReach(actionKind, maxReachOverride),
             sprinting, policy, true, allowClear, breakBudget,
-            GoalMode.INTERACTION, actionKind, requestedFace, maxReachOverride, ClipContext.Fluid.NONE, bonusTargets
+            GoalMode.INTERACTION, actionKind, requestedFace, maxReachOverride, ClipContext.Fluid.NONE, bonusTargets, null
         );
     }
 
@@ -801,7 +819,7 @@ public final class PathFollower {
     ) {
         return startOrContinueInternal(
             level, companion, target, range, sprinting, policy, explicitClearConfig, requestedAllowClear, requestedBreakBudget,
-            GoalMode.MOVE_TO, null, null, null, ClipContext.Fluid.NONE, null
+            GoalMode.MOVE_TO, null, null, null, ClipContext.Fluid.NONE, null, null
         );
     }
 
@@ -820,7 +838,7 @@ public final class PathFollower {
         @Nullable Direction requestedFace,
         @Nullable Double requestedMaxReach,
         @Nullable ClipContext.Fluid requestedFluidMode,
-        @Nullable List<BlockPosDto> requestedBonusTargets
+        @Nullable List<BlockPosDto> requestedBonusTargets, @Nullable BlockAim requestedAim
     ) {
         double effectiveRange = requestedMode == GoalMode.INTERACTION
             ? TargetReachPolicy.effectiveReach(requestedKind != null ? requestedKind : TargetReachPolicy.ActionKind.BREAK, requestedMaxReach)
@@ -840,15 +858,17 @@ public final class PathFollower {
         boolean isNewGoal = (goalTarget == null || !goalTarget.equals(target)
             || goalMode != requestedMode
             || interactionKind != requestedKind
+            || !Objects.equals(interactionAim, requestedAim)
             || interactionFace != requestedFace
             || interactionFluidMode != effectiveFluid
             || !Objects.equals(interactionMaxReach, requestedMaxReach));
 
+        interactionAim = requestedAim;
         // Check if already arrived (MOVE_TO keeps original range/LOS rule; INTERACTION uses TargetReachPolicy live eye ray).
         if (requestedMode == GoalMode.INTERACTION) {
             TargetReachPolicy.ActionKind kind = requestedKind != null ? requestedKind : TargetReachPolicy.ActionKind.BREAK;
             TargetReachPolicy.HitCandidate liveHit = evaluateLiveInteractionHit(
-                level, companion, effectivePolicy, target, kind, requestedFace, requestedMaxReach, effectiveFluid
+                level, companion, effectivePolicy, target, kind, requestedFace, requestedMaxReach, effectiveFluid, interactionAim
             );
             if (liveHit.reachable()) {
                 abortClearIfActive(companion);
@@ -919,6 +939,7 @@ public final class PathFollower {
             this.goalMode = requestedMode;
             this.interactionKind = requestedKind;
             this.interactionFace = requestedFace;
+            this.interactionAim = requestedAim;
             this.interactionMaxReach = requestedMaxReach;
             this.interactionFluidMode = effectiveFluid;
             this.interactionBonusTargets = requestedBonusTargets != null ? List.copyOf(requestedBonusTargets) : null;
@@ -1006,7 +1027,7 @@ public final class PathFollower {
             if (goalMode == GoalMode.INTERACTION) {
                 TargetReachPolicy.ActionKind kind = interactionKind != null ? interactionKind : TargetReachPolicy.ActionKind.BREAK;
                 TargetReachPolicy.HitCandidate liveHit = evaluateLiveInteractionHit(
-                    level, companion, effectivePolicy, target, kind, interactionFace, interactionMaxReach, interactionFluidMode
+                    level, companion, effectivePolicy, target, kind, interactionFace, interactionMaxReach, interactionFluidMode, interactionAim
                 );
                 if (liveHit.reachable()) {
                     abortClearIfActive(companion);
@@ -1110,7 +1131,7 @@ public final class PathFollower {
             if (goalMode == GoalMode.INTERACTION) {
                 TargetReachPolicy.ActionKind kind = interactionKind != null ? interactionKind : TargetReachPolicy.ActionKind.BREAK;
                 TargetReachPolicy.HitCandidate liveHit = evaluateLiveInteractionHit(
-                    level, companion, effectivePolicy, target, kind, interactionFace, interactionMaxReach, interactionFluidMode
+                    level, companion, effectivePolicy, target, kind, interactionFace, interactionMaxReach, interactionFluidMode, interactionAim
                 );
                 abortClearIfActive(companion);
                 companion.releaseAutonomousMovement();
@@ -1201,8 +1222,8 @@ public final class PathFollower {
             return FollowStatus.MOVING;
         }
 
-        boolean sneak = (action == WaypointAction.SNEAK);
-        if (sneak && dist > 0.65 && !companion.isInWater()) {
+        boolean sneak = (action == WaypointAction.SNEAK) || companion.isHeldSneak();
+        if (sneak && !companion.isHeldSneak() && dist > 0.65 && !companion.isInWater()) {
             double stepDist = Math.min(0.35, dist);
             double projX = companion.getX() + (dx / dist) * stepDist;
             double projZ = companion.getZ() + (dz / dist) * stepDist;
@@ -1585,7 +1606,7 @@ public final class PathFollower {
 
         // Bridge branch: place against any reachable solid adjacent support face; otherwise sneak to edge.
         TargetReachPolicy.HitCandidate hit = evaluateLiveInteractionHit(
-            level, companion, policy, placeDto, TargetReachPolicy.ActionKind.PLACE, null, null, ClipContext.Fluid.NONE
+            level, companion, policy, placeDto, TargetReachPolicy.ActionKind.PLACE, null, null, ClipContext.Fluid.NONE, null
         );
         if (hit.reachable() && hit.face() != null && hit.hitVec() != null) {
             AimAngles bridgeAim = computeAimAngles(companion.getEyePosition(), hit.hitVec());
@@ -1650,9 +1671,27 @@ public final class PathFollower {
             edgeZ = leanTarget.z;
             double fdx = (placeDto.x() + 0.5) - edgeX;
             double fdz = (placeDto.z() + 0.5) - edgeZ;
-            int dirX = Math.abs(fdx) >= Math.abs(fdz) ? (fdx >= 0.0 ? 1 : -1) : 0;
-            int dirZ = dirX == 0 ? (fdz >= 0.0 ? 1 : -1) : 0;
-            faceAim = new Vec3(placeDto.x() + 0.5 - dirX * 0.5, wp.y() - 0.35, placeDto.z() + 0.5 - dirZ * 0.5);
+            Direction aimFace = Math.abs(fdx) >= Math.abs(fdz)
+                ? (fdx >= 0.0 ? Direction.EAST : Direction.WEST)
+                : (fdz >= 0.0 ? Direction.SOUTH : Direction.NORTH);
+            BlockPos supportMc = placeDto.toBlockPos().relative(aimFace.getOpposite());
+            Vec3 computedFaceAim = null;
+            if (level.hasChunkAt(supportMc)) {
+                VoxelShape shape = level.getBlockState(supportMc).getCollisionShape(level, supportMc);
+                if (!shape.isEmpty()) {
+                    var box = TargetReachPolicy.selectSupportBoxForStanding(shape.toAabbs(), supportMc, companion.getY());
+                    if (box != null) {
+                        computedFaceAim = TargetReachPolicy.supportFaceCenter(box, supportMc, aimFace);
+                    }
+                }
+            }
+            faceAim = computedFaceAim != null
+                ? computedFaceAim
+                : new Vec3(
+                    placeDto.x() + 0.5 - aimFace.getStepX() * 0.5,
+                    wp.y() - 0.35,
+                    placeDto.z() + 0.5 - aimFace.getStepZ() * 0.5
+                );
         } else {
             int supportX = prevWp != null ? prevWp.x() : Mth.floor(companion.getX());
             int supportZ = prevWp != null ? prevWp.z() : Mth.floor(companion.getZ());
@@ -1684,8 +1723,9 @@ public final class PathFollower {
     }
 
     /**
-     * Returns a safe sneak-edge target point (edgeX, y, edgeZ) on an adjacent solid support block
-     * (0.70 from support center toward placePos) when leaning out to see its outer side face.
+     * Returns a safe sneak-edge target point on an adjacent solid support block (full block, slab,
+     * stair, or narrow ledge) derived from TargetReachPolicy geometry so PathFollower and
+     * WorldActionHandler evaluate the exact same overhanging support and visible face.
      */
     @Nullable
     public static Vec3 computeOutwardLeanTarget(
@@ -1697,16 +1737,63 @@ public final class PathFollower {
         if (level == null || companion == null || placePos == null) {
             return null;
         }
+        CompanionPlayer.AutonomousInputState.FootprintSampler sampler =
+            new CompanionPlayer.AutonomousInputState.FootprintSampler() {
+                @Override
+                public boolean isLoaded(BlockPos pos) {
+                    return level.hasChunkAt(pos);
+                }
+
+                @Override
+                public boolean isHazard(BlockPos pos) {
+                    return level.hasChunkAt(pos) && CompanionPlayer.isEdgeHazardState(level.getBlockState(pos));
+                }
+
+                @Override
+                public boolean isWater(BlockPos pos) {
+                    return level.hasChunkAt(pos) && level.getBlockState(pos).getFluidState().is(FluidTags.WATER);
+                }
+
+                @Override
+                public List<net.minecraft.world.phys.AABB> getCollisionBoxes(BlockPos pos) {
+                    if (!level.hasChunkAt(pos)) {
+                        return List.of();
+                    }
+                    VoxelShape shape = level.getBlockState(pos).getCollisionShape(level, pos);
+                    return shape.isEmpty() ? List.of() : shape.toAabbs();
+                }
+            };
+        return computeOutwardLeanTarget(
+            sampler,
+            companion.getX(),
+            companion.getY(),
+            companion.getZ(),
+            companion.getBbWidth() * 0.5 - 0.01,
+            placePos,
+            requestedFace
+        );
+    }
+
+    @Nullable
+    public static Vec3 computeOutwardLeanTarget(
+        CompanionPlayer.AutonomousInputState.FootprintSampler sampler,
+        double playerX,
+        double playerY,
+        double playerZ,
+        double halfWidth,
+        BlockPosDto placePos,
+        @Nullable Direction requestedFace
+    ) {
+        if (sampler == null || placePos == null) {
+            return null;
+        }
         if (requestedFace != null && requestedFace.getAxis().isVertical()) {
             return null;
         }
         BlockPos placeMc = placePos.toBlockPos();
-        if (!level.hasChunkAt(placeMc) || TerrainSnapshot.isHazardBlock(level.getBlockState(placeMc))) {
+        if (!sampler.isLoaded(placeMc) || sampler.isHazard(placeMc)) {
             return null;
         }
-        double playerX = companion.getX();
-        double playerY = companion.getY();
-        double playerZ = companion.getZ();
 
         Vec3 best = null;
         boolean bestFullFootprint = false;
@@ -1716,48 +1803,51 @@ public final class PathFollower {
             : List.of(Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST);
         for (Direction face : faces) {
             BlockPos supportMc = placeMc.relative(face.getOpposite());
-            if (!level.hasChunkAt(supportMc)) {
+            if (!sampler.isLoaded(supportMc) || sampler.isHazard(supportMc)) {
                 continue;
             }
-            BlockState supportState = level.getBlockState(supportMc);
-            if (TerrainSnapshot.isHazardBlock(supportState)) {
+            List<net.minecraft.world.phys.AABB> boxes = sampler.getCollisionBoxes(supportMc);
+            if (boxes.isEmpty()) {
                 continue;
             }
-            VoxelShape shape = supportState.getCollisionShape(level, supportMc);
-            if (shape.isEmpty()) {
+            net.minecraft.world.phys.AABB supportBox = TargetReachPolicy.selectSupportBoxForStanding(boxes, supportMc, playerY);
+            if (supportBox == null) {
                 continue;
             }
-            double supportTop = supportMc.getY() + shape.max(Direction.Axis.Y);
-            if (Math.abs(supportTop - playerY) > 0.65) {
-                continue;
-            }
-            BlockPos headA = supportMc.above();
+            double supportTop = supportMc.getY() + supportBox.maxY;
+            int headBaseY = Math.max(supportMc.getY() + 1, Mth.floor(supportTop - 1e-4));
+            BlockPos headA = new BlockPos(supportMc.getX(), headBaseY, supportMc.getZ());
             BlockPos headB = headA.above();
-            if (!level.hasChunkAt(headA) || !level.hasChunkAt(headB)) {
+            if (!sampler.isLoaded(headA) || !sampler.isLoaded(headB)
+                || sampler.isHazard(headA) || sampler.isHazard(headB)
+                || !sampler.getCollisionBoxes(headA).isEmpty()
+                || !sampler.getCollisionBoxes(headB).isEmpty()) {
                 continue;
             }
-            if (!isPassableCellInLevel(level, headA, level.getBlockState(headA))
-                || !isPassableCellInLevel(level, headB, level.getBlockState(headB))) {
-                continue;
-            }
-            double supportCx = supportMc.getX() + 0.5;
-            double supportCz = supportMc.getZ() + 0.5;
+            double supportCx = supportMc.getX() + (supportBox.minX + supportBox.maxX) * 0.5;
+            double supportCz = supportMc.getZ() + (supportBox.minZ + supportBox.maxZ) * 0.5;
             double supportDist = Math.hypot(supportCx - playerX, supportCz - playerZ);
             if (supportDist > 1.6) {
                 continue;
             }
-            boolean supportSafe = companion.hasSafeFootprint(supportCx, supportCz);
-            double edgeX = supportCx + face.getStepX() * 0.70;
-            double edgeZ = supportCz + face.getStepZ() * 0.70;
-            boolean edgeFullSafe = companion.hasSafeFootprint(edgeX, edgeZ);
-            if (!supportSafe && !edgeFullSafe) {
+            boolean supportSafe = CompanionPlayer.AutonomousInputState.hasSafeFootprint(
+                sampler, supportCx, supportTop, supportCz, halfWidth, true
+            );
+            Vec3 lean = TargetReachPolicy.outerEdgeLeanPoint(supportBox, supportMc, playerY, halfWidth, face);
+            boolean edgeSneakSafe = CompanionPlayer.AutonomousInputState.hasSafeFootprint(
+                sampler, lean.x, supportTop, lean.z, halfWidth, true
+            );
+            if (!supportSafe || !edgeSneakSafe) {
                 continue;
             }
+            boolean edgeFullSafe = CompanionPlayer.AutonomousInputState.hasSafeFootprint(
+                sampler, lean.x, supportTop, lean.z, halfWidth, false
+            );
             boolean better = best == null
                 || (supportDist < bestDist - 1e-6)
                 || (Math.abs(supportDist - bestDist) <= 1e-6 && edgeFullSafe && !bestFullFootprint);
             if (better) {
-                best = new Vec3(edgeX, playerY, edgeZ);
+                best = lean;
                 bestFullFootprint = edgeFullSafe;
                 bestDist = supportDist;
             }
@@ -2240,7 +2330,7 @@ public final class PathFollower {
         TargetReachPolicy.ActionKind kind,
         @Nullable Direction requestedFace,
         @Nullable Double maxReachOverride,
-        @Nullable ClipContext.Fluid fluidMode
+        @Nullable ClipContext.Fluid fluidMode, @Nullable BlockAim aim
     ) {
         ClipContext.Fluid effectiveFluid = fluidMode != null ? fluidMode : ClipContext.Fluid.NONE;
         if (kind == TargetReachPolicy.ActionKind.PLACE) {
@@ -2274,7 +2364,7 @@ public final class PathFollower {
                     return WorldInteractions.checkPlaceProtection(
                         policy, dimId, target, true, placeAccess, supportDto, loaded, access
                     ) == null;
-                }
+                }, aim
             );
         }
         BlockPosDto explicitSupport = (kind == TargetReachPolicy.ActionKind.PLACE && requestedFace != null)
@@ -2282,7 +2372,7 @@ public final class PathFollower {
             : null;
         return TargetReachPolicy.resolveLive(
             level, companion, kind, target, explicitSupport, requestedFace,
-            maxReachOverride, effectiveFluid, tickBudget
+            maxReachOverride, effectiveFluid, tickBudget, null, aim
         );
     }
 
@@ -2396,7 +2486,6 @@ public final class PathFollower {
         this.sprint = sprinting;
 
         BlockPosDto start = BlockPosDto.from(companion.blockPosition());
-        TerrainSnapshot snap = TerrainSnapshot.capture(level, start, target, 10, policy);
         SearchOptions options;
         if (companion.isPassenger() && companion.getVehicle() != null) {
             Entity vehicle = companion.getVehicle();
@@ -2408,6 +2497,18 @@ public final class PathFollower {
                 ? SearchOptions.withBudgets(clearBudget, placeBudget)
                 : SearchOptions.DEFAULT;
         }
+        if (goalMode == GoalMode.MOVE_TO && range < 1.25 && !start.equals(target)
+            && !options.canClear() && !options.canPlace()
+            && TerrainSnapshot.impossibleExactWalk(level, start, target, 10)) {
+            this.waypoints = List.of();
+            this.actions = List.of();
+            this.waypointIndex = this.doorOpenAttempts = 0;
+            this.isFrontierSegment = false;
+            this.segmentTarget = null;
+            this.lastReason = "No safe footing at " + target.key();
+            return false;
+        }
+        TerrainSnapshot snap = TerrainSnapshot.capture(level, start, target, 10, policy);
         PathSearch.PathResult res;
         if (goalMode == GoalMode.INTERACTION) {
             TargetReachPolicy.ActionKind kind = interactionKind != null ? interactionKind : TargetReachPolicy.ActionKind.BREAK;
@@ -2438,7 +2539,7 @@ public final class PathFollower {
                     : null,
                 interactionFluidMode
             );
-            PathSearch.InteractionPathResult iRes = PathSearch.findInteractionPath(snap, start, target, 4000, options, goal);
+            PathSearch.InteractionPathResult iRes = PathSearch.findInteractionPath(snap, start, target, 4000, options, goal, interactionAim);
             if (!iRes.found()) {
                 this.waypoints = List.of();
                 this.actions = List.of();
@@ -2537,8 +2638,21 @@ public final class PathFollower {
     }
 
     private static boolean isCloseEnough(CompanionPlayer companion, BlockPosDto target, double range) {
-        double dist = target.distanceTo(companion.getX(), companion.getY() + 0.5, companion.getZ());
-        return dist <= range && Math.abs(companion.getY() - target.y()) <= 2.2;
+        double horizontal = target.horizontalDistSq(companion.getX(), companion.getZ());
+        if (horizontal > range * range) return false;
+        double feet = companion.getY();
+        double dy = feet - target.y();
+        BlockPos floor = target.toBlockPos();
+        ServerLevel level = companion.serverLevel();
+        if (Math.abs(dy) <= 1.0 && level.hasChunkAt(floor)) {
+            if (dy < 0.0) floor = floor.below();
+            var shape = level.getBlockState(floor).getCollisionShape(level, floor);
+            if (!shape.isEmpty()) {
+                double top = shape.max(Direction.Axis.Y);
+                if (top > 0.0 && top < 1.0) dy = feet - (floor.getY() + top);
+            }
+        }
+        return Math.abs(dy) <= 2.2 && horizontal + dy * dy <= range * range;
     }
 
     private static boolean hasClearProximity(ServerLevel level, CompanionPlayer companion, BlockPosDto target) {

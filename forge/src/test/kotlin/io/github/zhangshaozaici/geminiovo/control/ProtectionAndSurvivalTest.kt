@@ -85,13 +85,18 @@ class ProtectionAndSurvivalTest {
         val loaded = CompanionStore.load(legacyTag)
         assertEquals(5, CompanionStore.CURRENT_SCHEMA_VERSION)
         assertEquals("world-v5", loaded.worldId)
-        assertTrue(loaded.isStopped)
+        assertEquals(4L, loaded.stopGeneration)
+        legacyTag.putString("stopReason", "old lock")
+        val migrated = CompanionStore.load(legacyTag).save(legacyTag)
+        assertFalse(migrated.contains("stopped"))
+        assertFalse(migrated.contains("stopReason"))
+        assertEquals(4L, migrated.getLong("stopGeneration"))
         assertFalse(loaded.isWriteBlockedByUnknownSchema)
 
         // Future schema v6 refuses dirtying and writing
         val v6 = CompanionStore.load(CompoundTag().apply { putInt("schemaVersion", 6) })
         assertTrue(v6.isWriteBlockedByUnknownSchema)
-        assertFalse(v6.setStopState(true, 1L, "blocked", emptyList()))
+        assertFalse(v6.setStopHistory(1L, emptyList()))
         val targetFile = dir.resolve("v6.dat").toFile()
         v6.save(targetFile)
         assertFalse(targetFile.exists())
@@ -119,13 +124,11 @@ class ProtectionAndSurvivalTest {
         assertFalse(ServerRuntime.isOwnerStopPhrase("别停"))
         assertFalse(ServerRuntime.isOwnerStopPhrase("don't stop digging"))
         assertFalse(ServerRuntime.isOwnerStopPhrase("do not stop"))
-        assertTrue(ServerRuntime.isOwnerResumePhrase("继续"))
-        assertTrue(ServerRuntime.isOwnerResumePhrase("resume"))
-
-        assertFalse(ServerRuntime.shouldKeepStoppedOnStartup(false))
-        assertFalse(ServerRuntime.shouldFlushSynchronously(false, 2L, false, 2L))
-        assertTrue(ServerRuntime.shouldFlushSynchronously(false, 2L, true, 3L))
-        assertTrue(ServerRuntime.shouldFlushSynchronously(true, 3L, false, 3L))
+        assertFalse(ServerRuntime.isOwnerStopPhrase("继续"))
+        assertFalse(ServerRuntime.isOwnerStopPhrase("resume"))
+        assertFalse(ServerRuntime.shouldFlushSynchronously(2L, 2L))
+        assertTrue(ServerRuntime.shouldFlushSynchronously(2L, 3L))
+        assertFalse(ServerRuntime.buildToolDefinitions().any { it["name"] == "resume" })
     }
 
     @Test
@@ -629,7 +632,7 @@ class ProtectionAndSurvivalTest {
     }
 
     @Test
-    fun `SelfRescueController routes wall suffocation holds recovery hysteresis and yields stop lock immediately`() {
+    fun `SelfRescueController routes wall suffocation holds recovery hysteresis and yields to cancellation immediately`() {
         val policy = RescuePolicy.defaults()
         assertEquals(2, policy.safeRecoveryTicksRequired())
 
@@ -643,7 +646,7 @@ class ProtectionAndSurvivalTest {
         assertEquals(RescueKind.RETREAT_HAZARD, wallDecision.kind())
         assertEquals("Escaping wall suffocation", wallDecision.reason())
 
-        // Stop lock yields immediately even while suffocating
+        // Stop yields immediately even while suffocating
         val stopDecision = SelfRescueController.evaluate(suffocating.copy(stopped = true), policy)
         assertEquals(RescueKind.YIELDED_STOPPED, stopDecision.kind())
 

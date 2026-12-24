@@ -3,6 +3,7 @@ package io.github.zhangshaozaici.geminiovo.interaction;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
@@ -15,6 +16,7 @@ import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.BoatItem;
@@ -25,6 +27,7 @@ import net.minecraft.world.item.FlintAndSteelItem;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.PlaceOnWaterBlockItem;
+import net.minecraft.world.item.context.BlockPlaceContext;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.AbstractCauldronBlock;
 import net.minecraft.world.level.block.LiquidBlockContainer;
@@ -33,6 +36,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.common.capabilities.ForgeCapabilities;
 import net.minecraftforge.fluids.FluidStack;
@@ -42,6 +46,7 @@ import net.minecraftforge.registries.ForgeRegistries;
 import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -66,10 +71,80 @@ public final class WorldInteractions {
         OK,
         IN_PROGRESS,
         COMPLETED_ACTION,
+        UNKNOWN_EFFECT,
         PROTECTION_DENIED,
         BUDGET_EXHAUSTED,
         ABORTED,
         FAILED
+    }
+
+    public enum EffectOutcome {
+        CONFIRMED_CHANGE,
+        ACCEPTED_ONLY,
+        DELAYED_IN_PROGRESS,
+        NO_CHANGE,
+        UNKNOWN_EFFECT,
+        NOT_ISSUED
+    }
+
+    public record EffectClassification(
+        EffectOutcome outcome,
+        EffectsState effectsState,
+        int confirmedCount,
+        boolean worldWriteIssued,
+        boolean retrySafe,
+        boolean shouldKeepBudgetOccupied
+    ) {}
+
+    public static EffectClassification classifyActionEffect(@Nullable Status status) {
+        if (status == null) {
+            return new EffectClassification(EffectOutcome.NOT_ISSUED, EffectsState.NONE, 0, false, false, false);
+        }
+        return switch (status) {
+            case COMPLETED_ACTION ->
+                new EffectClassification(EffectOutcome.CONFIRMED_CHANGE, EffectsState.CONFIRMED, 1, true, false, true);
+            case OK ->
+                new EffectClassification(EffectOutcome.ACCEPTED_ONLY, EffectsState.NONE, 0, true, false, false);
+            case IN_PROGRESS ->
+                new EffectClassification(EffectOutcome.DELAYED_IN_PROGRESS, EffectsState.NONE, 0, true, false, true);
+            case UNKNOWN_EFFECT ->
+                new EffectClassification(EffectOutcome.UNKNOWN_EFFECT, EffectsState.UNKNOWN, 0, true, false, true);
+            case FAILED ->
+                new EffectClassification(EffectOutcome.NO_CHANGE, EffectsState.NONE, 0, false, false, false);
+            case PROTECTION_DENIED, BUDGET_EXHAUSTED, ABORTED ->
+                new EffectClassification(EffectOutcome.NOT_ISSUED, EffectsState.NONE, 0, false, false, false);
+        };
+    }
+
+    public static EffectClassification classifyActionEffect(@Nullable ActionResult result) {
+        return classifyActionEffect(result != null ? result.status() : null);
+    }
+
+    public static EffectClassification classifyActionEffect(@Nullable BreakTickResult result) {
+        if (result == null) {
+            return classifyActionEffect((Status) null);
+        }
+        if (result.status() == Status.IN_PROGRESS && result.session() == null) {
+            return new EffectClassification(EffectOutcome.NOT_ISSUED, EffectsState.NONE, 0, false, true, false);
+        }
+        return classifyActionEffect(result.status());
+    }
+
+    public static EffectClassification classifyDelayedEffect(
+        boolean observedChange,
+        boolean timedOut,
+        boolean chunkLoaded
+    ) {
+        if (!chunkLoaded) {
+            return new EffectClassification(EffectOutcome.UNKNOWN_EFFECT, EffectsState.UNKNOWN, 0, true, false, true);
+        }
+        if (observedChange) {
+            return new EffectClassification(EffectOutcome.CONFIRMED_CHANGE, EffectsState.CONFIRMED, 1, true, false, true);
+        }
+        if (timedOut) {
+            return new EffectClassification(EffectOutcome.NO_CHANGE, EffectsState.NONE, 0, true, false, false);
+        }
+        return new EffectClassification(EffectOutcome.DELAYED_IN_PROGRESS, EffectsState.NONE, 0, true, false, true);
     }
 
     public static final class BreakSession {
@@ -310,17 +385,6 @@ public final class WorldInteractions {
         BlockPosDto pos,
         int remainingBreakBudget
     ) {
-        return checkBreakPreconditions(level, companion, accessPolicy, pos, null, remainingBreakBudget);
-    }
-
-    public static PrecheckResult checkBreakPreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto pos,
-        @Nullable Direction face,
-        int remainingBreakBudget
-    ) {
         if (remainingBreakBudget <= 0) {
             return new PrecheckResult(Status.BUDGET_EXHAUSTED, "break_budget exhausted (remaining=" + remainingBreakBudget + ")", null, null);
         }
@@ -339,13 +403,6 @@ public final class WorldInteractions {
         if (speed <= 0.0F) {
             return new PrecheckResult(Status.FAILED, "Block at " + pos.key() + " is unbreakable", null, null);
         }
-        TargetReachPolicy.HitCandidate candidate = TargetReachPolicy.resolveLive(
-            level, companion, TargetReachPolicy.ActionKind.BREAK, pos, null, face,
-            MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null
-        );
-        if (!candidate.reachable()) {
-            return new PrecheckResult(Status.FAILED, candidate.failureReason(), null, null);
-        }
         return new PrecheckResult(Status.OK, "", blockIdOf(state), "minecraft:air", state.toString());
     }
 
@@ -355,24 +412,11 @@ public final class WorldInteractions {
      * abort on stop/replan/target-change/lost-sight, and BEFORE/AFTER verification in one place.
      */
     public static BreakTickResult breakBlockTick(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto pos,
-        @Nullable Direction face,
-        int remainingBreakBudget,
-        BooleanSupplier isStoppedSupplier,
-        @Nullable BreakSession existingSession
-    ) {
-        return breakBlockTick(level, companion, accessPolicy, pos, face, remainingBreakBudget, isStoppedSupplier,
-            existingSession, null, null);
-    }
-
-    public static BreakTickResult breakBlockTick(
         ServerLevel level, CompanionPlayer companion, AccessPolicy accessPolicy, BlockPosDto pos,
         @Nullable Direction face, int remainingBreakBudget, BooleanSupplier isStoppedSupplier,
         @Nullable BreakSession existingSession, @Nullable TargetReachPolicy.HitCandidate aimHint,
-        @Nullable String expectedBlockId
+        @Nullable String expectedBlockId,
+        @Nullable BlockAim aim
     ) {
         if (isStoppedSupplier != null && isStoppedSupplier.getAsBoolean()) {
             if (existingSession != null && existingSession.started) {
@@ -403,26 +447,21 @@ public final class WorldInteractions {
             return new BreakTickResult(Status.PROTECTION_DENIED, "Block at " + pos.key() + " is protected", null);
         }
         Direction lockedFace = (existingSession != null && existingSession.started) ? existingSession.face : face;
-        // The scan supplies only an aim point. The current crosshair below still authorizes the hit.
-        TargetReachPolicy.HitCandidate candidate = aimHint != null && pos.equals(aimHint.targetPos())
-            && existingSession == null ? aimHint : TargetReachPolicy.resolveLive(
-            level, companion, TargetReachPolicy.ActionKind.BREAK, pos, null, lockedFace,
-            MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null
-        );
-        if (!candidate.reachable() || candidate.face() == null) {
-            if (existingSession != null && existingSession.started) {
-                abortBlockBreak(companion, level, existingSession);
+        // An aligned crosshair needs no new probe, especially during a held break.
+        var liveLook = TargetReachPolicy.resolveLookHitLive(level, companion, TargetReachPolicy.ActionKind.BREAK,
+            pos, null, lockedFace, MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null, aim);
+        if (!liveLook.reachable()) {
+            var candidate = aimHint != null && pos.equals(aimHint.targetPos()) && existingSession == null
+                ? aimHint : TargetReachPolicy.resolveLive(level, companion, TargetReachPolicy.ActionKind.BREAK,
+                    pos, null, lockedFace, MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null, null, aim);
+            if (!candidate.reachable() || candidate.hitVec() == null) {
+                if (existingSession != null && existingSession.started) abortBlockBreak(companion, level, existingSession);
+                return new BreakTickResult(Status.FAILED, candidate.failureReason(), null);
             }
-            return new BreakTickResult(Status.FAILED, candidate.failureReason(), null);
+            companion.stepFacingToward(candidate.hitVec(), CompanionPlayer.FacingOwner.AIM);
+            liveLook = TargetReachPolicy.resolveLookHitLive(level, companion, TargetReachPolicy.ActionKind.BREAK,
+                pos, null, lockedFace, MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null, aim);
         }
-
-        Vec3 aimPoint = candidate.hitVec() != null ? candidate.hitVec() : Vec3.atCenterOf(mcPos);
-        companion.stepFacingToward(aimPoint, CompanionPlayer.FacingOwner.AIM);
-
-        TargetReachPolicy.HitCandidate liveLook = TargetReachPolicy.resolveLookHitLive(
-            level, companion, TargetReachPolicy.ActionKind.BREAK, pos, null, lockedFace,
-            MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null
-        );
         if (!liveLook.reachable() || liveLook.face() == null) {
             if (existingSession != null && existingSession.started) {
                 abortBlockBreak(companion, level, existingSession);
@@ -466,6 +505,11 @@ public final class WorldInteractions {
             session.ticksElapsed = 0;
 
             if (speed >= 1.0F) {
+                if (!level.hasChunkAt(mcPos)) {
+                    clearBreakSessionState(session);
+                    return new BreakTickResult(Status.UNKNOWN_EFFECT,
+                        "Chunk unloaded after instant START_DESTROY_BLOCK at " + pos.key() + "; effect unknown", null);
+                }
                 BlockState afterStart = level.getBlockState(mcPos);
                 if (!afterStart.equals(state)) {
                     companion.inventoryMenu.broadcastChanges();
@@ -513,7 +557,12 @@ public final class WorldInteractions {
             existingSession.sequence
         );
         companion.inventoryMenu.broadcastChanges();
-        BlockState afterStop = level.hasChunkAt(mcPos) ? level.getBlockState(mcPos) : state;
+        if (!level.hasChunkAt(mcPos)) {
+            clearBreakSessionState(existingSession);
+            return new BreakTickResult(Status.UNKNOWN_EFFECT,
+                "Chunk unloaded after STOP_DESTROY_BLOCK at " + pos.key() + "; effect unknown", null);
+        }
+        BlockState afterStop = level.getBlockState(mcPos);
         if (!afterStop.equals(state)) {
             clearBreakSessionState(existingSession);
             return new BreakTickResult(Status.COMPLETED_ACTION,
@@ -581,93 +630,61 @@ public final class WorldInteractions {
         return null;
     }
 
-    public static PrecheckResult checkPlacePreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto placePos,
-        @Nullable Direction face,
-        InteractionHand hand,
-        int remainingPlaceBudget,
-        @Nullable String expectedItemId
+    /** Cheap, non-geometric guards used before moving and again at the actual click. */
+    @Nullable
+    public static PrecheckResult placementDenial(
+        ServerLevel level, AccessPolicy policy, BlockPosDto pos, int budget
     ) {
-        return planPlace(level, companion, accessPolicy, placePos, face, hand, remainingPlaceBudget, expectedItemId).precheck();
+        if (budget <= 0) {
+            return new PrecheckResult(Status.BUDGET_EXHAUSTED, "place_budget exhausted (remaining=" + budget + ")", null, null);
+        }
+        BlockPos mcPos = pos.toBlockPos();
+        if (!level.hasChunkAt(mcPos)) {
+            return new PrecheckResult(Status.FAILED, "Placement chunk is unloaded", null, null);
+        }
+        if (policy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED
+            || policy.isBlockProtectedForModify(level, pos)) {
+            return new PrecheckResult(Status.PROTECTION_DENIED, "Placement position " + pos.key() + " is protected", null, null);
+        }
+        if (!level.getBlockState(mcPos).canBeReplaced()) {
+            return new PrecheckResult(Status.FAILED, "Placement target occupied at " + pos.key()
+                + ". Use a replaceable cell, or use_block to interact with the existing block", null, null);
+        }
+        return null;
+    }
+
+    @Nullable
+    public static PrecheckResult placementHandDenial(ItemStack held, InteractionHand hand, @Nullable String expectedItemId) {
+        if (held.isEmpty() || !(held.getItem() instanceof BlockItem)) {
+            return new PrecheckResult(Status.FAILED, "No BlockItem held in " + hand.name(), null, null);
+        }
+        if (expectedItemId != null && !expectedItemId.isBlank() && !expectedItemId.equals(PacketEvidenceBus.itemIdOf(held))) {
+            return new PrecheckResult(Status.FAILED, "Held item does not match requested " + expectedItemId, null, null);
+        }
+        return null;
     }
 
     private static PlacePlan planPlace(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto placePos,
-        @Nullable Direction face,
-        InteractionHand hand,
-        int remainingPlaceBudget,
-        @Nullable String expectedItemId
+        ServerLevel level, CompanionPlayer companion, AccessPolicy accessPolicy, BlockPosDto placePos,
+        @Nullable Direction face, InteractionHand hand, int remainingPlaceBudget, @Nullable String expectedItemId,
+        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit
     ) {
-        if (remainingPlaceBudget <= 0) {
-            return new PlacePlan(
-                new PrecheckResult(Status.BUDGET_EXHAUSTED, "place_budget exhausted (remaining=" + remainingPlaceBudget + ")", null, null),
-                null
-            );
-        }
+        PrecheckResult denial = placementDenial(level, accessPolicy, placePos, remainingPlaceBudget);
+        if (denial != null) return new PlacePlan(denial, null);
+        ItemStack held = companion.getItemInHand(hand);
+        denial = placementHandDenial(held, hand, expectedItemId);
+        if (denial != null) return new PlacePlan(denial, null);
+        BlockItem blockItem = (BlockItem) held.getItem();
         BlockPos mcPos = placePos.toBlockPos();
         String dimId = AccessPolicy.dimensionIdOf(level);
-        boolean placeChunkLoaded = level.hasChunkAt(mcPos);
-        AccessPolicy.ContainerAccess placeAccess = placeChunkLoaded
-            ? accessPolicy.checkContainerAccess(level, placePos)
-            : AccessPolicy.ContainerAccess.UNLOADED;
-        if (!placeChunkLoaded) {
-            return new PlacePlan(new PrecheckResult(Status.FAILED, "Placement chunk is unloaded", null, null), null);
-        }
-        if (placeAccess != AccessPolicy.ContainerAccess.ALLOWED || accessPolicy.isBlockProtectedForModify(dimId, placePos)) {
-            return new PlacePlan(
-                new PrecheckResult(Status.PROTECTION_DENIED, "Placement position " + placePos.key() + " is protected", null, null),
-                null
-            );
-        }
+        AccessPolicy.ContainerAccess placeAccess = AccessPolicy.ContainerAccess.ALLOWED;
         BlockPosDto explicitSupport = face != null ? BlockPosDto.from(mcPos.relative(face.getOpposite())) : null;
-        if (face != null && explicitSupport != null) {
-            boolean supportChunkLoaded = level.hasChunkAt(explicitSupport.toBlockPos());
-            AccessPolicy.ContainerAccess supportAccess = supportChunkLoaded
-                ? accessPolicy.checkContainerAccess(level, explicitSupport)
-                : AccessPolicy.ContainerAccess.UNLOADED;
-            PrecheckResult protectionDenial = checkPlaceProtection(
-                accessPolicy, dimId, placePos, true, placeAccess, explicitSupport, supportChunkLoaded, supportAccess
-            );
-            if (protectionDenial != null) {
-                return new PlacePlan(protectionDenial, null);
-            }
-        }
-        final PrecheckResult[] lastSupportDenial = new PrecheckResult[1];
-        TargetReachPolicy.HitCandidate candidate = TargetReachPolicy.resolveLive(
-            level,
-            companion,
-            TargetReachPolicy.ActionKind.PLACE,
-            placePos,
-            explicitSupport,
-            face,
-            MAX_INTERACT_REACH,
-            ClipContext.Fluid.NONE,
-            null,
-            supportDto -> {
-                boolean loaded = level.hasChunkAt(supportDto.toBlockPos());
-                AccessPolicy.ContainerAccess access = loaded
-                    ? accessPolicy.checkContainerAccess(level, supportDto)
-                    : AccessPolicy.ContainerAccess.UNLOADED;
-                PrecheckResult denial = checkPlaceProtection(
-                    accessPolicy, dimId, placePos, true, placeAccess, supportDto, loaded, access
-                );
-                if (denial != null) {
-                    lastSupportDenial[0] = denial;
-                    return false;
-                }
-                return true;
-            }
-        );
+        // Navigation can change the selected hand after its initial check. Recast from the actual eye,
+        // never promote an outline probe to a click just because no verified hit was supplied.
+        var candidate = verifiedLookHit != null ? verifiedLookHit : TargetReachPolicy.resolveLookHitLive(
+            level, companion, TargetReachPolicy.ActionKind.PLACE, placePos, explicitSupport, face,
+            MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null);
         if (!candidate.reachable() || candidate.supportPos() == null || candidate.toBlockHitResult() == null) {
-            if (lastSupportDenial[0] != null) {
-                return new PlacePlan(lastSupportDenial[0], null);
-            }
             return new PlacePlan(new PrecheckResult(Status.FAILED, candidate.failureReason(), null, null), null);
         }
         // Final support + place protection recheck for the chosen candidate
@@ -682,21 +699,30 @@ public final class WorldInteractions {
         if (finalDenial != null) {
             return new PlacePlan(finalDenial, null);
         }
-        ItemStack held = companion.getItemInHand(hand);
-        if (held.isEmpty() || !(held.getItem() instanceof BlockItem blockItem)) {
-            return new PlacePlan(new PrecheckResult(Status.FAILED, "No BlockItem held in " + hand.name(), null, null), null);
-        }
-        String heldId = PacketEvidenceBus.itemIdOf(held);
-        if (expectedItemId != null && !expectedItemId.isBlank() && !expectedItemId.equals(heldId)) {
-            return new PlacePlan(
-                new PrecheckResult(Status.FAILED, "Held item " + heldId + " does not match requested " + expectedItemId, null, null),
-                null
-            );
+        if (!placePos.equals(BlockPosDto.from(chosenSupport.toBlockPos().relative(candidate.face())))
+            || (face != null && candidate.face() != face)) {
+            return new PlacePlan(new PrecheckResult(Status.FAILED, "Support hit does not match placement target", null, null), null);
         }
         BlockState placeState = level.getBlockState(mcPos);
         String beforeBlockId = blockIdOf(placeState);
         String expectedAfterBlockId = blockIdOf(blockItem.getBlock().defaultBlockState());
         return new PlacePlan(new PrecheckResult(Status.OK, "", beforeBlockId, expectedAfterBlockId, placeState.toString()), candidate);
+    }
+
+    @Nullable
+    private static String stateMismatch(@Nullable BlockState state, Map<String,String> expected) {
+        if (state == null) return "no native placement state";
+        for (var entry : expected.entrySet()) {
+            var property = state.getBlock().getStateDefinition().getProperty(entry.getKey());
+            if (property == null || property.getValue(entry.getValue()).filter(v -> v.equals(state.getValue(property))).isEmpty())
+                return "expected " + entry.getKey() + "=" + entry.getValue() + ", got " + state;
+        }
+        return null;
+    }
+
+    // A sided success often returns CONSUME on a server. Sustained use owns its own arm pose.
+    static void swingAfterUse(CompanionPlayer player, InteractionHand hand, InteractionResult result) {
+        if (result.shouldSwing() || (result == InteractionResult.CONSUME && !player.isUsingItem())) player.swing(hand, true);
     }
 
     public static ActionResult placeBlock(
@@ -710,7 +736,7 @@ public final class WorldInteractions {
         @Nullable String expectedItemId
     ) {
         return placeBlockWithHit(
-            level, companion, accessPolicy, placePos, face, hand, remainingPlaceBudget, expectedItemId, null
+            level, companion, accessPolicy, placePos, face, hand, remainingPlaceBudget, expectedItemId, null, Map.of(), true
         );
     }
 
@@ -723,53 +749,15 @@ public final class WorldInteractions {
         InteractionHand hand,
         int remainingPlaceBudget,
         @Nullable String expectedItemId,
-        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit
+        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit,
+        Map<String,String> expected, boolean autoSecondaryUse
     ) {
-        PrecheckResult check;
-        TargetReachPolicy.HitCandidate candidate;
-        if (verifiedLookHit != null && verifiedLookHit.reachable()
-            && verifiedLookHit.supportPos() != null && verifiedLookHit.toBlockHitResult() != null) {
-            if (remainingPlaceBudget <= 0) {
-                return new ActionResult(Status.BUDGET_EXHAUSTED, "place_budget exhausted (remaining=" + remainingPlaceBudget + ")", null, null);
-            }
-            BlockPos mcCheck = placePos.toBlockPos();
-            String dimId = AccessPolicy.dimensionIdOf(level);
-            boolean placeLoaded = level.hasChunkAt(mcCheck);
-            AccessPolicy.ContainerAccess placeAccess = placeLoaded
-                ? accessPolicy.checkContainerAccess(level, placePos)
-                : AccessPolicy.ContainerAccess.UNLOADED;
-            BlockPosDto supportDto = verifiedLookHit.supportPos();
-            boolean supportLoaded = level.hasChunkAt(supportDto.toBlockPos());
-            AccessPolicy.ContainerAccess supportAccess = supportLoaded
-                ? accessPolicy.checkContainerAccess(level, supportDto)
-                : AccessPolicy.ContainerAccess.UNLOADED;
-            PrecheckResult denial = checkPlaceProtection(
-                accessPolicy, dimId, placePos, placeLoaded, placeAccess, supportDto, supportLoaded, supportAccess
-            );
-            if (denial != null) {
-                return new ActionResult(denial.status(), denial.detail(), null, null);
-            }
-            ItemStack heldCheck = companion.getItemInHand(hand);
-            if (heldCheck.isEmpty() || !(heldCheck.getItem() instanceof BlockItem blockItem)) {
-                return new ActionResult(Status.FAILED, "No BlockItem held in " + hand.name(), null, null);
-            }
-            String heldId = PacketEvidenceBus.itemIdOf(heldCheck);
-            if (expectedItemId != null && !expectedItemId.isBlank() && !expectedItemId.equals(heldId)) {
-                return new ActionResult(Status.FAILED, "Held item " + heldId + " does not match requested " + expectedItemId, null, null);
-            }
-            BlockState placeState = level.getBlockState(mcCheck);
-            check = new PrecheckResult(Status.OK, "", blockIdOf(placeState),
-                blockIdOf(blockItem.getBlock().defaultBlockState()), placeState.toString());
-            candidate = verifiedLookHit;
-        } else {
-            PlacePlan plan = planPlace(
-                level, companion, accessPolicy, placePos, face, hand, remainingPlaceBudget, expectedItemId
-            );
-            check = plan.precheck();
-            candidate = plan.candidate();
-            if (!check.allowed() || candidate == null) {
-                return new ActionResult(check.status(), check.detail(), null, null);
-            }
+        PlacePlan plan = planPlace(level, companion, accessPolicy, placePos, face, hand,
+            remainingPlaceBudget, expectedItemId, verifiedLookHit);
+        PrecheckResult check = plan.precheck();
+        TargetReachPolicy.HitCandidate candidate = plan.candidate();
+        if (!check.allowed() || candidate == null) {
+            return new ActionResult(check.status(), check.detail(), null, null);
         }
         BlockHitResult hit = candidate.toBlockHitResult();
         if (hit == null) {
@@ -780,26 +768,40 @@ public final class WorldInteractions {
         ItemStack held = companion.getItemInHand(hand);
         PacketEvidenceBus.SlotItemSnapshot handBefore = PacketEvidenceBus.captureItemStack(-1, held);
 
-        if (verifiedLookHit == null) {
-            companion.stepFacingToward(hit.getLocation(), CompanionPlayer.FacingOwner.AIM);
-        }
-        companion.swing(hand, true);
         InteractionResult result;
         boolean wasSneaking = companion.isShiftKeyDown();
         AbstractContainerMenu previousMenu = companion.containerMenu;
         try {
-            companion.setShiftKeyDown(true);
+            if (autoSecondaryUse) companion.setShiftKeyDown(true);
+            if (!expected.isEmpty()) {
+                BlockItem item = (BlockItem) held.getItem();
+                BlockPlaceContext context = item.updatePlacementContext(new BlockPlaceContext(companion, hand, held, hit));
+                if (context == null || !context.getClickedPos().equals(mcPos))
+                    return new ActionResult(Status.FAILED, "Native placement would redirect the requested position", null, null);
+                BlockState preview = item.getBlock().getStateForPlacement(context);
+                String mismatch = stateMismatch(preview, expected);
+                if (mismatch != null) return new ActionResult(Status.FAILED, "Placement preview: " + mismatch, null, null);
+            }
             result = companion.gameMode.useItemOn(companion, level, held, hand, hit);
         } finally {
             companion.setShiftKeyDown(wasSneaking);
         }
+        swingAfterUse(companion, hand, result);
         if (companion.containerMenu != previousMenu) {
             if (companion.containerMenu.getCarried().isEmpty()) companion.closeContainer();
             return new ActionResult(Status.FAILED, "Unexpected menu during block placement", null, null);
         }
         companion.inventoryMenu.broadcastChanges();
 
-        BlockState afterState = level.hasChunkAt(mcPos) ? level.getBlockState(mcPos) : beforeState;
+        if (!level.hasChunkAt(mcPos)) {
+            return new ActionResult(
+                Status.UNKNOWN_EFFECT,
+                "Chunk unloaded after useItemOn during place_block at " + placePos.key() + "; effect unknown",
+                check.beforeBlockId(),
+                check.expectedAfterBlockId()
+            );
+        }
+        BlockState afterState = level.getBlockState(mcPos);
         PacketEvidenceBus.SlotItemSnapshot handAfter = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(hand));
         boolean blockChanged = !afterState.equals(beforeState);
         boolean handChanged = !handAfter.equals(handBefore);
@@ -807,6 +809,13 @@ public final class WorldInteractions {
             blockIdOf(afterState).equals(check.expectedAfterBlockId())
                 || (handChanged && result.consumesAction() && !afterState.isAir())
         );
+        if (!expected.isEmpty() && (blockChanged || handChanged)) {
+            String mismatch = stateMismatch(afterState, expected);
+            if (mismatch != null || !blockIdOf(afterState).equals(check.expectedAfterBlockId())) {
+                return new ActionResult(Status.UNKNOWN_EFFECT, "Placement changed world or hand but failed verification: "
+                    + (mismatch != null ? mismatch : blockIdOf(afterState)), check.beforeBlockId(), blockIdOf(afterState), true);
+            }
+        }
         if (placedExpected) {
             return new ActionResult(
                 Status.COMPLETED_ACTION,
@@ -815,6 +824,23 @@ public final class WorldInteractions {
                 check.beforeBlockId(),
                 blockIdOf(afterState),
                 blockChanged || handChanged
+            );
+        }
+        if (handChanged || blockChanged) {
+            return new ActionResult(
+                Status.UNKNOWN_EFFECT,
+                "useItemOn mutated hand or target unexpectedly at " + placePos.key() + " (" + result + ")",
+                check.beforeBlockId(),
+                check.expectedAfterBlockId(),
+                blockChanged || handChanged
+            );
+        }
+        if (result.consumesAction()) {
+            return new ActionResult(
+                Status.OK,
+                "place_block accepted without visible change at " + placePos.key() + " (" + result + ")",
+                check.beforeBlockId(),
+                check.expectedAfterBlockId()
             );
         }
         return new ActionResult(
@@ -897,27 +923,6 @@ public final class WorldInteractions {
         return null;
     }
 
-    public static PrecheckResult checkUseBlockPreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto pos
-    ) {
-        return checkUseBlockPreconditions(level, companion, accessPolicy, pos, Direction.UP, InteractionHand.MAIN_HAND, 0);
-    }
-
-    public static PrecheckResult checkUseBlockPreconditions(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto pos,
-        @Nullable Direction face,
-        @Nullable InteractionHand hand,
-        int remainingPlaceBudget
-    ) {
-        return planUseBlock(level, companion, accessPolicy, pos, face, hand, remainingPlaceBudget, null).precheck();
-    }
-
     private static UseBlockPlan planUseBlock(
         ServerLevel level,
         CompanionPlayer companion,
@@ -947,18 +952,10 @@ public final class WorldInteractions {
         InteractionHand effectiveHand = hand == null ? InteractionHand.MAIN_HAND : hand;
         ItemStack held = companion.getItemInHand(effectiveHand);
         ClipContext.Fluid fluidMode = TargetReachPolicy.fluidModeForHeldItem(held, TargetReachPolicy.ActionKind.USE_BLOCK);
-        TargetReachPolicy.HitCandidate candidate;
-        if (verifiedLookHit != null && verifiedLookHit.reachable()
-            && verifiedLookHit.face() != null && verifiedLookHit.toBlockHitResult() != null) {
-            candidate = verifiedLookHit;
-        } else {
-            candidate = TargetReachPolicy.resolveLive(
-                level, companion, TargetReachPolicy.ActionKind.USE_BLOCK, pos, null, face,
-                MAX_INTERACT_REACH, fluidMode, null
-            );
-        }
-        if (!candidate.reachable() || candidate.face() == null || candidate.toBlockHitResult() == null) {
-            return new UseBlockPlan(new PrecheckResult(Status.FAILED, candidate.failureReason(), null, null), null);
+        TargetReachPolicy.HitCandidate candidate = verifiedLookHit;
+        if (candidate == null || !candidate.reachable() || candidate.face() == null || candidate.toBlockHitResult() == null
+            || !candidate.hitBlockPos().equals(mcPos) || (face != null && face != candidate.face())) {
+            return new UseBlockPlan(new PrecheckResult(Status.FAILED, "No matching live use_block hit", null, null), null);
         }
         Direction hitFace = candidate.face();
         BlockState targetState = level.getBlockState(mcPos);
@@ -1014,21 +1011,15 @@ public final class WorldInteractions {
         AccessPolicy accessPolicy,
         BlockPosDto pos,
         @Nullable Direction face,
-        InteractionHand hand
-    ) {
-        return useBlock(level, companion, accessPolicy, pos, face, hand, 0);
-    }
-
-    public static ActionResult useBlock(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        BlockPosDto pos,
-        @Nullable Direction face,
         @Nullable InteractionHand hand,
         int remainingPlaceBudget
     ) {
-        return useBlockWithHit(level, companion, accessPolicy, pos, face, hand, remainingPlaceBudget, null);
+        InteractionHand active = hand == null ? InteractionHand.MAIN_HAND : hand;
+        var kind = TargetReachPolicy.ActionKind.USE_BLOCK;
+        var fluid = TargetReachPolicy.fluidModeForHeldItem(companion.getItemInHand(active), kind);
+        var actual = TargetReachPolicy.resolveLookHitLive(level, companion, kind, pos, null, face, MAX_INTERACT_REACH, fluid, null);
+        if (!actual.reachable()) return new ActionResult(Status.FAILED, actual.failureReason(), null, null);
+        return useBlockWithHit(level, companion, accessPolicy, pos, face, active, remainingPlaceBudget, actual);
     }
 
     public static ActionResult useBlockWithHit(
@@ -1081,10 +1072,11 @@ public final class WorldInteractions {
         boolean mayPlace = mayPlaceOrModifyAdjacent(held);
         boolean canFallbackToItemUse = needsItemUseFallback(held);
 
-        if (verifiedLookHit == null) {
-            companion.stepFacingToward(hit.getLocation(), CompanionPlayer.FacingOwner.AIM);
-        }
-        companion.swing(effectiveHand, true);
+        // A synchronous block callback can eject an item without consuming the click or
+        // changing the block. Compare only entities on/next to this block, before any fallback.
+        AABB dropArea = new AABB(mcPos).inflate(0.6);
+        List<ItemEntity> dropsBefore = level.getEntitiesOfClass(ItemEntity.class, dropArea);
+
         InteractionResult result = companion.gameMode.useItemOn(companion, level, held, effectiveHand, hit);
         companion.inventoryMenu.broadcastChanges();
         if (companion.containerMenu != null) {
@@ -1097,6 +1089,8 @@ public final class WorldInteractions {
             beBefore, fluidCapBefore, effectiveHand, handBefore, invFpBefore,
             menuBefore, containerIdBefore
         );
+
+        if (changes.isEmpty() && hasNewDrop(level, dropArea, dropsBefore)) changes.add("item_spawned");
 
         // Vanilla parity: when useItemOn returns PASS with zero effect for fluid/surface items
         // (empty/filled buckets, glass bottles, lily pads, boats, fluid containers), fall through
@@ -1117,10 +1111,20 @@ public final class WorldInteractions {
                     beBefore, fluidCapBefore, effectiveHand, handBefore, invFpBefore,
                     menuBefore, containerIdBefore
                 );
+                if (changes.isEmpty() && hasNewDrop(level, dropArea, dropsBefore)) changes.add("item_spawned");
             }
         }
 
-        if (changes.isEmpty() && !canFallbackToItemUse && result.consumesAction()) {
+        swingAfterUse(companion, effectiveHand, result);
+        if (!level.hasChunkAt(mcPos)) {
+            return new ActionResult(
+                Status.UNKNOWN_EFFECT,
+                "Chunk unloaded after use_block at " + pos.key() + "; effect unknown",
+                check.beforeBlockId(),
+                null
+            );
+        }
+        if (changes.isEmpty() && result.consumesAction()) {
             // Vanilla accepted the input. No observed change can be credited to a repeat loop.
             return new ActionResult(Status.OK, "use_block accepted without a visible change at " + pos.key(),
                 check.beforeBlockId(), null);
@@ -1154,6 +1158,13 @@ public final class WorldInteractions {
             null,
             placedSideEffect
         );
+    }
+
+    private static boolean hasNewDrop(ServerLevel level, AABB area, List<ItemEntity> before) {
+        // Both reads surround a single call on the server thread. Never count a later
+        // pickup, an old drop, or the size of this stack as delivery or inventory gain.
+        return !level.getEntitiesOfClass(ItemEntity.class, area,
+            e -> e.isAlive() && !e.getItem().isEmpty() && e.tickCount == 0 && !before.contains(e)).isEmpty();
     }
 
     private static BlockPos resolveUseBlockAdjacentPos(
@@ -1295,8 +1306,8 @@ public final class WorldInteractions {
             return new ActionResult(Status.FAILED, "No item held in " + hand.name(), null, null);
         }
         PacketEvidenceBus.SlotItemSnapshot handBefore = PacketEvidenceBus.captureItemStack(-1, held);
-        companion.swing(hand, true);
         InteractionResult result = companion.gameMode.useItem(companion, level, held, hand);
+        swingAfterUse(companion, hand, result);
         companion.inventoryMenu.broadcastChanges();
         PacketEvidenceBus.SlotItemSnapshot handAfter = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(hand));
         boolean handChanged = !handAfter.equals(handBefore);

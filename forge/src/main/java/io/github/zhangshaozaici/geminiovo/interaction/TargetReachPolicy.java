@@ -325,9 +325,24 @@ public final class TargetReachPolicy {
         @Nullable TickBudget budget,
         @Nullable Predicate<BlockPosDto> supportFilter
     ) {
+        return resolve(port, eyePos, kind, targetPos, supportPos, requestedFace, maxReachOverride, budget, supportFilter, null);
+    }
+
+    public static HitCandidate resolve(
+        RaycastPort port,
+        Vec3 eyePos,
+        ActionKind kind,
+        BlockPosDto targetPos,
+        @Nullable BlockPosDto supportPos,
+        @Nullable Direction requestedFace,
+        @Nullable Double maxReachOverride,
+        @Nullable TickBudget budget,
+        @Nullable Predicate<BlockPosDto> supportFilter,
+        @Nullable BlockAim aim
+    ) {
         double maxReach = effectiveReach(kind, maxReachOverride);
         TickBudget activeBudget = budget != null ? budget : TickBudget.forSingleCall(MAX_RAYCASTS_PER_TICK);
-        return resolveWithLimit(port, eyePos, kind, targetPos, supportPos, requestedFace, maxReach, activeBudget, supportFilter);
+        return resolveWithLimit(port, eyePos, kind, targetPos, supportPos, requestedFace, maxReach, activeBudget, supportFilter, aim);
     }
 
     public static HitCandidate resolveLive(
@@ -367,11 +382,27 @@ public final class TargetReachPolicy {
         @Nullable TickBudget budget,
         @Nullable Predicate<BlockPosDto> supportFilter
     ) {
+        return resolveLive(level, companion, kind, targetPos, supportPos, requestedFace, maxReachOverride, fluidMode, budget, supportFilter, null);
+    }
+
+    public static HitCandidate resolveLive(
+        ServerLevel level,
+        CompanionPlayer companion,
+        ActionKind kind,
+        BlockPosDto targetPos,
+        @Nullable BlockPosDto supportPos,
+        @Nullable Direction requestedFace,
+        @Nullable Double maxReachOverride,
+        ClipContext.Fluid fluidMode,
+        @Nullable TickBudget budget,
+        @Nullable Predicate<BlockPosDto> supportFilter,
+        @Nullable BlockAim aim
+    ) {
         double maxReach = effectiveReach(kind, companion, maxReachOverride);
         ClipContext.Fluid effectiveFluid = fluidMode != null ? fluidMode : ClipContext.Fluid.NONE;
         TickBudget activeBudget = budget != null ? budget : TickBudget.forSingleCall(MAX_RAYCASTS_PER_TICK);
         RaycastPort port = livePort(level, companion, effectiveFluid);
-        return resolveWithLimit(port, companion.getEyePosition(), kind, targetPos, supportPos, requestedFace, maxReach, activeBudget, supportFilter);
+        return resolveWithLimit(port, companion.getEyePosition(), kind, targetPos, supportPos, requestedFace, maxReach, activeBudget, supportFilter, aim);
     }
 
     public static HitCandidate resolveLiveWithPreferredFace(
@@ -387,14 +418,31 @@ public final class TargetReachPolicy {
         @Nullable TickBudget budget,
         @Nullable Predicate<BlockPosDto> supportFilter
     ) {
+        return resolveLiveWithPreferredFace(level, companion, kind, targetPos, supportPos, requestedFace, preferredFace, maxReachOverride, fluidMode, budget, supportFilter, null);
+    }
+
+    public static HitCandidate resolveLiveWithPreferredFace(
+        ServerLevel level,
+        CompanionPlayer companion,
+        ActionKind kind,
+        BlockPosDto targetPos,
+        @Nullable BlockPosDto supportPos,
+        @Nullable Direction requestedFace,
+        @Nullable Direction preferredFace,
+        @Nullable Double maxReachOverride,
+        ClipContext.Fluid fluidMode,
+        @Nullable TickBudget budget,
+        @Nullable Predicate<BlockPosDto> supportFilter,
+        @Nullable BlockAim aim
+    ) {
         if (requestedFace != null || preferredFace == null) {
-            return resolveLive(level, companion, kind, targetPos, supportPos, requestedFace, maxReachOverride, fluidMode, budget, supportFilter);
+            return resolveLive(level, companion, kind, targetPos, supportPos, requestedFace, maxReachOverride, fluidMode, budget, supportFilter, aim);
         }
-        HitCandidate first = resolveLive(level, companion, kind, targetPos, supportPos, preferredFace, maxReachOverride, fluidMode, budget, supportFilter);
+        HitCandidate first = resolveLive(level, companion, kind, targetPos, supportPos, preferredFace, maxReachOverride, fluidMode, budget, supportFilter, aim);
         if (first.reachable() || "raycast_budget_exhausted".equals(first.failureReason())) {
             return first;
         }
-        return resolveLive(level, companion, kind, targetPos, supportPos, null, maxReachOverride, fluidMode, budget, supportFilter);
+        return resolveLive(level, companion, kind, targetPos, supportPos, null, maxReachOverride, fluidMode, budget, supportFilter, aim);
     }
 
     public static RaycastPort livePort(ServerLevel level, CompanionPlayer companion, ClipContext.Fluid fluidMode) {
@@ -411,7 +459,7 @@ public final class TargetReachPolicy {
                     return List.of();
                 }
                 BlockState state = level.getBlockState(pos);
-                VoxelShape blockShape = state.isAir() ? Shapes.empty() : state.getShape(level, pos);
+                VoxelShape blockShape = state.isAir() ? Shapes.empty() : state.getShape(level, pos, net.minecraft.world.phys.shapes.CollisionContext.of(companion));
                 if (effectiveFluid != ClipContext.Fluid.NONE) {
                     FluidState fluidState = state.getFluidState();
                     if (!fluidState.isEmpty() && effectiveFluid.canPick(fluidState)) {
@@ -467,6 +515,22 @@ public final class TargetReachPolicy {
         double maxReach,
         @Nullable Predicate<BlockPosDto> supportFilter
     ) {
+        return resolveLookHit(port, eyePos, yawDeg, pitchDeg, kind, targetPos, supportPos, requestedFace, maxReach, supportFilter, null);
+    }
+
+    public static HitCandidate resolveLookHit(
+        RaycastPort port,
+        Vec3 eyePos,
+        float yawDeg,
+        float pitchDeg,
+        ActionKind kind,
+        BlockPosDto targetPos,
+        @Nullable BlockPosDto supportPos,
+        @Nullable Direction requestedFace,
+        double maxReach,
+        @Nullable Predicate<BlockPosDto> supportFilter,
+        @Nullable BlockAim aim
+    ) {
         RayHit hit = clipLookRay(port, eyePos, yawDeg, pitchDeg, maxReach);
         if (hit.kind() == RayHitKind.UNLOADED) {
             return HitCandidate.unreachable(targetPos, supportPos, requestedFace,
@@ -482,6 +546,10 @@ public final class TargetReachPolicy {
         }
         BlockPos hitPos = hit.blockPos();
         Direction hitFace = hit.face();
+        if (aim != null && (!aim.acceptsPoint(hitPos, hitFace, hit.hitVec()) || !aim.acceptsAngles(yawDeg, pitchDeg))) {
+            return HitCandidate.unreachable(targetPos, supportPos, requestedFace,
+                kind == ActionKind.PLACE ? targetPos : null, "Crosshair outside requested aim region or view angles");
+        }
         if (kind == ActionKind.PLACE) {
             BlockPos expectedPlace = targetPos.toBlockPos();
             if (!hitPos.relative(hitFace).equals(expectedPlace)) {
@@ -529,12 +597,27 @@ public final class TargetReachPolicy {
         ClipContext.Fluid fluidMode,
         @Nullable Predicate<BlockPosDto> supportFilter
     ) {
+        return resolveLookHitLive(level, companion, kind, targetPos, supportPos, requestedFace, maxReachOverride, fluidMode, supportFilter, null);
+    }
+
+    public static HitCandidate resolveLookHitLive(
+        ServerLevel level,
+        CompanionPlayer companion,
+        ActionKind kind,
+        BlockPosDto targetPos,
+        @Nullable BlockPosDto supportPos,
+        @Nullable Direction requestedFace,
+        @Nullable Double maxReachOverride,
+        ClipContext.Fluid fluidMode,
+        @Nullable Predicate<BlockPosDto> supportFilter,
+        @Nullable BlockAim aim
+    ) {
         double maxReach = effectiveReach(kind, companion, maxReachOverride);
         ClipContext.Fluid effectiveFluid = fluidMode != null ? fluidMode : ClipContext.Fluid.NONE;
         RaycastPort port = livePort(level, companion, effectiveFluid);
         return resolveLookHit(
             port, companion.getEyePosition(), companion.getYRot(), companion.getXRot(),
-            kind, targetPos, supportPos, requestedFace, maxReach, supportFilter
+            kind, targetPos, supportPos, requestedFace, maxReach, supportFilter, aim
         );
     }
 
@@ -604,7 +687,7 @@ public final class TargetReachPolicy {
         @Nullable Direction requestedFace,
         double maxReach,
         TickBudget budget,
-        @Nullable Predicate<BlockPosDto> supportFilter
+        @Nullable Predicate<BlockPosDto> supportFilter, @Nullable BlockAim aim
     ) {
         BlockPos targetMcPos = targetPos.toBlockPos();
         if (!port.isChunkLoaded(targetMcPos)) {
@@ -618,7 +701,7 @@ public final class TargetReachPolicy {
         }
 
         if (kind == ActionKind.PLACE) {
-            return resolvePlace(port, eyePos, targetPos, supportPos, requestedFace, maxReach, budget, supportFilter);
+            return resolvePlace(port, eyePos, targetPos, supportPos, requestedFace, maxReach, budget, supportFilter, aim);
         }
 
         List<AABB> localBoxes = port.getOutlineBoxes(targetMcPos);
@@ -634,7 +717,7 @@ public final class TargetReachPolicy {
         FailureTracker failures = new FailureTracker();
         boolean allowInsideAnyFace = (requestedFace == null);
         for (Direction face : faces) {
-            HitCandidate hit = probeFace(port, eyePos, kind, targetPos, null, targetMcPos, localBoxes, face, maxReach, budget, failures, allowInsideAnyFace);
+            HitCandidate hit = probeFace(port, eyePos, kind, targetPos, null, targetMcPos, localBoxes, face, maxReach, budget, failures, allowInsideAnyFace, aim);
             if (hit != null) {
                 return hit;
             }
@@ -659,7 +742,7 @@ public final class TargetReachPolicy {
         @Nullable Direction requestedFace,
         double maxReach,
         TickBudget budget,
-        @Nullable Predicate<BlockPosDto> supportFilter
+        @Nullable Predicate<BlockPosDto> supportFilter, @Nullable BlockAim aim
     ) {
         BlockPos placeMcPos = placePos.toBlockPos();
         List<Direction> candidateFaces;
@@ -716,7 +799,7 @@ public final class TargetReachPolicy {
                 maxReach,
                 budget,
                 failures,
-                false
+                false, aim
             );
             if (hit != null) {
                 return hit;
@@ -757,7 +840,7 @@ public final class TargetReachPolicy {
         double maxReach,
         TickBudget budget,
         FailureTracker failures,
-        boolean allowInsideAnyFace
+        boolean allowInsideAnyFace, @Nullable BlockAim aim
     ) {
         boolean eyeInside = false;
         if (allowInsideAnyFace && kind != ActionKind.PLACE) {
@@ -768,8 +851,32 @@ public final class TargetReachPolicy {
                 }
             }
         }
+        if (aim != null && aim.u() != null) {
+            List<AABB> regions = new ArrayList<>();
+            for (AABB box : localBoxes) {
+                AABB region = aim.region(box, face);
+                if (region != null) regions.add(region);
+            }
+            if (regions.isEmpty()) {
+                failures.outsideAim = true;
+                return null;
+            }
+            localBoxes = regions;
+        }
         List<ProbeSpec> probes = buildProbesForBoxes(eyePos, hitBlockPos, localBoxes, face);
+        if (aim != null && (aim.yaw() != null || aim.pitch() != null)) {
+            for (int i = 0; i < probes.size(); i++) {
+                ProbeSpec probe = probes.get(i);
+                if (aim.reachableFrom(eyePos, probe.point())) continue;
+                Vec3 projected = aim.anglePoint(eyePos, hitBlockPos, probe.localBox(), face, probe.point());
+                if (projected != null) probes.set(i, new ProbeSpec(projected, probe.localBox()));
+            }
+        }
         for (ProbeSpec probe : probes) {
+            if (aim != null && !aim.reachableFrom(eyePos, probe.point())) {
+                failures.outsideAim = true;
+                continue;
+            }
             if (eyePos.distanceTo(probe.point()) > maxReach + EPS) {
                 failures.sawOutOfReach = true;
                 continue;
@@ -801,6 +908,10 @@ public final class TargetReachPolicy {
             }
             if (actualVec == null || eyePos.distanceTo(actualVec) > maxReach + EPS) {
                 failures.sawOutOfReach = true;
+                continue;
+            }
+            if (aim != null && (!aim.acceptsPoint(actualPos, actualFace, actualVec) || !aim.reachableFrom(eyePos, actualVec))) {
+                failures.outsideAim = true;
                 continue;
             }
             BlockPosDto resolvedPlacePos = switch (kind) {
@@ -1134,6 +1245,54 @@ public final class TargetReachPolicy {
         );
     }
 
+    @Nullable
+    public static AABB selectSupportBoxForStanding(List<AABB> localBoxes, BlockPos supportPos, double playerY) {
+        if (localBoxes == null || localBoxes.isEmpty() || supportPos == null) {
+            return null;
+        }
+        AABB best = null;
+        double bestDy = Double.POSITIVE_INFINITY;
+        double bestArea = -1.0;
+        for (AABB box : localBoxes) {
+            double top = supportPos.getY() + box.maxY;
+            double dy = Math.abs(top - playerY);
+            if (dy > 0.65) {
+                continue;
+            }
+            double area = (box.maxX - box.minX) * (box.maxZ - box.minZ);
+            if (best == null || dy < bestDy - 1e-6 || (Math.abs(dy - bestDy) <= 1e-6 && area > bestArea)) {
+                best = box;
+                bestDy = dy;
+                bestArea = area;
+            }
+        }
+        return best;
+    }
+
+    public static Vec3 supportFaceCenter(AABB localBox, BlockPos supportPos, Direction face) {
+        return faceCenter(localBox.move(supportPos), face);
+    }
+
+    public static Vec3 outerEdgeLeanPoint(
+        AABB localBox,
+        BlockPos supportPos,
+        double playerY,
+        double halfWidth,
+        Direction face
+    ) {
+        AABB box = localBox.move(supportPos);
+        double overhang = Math.min(0.20, Math.max(0.05, halfWidth - 0.05));
+        double mx = (box.minX + box.maxX) * 0.5;
+        double mz = (box.minZ + box.maxZ) * 0.5;
+        return switch (face) {
+            case EAST -> new Vec3(box.maxX + overhang, playerY, mz);
+            case WEST -> new Vec3(box.minX - overhang, playerY, mz);
+            case SOUTH -> new Vec3(mx, playerY, box.maxZ + overhang);
+            case NORTH -> new Vec3(mx, playerY, box.minZ - overhang);
+            default -> new Vec3(mx, playerY, mz);
+        };
+    }
+
     private static Vec3 faceCenter(AABB box, Direction face) {
         double mx = (box.minX + box.maxX) * 0.5;
         double my = (box.minY + box.maxY) * 0.5;
@@ -1249,6 +1408,7 @@ public final class TargetReachPolicy {
         boolean sawUnloaded;
         boolean sawMiss;
         boolean sawWrongFace;
+        boolean outsideAim;
         @Nullable BlockPos lastObstructor;
 
         String describe(@Nullable Direction requestedFace, double maxReach, BlockPos targetPos) {
@@ -1264,6 +1424,7 @@ public final class TargetReachPolicy {
             if (sawUnloaded) {
                 return "Ray crosses unloaded chunk";
             }
+            if (outsideAim) return "No visible hit within requested aim region or view angles";
             if (sawOutOfReach && !sawMiss && !sawWrongFace) {
                 return "Target block out of reach (> " + String.format(Locale.ROOT, "%.1f", maxReach) + ")";
             }

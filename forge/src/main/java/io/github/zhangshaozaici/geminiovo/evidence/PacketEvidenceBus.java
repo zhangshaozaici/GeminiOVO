@@ -154,11 +154,6 @@ public final class PacketEvidenceBus {
         return stack.getDamageValue();
     }
 
-    public static String variantFingerprintOf(@Nullable ItemStack stack) {
-        if (stack == null || stack.isEmpty()) return "";
-        return canonicalTagFingerprint(stack.getTag(), damageOf(stack));
-    }
-
     public static String normalizeItemId(@Nullable String itemId) {
         if (itemId == null) return "minecraft:air";
         String norm = itemId.trim().toLowerCase(Locale.ROOT);
@@ -172,10 +167,6 @@ public final class PacketEvidenceBus {
         }
         int dmg = damageOf(stack);
         return new SlotItemSnapshot(slot, itemIdOf(stack), stack.getCount(), dmg, canonicalTagFingerprint(stack.getTag(), dmg));
-    }
-
-    public static SlotItemSnapshot snapshotOf(int slot, @Nullable ItemStack stack) {
-        return captureItemStack(slot, stack);
     }
 
     public static String blockIdOf(@Nullable BlockState state) {

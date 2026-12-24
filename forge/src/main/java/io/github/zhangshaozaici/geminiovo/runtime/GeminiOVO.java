@@ -3,6 +3,7 @@ package io.github.zhangshaozaici.geminiovo.runtime;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteractions;
 import io.github.zhangshaozaici.geminiovo.network.GeminiNetwork;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraftforge.api.distmarker.Dist;
@@ -10,11 +11,13 @@ import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.ServerChatEvent;
 import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.entity.EntityJoinLevelEvent;
 import net.minecraftforge.event.entity.EntityLeaveLevelEvent;
 import net.minecraftforge.event.entity.living.LivingAttackEvent;
 import net.minecraftforge.event.entity.player.EntityItemPickupEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.level.BlockEvent;
+import net.minecraftforge.event.level.ChunkEvent;
 import net.minecraftforge.event.server.ServerStartedEvent;
 import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -68,6 +71,12 @@ public final class GeminiOVO {
     }
 
     @SubscribeEvent
+    public void onDatapackSync(net.minecraftforge.event.OnDatapackSyncEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime != null && event.getPlayer() == null) runtime.invalidateRecipeIndexes();
+    }
+
+    @SubscribeEvent
     public void onServerTick(TickEvent.ServerTickEvent event) {
         ServerRuntime runtime = activeRuntime;
         if (runtime == null) return;
@@ -115,12 +124,6 @@ public final class GeminiOVO {
         if (event.getEntity() instanceof CompanionPlayer cp
             && cp.isIgnoringPickup(event.getItem().getUUID())) {
             event.setCanceled(true);
-            return;
-        }
-        ServerRuntime runtime = activeRuntime;
-        if (runtime == null) return;
-        if (event.getEntity() instanceof ServerPlayer sp) {
-            runtime.handleBeforeItemPickup(sp, event.getItem());
         }
     }
 
@@ -134,11 +137,22 @@ public final class GeminiOVO {
     }
 
     @SubscribeEvent
+    public void onEntityJoinLevel(EntityJoinLevelEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime == null || event.getLevel().isClientSide()) return;
+        if (event.getLevel() instanceof ServerLevel sl) {
+            runtime.onLocalEntityChanged(sl, event.getEntity().blockPosition());
+        }
+    }
+
+    @SubscribeEvent
     public void onEntityLeaveLevel(EntityLeaveLevelEvent event) {
         ServerRuntime runtime = activeRuntime;
-        if (runtime == null) return;
-        if (!event.getLevel().isClientSide() && event.getEntity() instanceof ItemEntity itemEnt) {
+        if (runtime == null || event.getLevel().isClientSide()) return;
+        if (event.getEntity() instanceof ItemEntity itemEnt) {
             runtime.handleEntityRemoved(itemEnt);
+        } else if (event.getLevel() instanceof ServerLevel sl) {
+            runtime.onLocalEntityChanged(sl, event.getEntity().blockPosition());
         }
     }
 
@@ -146,7 +160,7 @@ public final class GeminiOVO {
     public void onBlockBreak(BlockEvent.BreakEvent event) {
         ServerRuntime runtime = activeRuntime;
         if (runtime != null && !event.getLevel().isClientSide()) {
-            runtime.onExternalBlockMutated();
+            runtime.onExternalBlockMutated(event.getLevel() instanceof ServerLevel sl ? sl : null, event.getPos());
         }
     }
 
@@ -154,7 +168,41 @@ public final class GeminiOVO {
     public void onBlockPlace(BlockEvent.EntityPlaceEvent event) {
         ServerRuntime runtime = activeRuntime;
         if (runtime != null && !event.getLevel().isClientSide()) {
-            runtime.onExternalBlockMutated();
+            runtime.onExternalBlockMutated(event.getLevel() instanceof ServerLevel sl ? sl : null, event.getPos());
+        }
+    }
+
+    @SubscribeEvent
+    public void onBlockNeighborNotify(BlockEvent.NeighborNotifyEvent event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime != null && !event.getLevel().isClientSide() && event.getLevel() instanceof ServerLevel sl) {
+            runtime.onLocalBlockChanged(sl, event.getPos());
+        }
+    }
+
+    @SubscribeEvent
+    public void onCropGrow(BlockEvent.CropGrowEvent.Post event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime != null && !event.getLevel().isClientSide() && event.getLevel() instanceof ServerLevel sl) {
+            runtime.onLocalBlockChanged(sl, event.getPos());
+        }
+    }
+
+    @SubscribeEvent
+    public void onChunkLoad(ChunkEvent.Load event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime != null && !event.getLevel().isClientSide() && event.getLevel() instanceof ServerLevel sl) {
+            var pos = event.getChunk().getPos();
+            runtime.onLocalChunkDirty(sl, pos.x, pos.z);
+        }
+    }
+
+    @SubscribeEvent
+    public void onChunkUnload(ChunkEvent.Unload event) {
+        ServerRuntime runtime = activeRuntime;
+        if (runtime != null && !event.getLevel().isClientSide() && event.getLevel() instanceof ServerLevel sl) {
+            var pos = event.getChunk().getPos();
+            runtime.onLocalChunkUnloaded(sl, pos.x, pos.z);
         }
     }
 

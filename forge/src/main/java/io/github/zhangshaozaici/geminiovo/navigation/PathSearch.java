@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.navigation;
 
+import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
 import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
@@ -81,20 +82,6 @@ public final class PathSearch {
 
         public boolean canPlace() {
             return allowPlace && placeBudget > 0;
-        }
-    }
-
-    public record SubrouteValidation(
-        boolean valid,
-        int firstInvalidIndex,
-        String reason
-    ) {
-        public static SubrouteValidation ok() {
-            return new SubrouteValidation(true, -1, "ok");
-        }
-
-        public static SubrouteValidation invalid(int index, String reason) {
-            return new SubrouteValidation(false, index, reason);
         }
     }
 
@@ -368,6 +355,15 @@ public final class PathSearch {
 
     private PathSearch() {}
 
+    // Exact walking goals cannot end mid-air. Water and ladder edges can also be entered vertically.
+    static boolean canEndWalk(TerrainSnapshot terrain, int x, int y, int z) {
+        var cell = terrain.get(x, y, z);
+        return terrain.isStandable(x, y, z) || terrain.requiresDoorOpen(x, y, z)
+            || cell == TerrainSnapshot.CellKind.LADDER || TerrainSnapshot.isWaterKind(cell)
+            || (terrain.get(x, y - 1, z) == TerrainSnapshot.CellKind.SLAB_BOTTOM
+                && terrain.isPassableBody(x, y, z) && terrain.isStandable(x, y - 1, z));
+    }
+
     public static PathResult findPath(
         TerrainSnapshot terrain,
         BlockPosDto start,
@@ -400,6 +396,12 @@ public final class PathSearch {
         int ty = target.y();
         int tz = target.z();
 
+        // Both the partial floor cell and the air cell above it denote the same walkable surface.
+        if (terrain.get(tx, ty - 1, tz) == TerrainSnapshot.CellKind.SLAB_BOTTOM
+            && terrain.isPassableBody(tx, ty, tz) && terrain.isStandable(tx, ty - 1, tz)) {
+            ty--;
+        }
+
         // Normalize start to nearest standable block vertically if slightly above/below surface
         int sx = start.x();
         int sy = start.y();
@@ -417,6 +419,10 @@ public final class PathSearch {
         if (isGoal(start.x(), start.y(), start.z(), tx, ty, tz, range, terrain)) {
             WaypointAction initial = initialActionFor(terrain, start.x(), start.y(), start.z());
             return PathResult.success(List.of(start), List.of(initial), 0);
+        }
+
+        if (range < 1.0 && !allowClear && !allowPlace && !canEndWalk(terrain, tx, ty, tz)) {
+            return PathResult.blocked(0, "No safe footing at " + target.key());
         }
 
         NodeArena arena = new NodeArena(256);
@@ -473,6 +479,18 @@ public final class PathSearch {
         int maxNodes,
         SearchOptions rawOptions,
         InteractionGoal goal
+    ) {
+        return findInteractionPath(terrain, start, target, maxNodes, rawOptions, goal, null);
+    }
+
+    public static InteractionPathResult findInteractionPath(
+        TerrainSnapshot terrain,
+        BlockPosDto start,
+        BlockPosDto target,
+        int maxNodes,
+        SearchOptions rawOptions,
+        InteractionGoal goal,
+        @Nullable BlockAim aim
     ) {
         if (goal == null) {
             return InteractionPathResult.blocked(0, "interaction_goal_missing");
@@ -536,7 +554,7 @@ public final class PathSearch {
                 }
                 TargetReachPolicy.HitCandidate currentHit = TargetReachPolicy.resolve(
                     port, eye, goal.actionKind(), target, null, goal.requestedFace(),
-                    goal.maxReachOverride(), budget, supportFilter
+                    goal.maxReachOverride(), budget, supportFilter, aim
                 );
                 if (currentHit.reachable()) {
                     BlockPosDto curPos = new BlockPosDto(sx, sy, sz);
@@ -631,7 +649,7 @@ public final class PathSearch {
                     }
                     TargetReachPolicy.HitCandidate hit = TargetReachPolicy.resolve(
                         port, eye, goal.actionKind(), target, null, goal.requestedFace(),
-                        goal.maxReachOverride(), budget, supportFilter
+                        goal.maxReachOverride(), budget, supportFilter, aim
                     );
                     if (hit.reachable()) {
                         BlockPosDto candidatePos = new BlockPosDto(cx, cy, cz);
@@ -1075,113 +1093,6 @@ public final class PathSearch {
                     }
                 }
             }
-    }
-
-    /**
-     * Incrementally validates only the remaining suffix of a planned route starting at startIndex.
-     * Already-passed prefix waypoints (< startIndex) are ignored.
-     */
-    public static SubrouteValidation validateRemainingSubroute(
-        TerrainSnapshot terrain,
-        List<BlockPosDto> waypoints,
-        List<WaypointAction> actions,
-        int startIndex,
-        SearchOptions rawOptions
-    ) {
-        if (waypoints == null || waypoints.isEmpty()) {
-            return SubrouteValidation.invalid(0, "empty_route");
-        }
-        SearchOptions options = rawOptions == null ? SearchOptions.DEFAULT : rawOptions;
-        int from = Math.max(0, startIndex);
-        if (from >= waypoints.size()) {
-            return SubrouteValidation.ok();
-        }
-        int usedClearBudget = 0;
-        int usedPlaceBudget = 0;
-        BlockPosDto prev = null;
-        for (int i = from; i < waypoints.size(); i++) {
-            BlockPosDto wp = waypoints.get(i);
-            WaypointAction act = (actions != null && i < actions.size()) ? actions.get(i) : WaypointAction.WALK;
-            int x = wp.x();
-            int y = wp.y();
-            int z = wp.z();
-
-            if (prev != null) {
-                int dx = Math.abs(x - prev.x());
-                int dz = Math.abs(z - prev.z());
-                int dy = y - prev.y();
-                boolean validGapJump = act == WaypointAction.JUMP && dy == 0
-                    && ((dx == 2 && dz == 0) || (dz == 2 && dx == 0));
-                boolean validPillar = act == WaypointAction.PLACE_BLOCK && dx == 0 && dz == 0 && dy == 1;
-                boolean validBridge = act == WaypointAction.PLACE_BLOCK && dy == 0
-                    && ((dx == 1 && dz == 0) || (dz == 1 && dx == 0));
-                if (act == WaypointAction.PLACE_BLOCK && !validPillar && !validBridge) {
-                    return SubrouteValidation.invalid(i, "discontinuous_waypoint");
-                }
-                if ((!validGapJump && (dx > 1 || dz > 1)) || dy > 1 || dy < -3) {
-                    return SubrouteValidation.invalid(i, "discontinuous_waypoint");
-                }
-            }
-
-            TerrainSnapshot.CellKind at = terrain.get(x, y, z);
-            if (at == TerrainSnapshot.CellKind.UNLOADED) {
-                return SubrouteValidation.invalid(i, "unloaded");
-            }
-            if (at == TerrainSnapshot.CellKind.HAZARD
-                || terrain.get(x, y + 1, z) == TerrainSnapshot.CellKind.HAZARD
-                || terrain.get(x, y - 1, z) == TerrainSnapshot.CellKind.HAZARD) {
-                return SubrouteValidation.invalid(i, "hazard");
-            }
-            if (act != WaypointAction.PLACE_BLOCK && at == TerrainSnapshot.CellKind.PASSABLE && terrain.isDeepVoidBelow(x, y, z)) {
-                return SubrouteValidation.invalid(i, "deep_void");
-            }
-
-            if (options.mounted()) {
-                if (act == WaypointAction.CLIMB
-                    || act == WaypointAction.OPEN_DOOR
-                    || act == WaypointAction.CLEAR_BLOCK
-                    || act == WaypointAction.PLACE_BLOCK) {
-                    return SubrouteValidation.invalid(i, "mounted_disallowed_action");
-                }
-                if (!terrain.hasMountedClearance(x, y, z, options.mountWidth(), options.mountHeight())) {
-                    return SubrouteValidation.invalid(i, "mounted_clearance_blocked");
-                }
-            }
-
-            if (act == WaypointAction.CLEAR_BLOCK) {
-                if (!terrain.isStandable(x, y, z)) {
-                    int needed = countClearableBlocks(terrain, x, y, z);
-                    if (needed <= 0) {
-                        return SubrouteValidation.invalid(i, "clear_protected_or_unbreakable");
-                    }
-                    if (!options.canClear() || usedClearBudget + needed > options.remainingBreakBudget()) {
-                        return SubrouteValidation.invalid(i, "clear_denied_or_budget");
-                    }
-                    usedClearBudget += needed;
-                }
-            } else if (act == WaypointAction.PLACE_BLOCK) {
-                if (!terrain.isPassableBody(x, y, z) || !terrain.isPassableBody(x, y + 1, z)) {
-                    return SubrouteValidation.invalid(i, "place_body_blocked");
-                }
-                if (terrain.get(x, y - 1, z) != TerrainSnapshot.CellKind.SOLID) {
-                    if (!terrain.isReplaceableForPlace(x, y - 1, z)) {
-                        return SubrouteValidation.invalid(i, "place_protected_or_blocked");
-                    }
-                    if (!options.canPlace() || usedPlaceBudget + 1 > options.placeBudget()) {
-                        return SubrouteValidation.invalid(i, "place_denied_or_budget");
-                    }
-                    usedPlaceBudget++;
-                }
-            } else if (act == WaypointAction.OPEN_DOOR) {
-                if (!terrain.requiresDoorOpen(x, y, z) && !terrain.isStandable(x, y, z)) {
-                    return SubrouteValidation.invalid(i, "door_blocked");
-                }
-            } else if (!terrain.isStandable(x, y, z)) {
-                return SubrouteValidation.invalid(i, "not_standable");
-            }
-            prev = wp;
-        }
-        return SubrouteValidation.ok();
     }
 
     /**

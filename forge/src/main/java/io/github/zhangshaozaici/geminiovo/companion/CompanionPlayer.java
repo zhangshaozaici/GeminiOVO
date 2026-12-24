@@ -82,7 +82,8 @@ public final class CompanionPlayer extends ServerPlayer {
         public static final float MAX_PITCH_STEP_DEG = 22.0F;
         public static final float FACING_DAMPING = 0.35F;
         public static final float FACING_SNAP_DEG = 5.0F;
-        public static final float MIN_END_STEP_DEG = 8.0F;
+        // Keep the prior tick's actual movement, never the result of another owner in this tick.
+        private float priorYawStep, priorPitchStep;
 
         private int activeTick = Integer.MIN_VALUE;
         private float baseYaw = 0.0F;
@@ -144,44 +145,27 @@ public final class CompanionPlayer extends ServerPlayer {
             return clamp(cur + Math.copySign(stepLimit, delta), -90.0F, 90.0F);
         }
 
-        public static float stepYawEased(float currentYaw, float targetYaw, float damping, float maxStepDeg) {
-            float cur = wrapDegrees(currentYaw);
-            float tgt = wrapDegrees(targetYaw);
-            float delta = wrapDegrees(tgt - cur);
-            if (Math.abs(delta) < 0.5F) {
-                return tgt;
-            }
-            float stepLimit = Math.max(0.0F, maxStepDeg);
-            float mag = Math.abs(delta * damping);
-            if (damping >= FACING_DAMPING - 1e-4F && mag < MIN_END_STEP_DEG) {
-                mag = Math.min(Math.abs(delta), Math.min(stepLimit, MIN_END_STEP_DEG));
+        private static float easedDelta(float delta, float damping, float limit, float prior) {
+            float distance = Math.abs(delta);
+            float cap = Math.max(0, limit);
+            float speed;
+            if (damping < FACING_DAMPING - 1e-4f) {
+                speed = distance < 0.5f ? distance : distance * damping;
             } else {
-                mag = Math.min(mag, stepLimit);
+                // Brake to the target instead of snapping every correction below eight degrees.
+                speed = distance <= 2 ? distance : distance * 0.55f + 0.45f;
+                if (prior * delta < 0) cap -= Math.min(cap, Math.abs(prior)) * 0.5f;
             }
-            if (mag >= Math.abs(delta)) {
-                return tgt;
-            }
-            return wrapDegrees(cur + Math.copySign(mag, delta));
+            return Math.copySign(Math.min(distance, Math.min(cap, speed)), delta);
+        }
+
+        public static float stepYawEased(float currentYaw, float targetYaw, float damping, float maxStepDeg) {
+            return wrapDegrees(currentYaw + easedDelta(wrapDegrees(targetYaw - currentYaw), damping, maxStepDeg, 0));
         }
 
         public static float stepPitchEased(float currentPitch, float targetPitch, float damping, float maxStepDeg) {
-            float cur = clamp(currentPitch, -90.0F, 90.0F);
-            float tgt = clamp(targetPitch, -90.0F, 90.0F);
-            float delta = tgt - cur;
-            if (Math.abs(delta) < 0.5F) {
-                return tgt;
-            }
-            float stepLimit = Math.max(0.0F, maxStepDeg);
-            float mag = Math.abs(delta * damping);
-            if (damping >= FACING_DAMPING - 1e-4F && mag < MIN_END_STEP_DEG) {
-                mag = Math.min(Math.abs(delta), Math.min(stepLimit, MIN_END_STEP_DEG));
-            } else {
-                mag = Math.min(mag, stepLimit);
-            }
-            if (mag >= Math.abs(delta)) {
-                return tgt;
-            }
-            return clamp(cur + Math.copySign(mag, delta), -90.0F, 90.0F);
+            float cur = clamp(currentPitch, -90, 90);
+            return cur + easedDelta(clamp(targetPitch, -90, 90) - cur, damping, maxStepDeg, 0);
         }
 
         public static float[] anglesToward(Vec3 eyePos, Vec3 targetPos) {
@@ -220,6 +204,9 @@ public final class CompanionPlayer extends ServerPlayer {
         ) {
             FacingOwner effectiveOwner = owner == null ? FacingOwner.AIM : owner;
             if (activeTick != tickCount) {
+                boolean continuous = activeTick == tickCount - 1 && appliedThisTick;
+                priorYawStep = continuous ? wrapDegrees(currentYaw - baseYaw) : 0;
+                priorPitchStep = continuous ? currentPitch - basePitch : 0;
                 activeTick = tickCount;
                 baseYaw = wrapDegrees(currentYaw);
                 basePitch = clamp(currentPitch, -90.0F, 90.0F);
@@ -241,8 +228,10 @@ public final class CompanionPlayer extends ServerPlayer {
                     );
                 }
             }
-            float nextYaw = stepYawEased(baseYaw, targetYaw, damping, maxYawStepDeg);
-            float nextPitch = stepPitchEased(basePitch, targetPitch, damping, maxPitchStepDeg);
+            float nextYaw = wrapDegrees(baseYaw + easedDelta(wrapDegrees(targetYaw - baseYaw),
+                damping, maxYawStepDeg, priorYawStep));
+            float nextPitch = basePitch + easedDelta(clamp(targetPitch, -90, 90) - basePitch,
+                damping, maxPitchStepDeg, priorPitchStep);
             tickOwner = effectiveOwner;
             appliedThisTick = true;
             lastOwner = effectiveOwner;
@@ -257,6 +246,7 @@ public final class CompanionPlayer extends ServerPlayer {
         }
 
         public void recordDirect(int tickCount, float currentYaw, float currentPitch, FacingOwner owner) {
+            priorYawStep = priorPitchStep = 0;
             FacingOwner effectiveOwner = owner == null ? FacingOwner.NONE : owner;
             if (activeTick != tickCount) {
                 activeTick = tickCount;
@@ -322,6 +312,7 @@ public final class CompanionPlayer extends ServerPlayer {
         }
 
         public void clearAll() {
+            priorYawStep = priorPitchStep = 0;
             lastOwner = FacingOwner.NONE;
             lastTick = Integer.MIN_VALUE;
             tickOwner = FacingOwner.NONE;
@@ -345,6 +336,7 @@ public final class CompanionPlayer extends ServerPlayer {
         boolean wantsSwimUp = false;
         boolean hasMovementInput = false;
         boolean jumpLandingVerified = false;
+        boolean heldSneak = false;
         final FacingArbitrator facing = new FacingArbitrator();
 
         boolean sustainedUseActive = false;
@@ -365,12 +357,23 @@ public final class CompanionPlayer extends ServerPlayer {
             this.desiredVelX = vx;
             this.desiredVelZ = vz;
             this.wantsJump = jump;
-            this.wantsSprinting = sprinting && !sneak;
+            this.wantsSprinting = sprinting && !sneak && !this.heldSneak;
             this.wantsSneak = sneak;
             this.wantsClimbUp = climbUp;
             this.wantsClimbDown = climbDown;
             this.wantsSwimUp = swimUp;
             this.hasMovementInput = true;
+        }
+
+        public void setHeldSneak(boolean heldSneak) {
+            this.heldSneak = heldSneak;
+            if (heldSneak) {
+                this.wantsSprinting = false;
+            }
+        }
+
+        public boolean isHeldSneak() {
+            return heldSneak;
         }
 
         public void beginSustainedUse(int maxUseTicks, boolean releaseOnTimeout) {
@@ -396,6 +399,7 @@ public final class CompanionPlayer extends ServerPlayer {
 
         public void stopAllAutonomousInput(boolean wasUsingItem) {
             releaseAutonomousMovement();
+            this.heldSneak = false;
             boolean wasActive = this.sustainedUseActive || wasUsingItem;
             this.sustainedUseActive = false;
             this.sustainedUseTicksRemaining = 0;
@@ -411,6 +415,181 @@ public final class CompanionPlayer extends ServerPlayer {
         public ItemUseOutcome getLastItemUseOutcome() { return lastItemUseOutcome; }
         public FacingOwner getLastFacingOwner() { return facing.getLastOwner(); }
         public FacingArbitrator facing() { return facing; }
+
+        public static boolean shouldKeepShiftKeyDown(
+            boolean heldSneak,
+            boolean edgeBrake,
+            boolean hasMovementInput,
+            boolean wantsSneak
+        ) {
+            return heldSneak || edgeBrake || (hasMovementInput && wantsSneak);
+        }
+
+        public interface FootprintSampler {
+            boolean isLoaded(BlockPos pos);
+            boolean isHazard(BlockPos pos);
+            boolean isWater(BlockPos pos);
+            List<net.minecraft.world.phys.AABB> getCollisionBoxes(BlockPos pos);
+        }
+
+        public static boolean hasSafeFootprint(
+            FootprintSampler sampler,
+            double x,
+            double feetY,
+            double z,
+            double halfWidth,
+            boolean allowOverhang
+        ) {
+            if (allowOverhang) {
+                int bxMin = Mth.floor(x - halfWidth);
+                int bxMax = Mth.floor(x + halfWidth);
+                int bzMin = Mth.floor(z - halfWidth);
+                int bzMax = Mth.floor(z + halfWidth);
+                int startY = Mth.floor(feetY + 0.55);
+                boolean anySupport = false;
+                for (int bx = bxMin; bx <= bxMax; bx++) {
+                    for (int bz = bzMin; bz <= bzMax; bz++) {
+                        for (int down = 0; down <= 2; down++) {
+                            BlockPos p = new BlockPos(bx, startY - down, bz);
+                            if (!sampler.isLoaded(p) || sampler.isHazard(p)) {
+                                return false;
+                            }
+                            boolean columnSupported = false;
+                            for (net.minecraft.world.phys.AABB box : sampler.getCollisionBoxes(p)) {
+                                double top = p.getY() + box.maxY;
+                                if (top >= feetY - 0.65 && top <= feetY + 0.65
+                                    && (x + halfWidth) > (p.getX() + box.minX + 1e-4)
+                                    && (x - halfWidth) < (p.getX() + box.maxX - 1e-4)
+                                    && (z + halfWidth) > (p.getZ() + box.minZ + 1e-4)
+                                    && (z - halfWidth) < (p.getZ() + box.maxZ - 1e-4)) {
+                                    columnSupported = true;
+                                    break;
+                                }
+                            }
+                            if (columnSupported) {
+                                anySupport = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                return anySupport;
+            }
+            for (int sx = -1; sx <= 1; sx += 2) {
+                for (int sz = -1; sz <= 1; sz += 2) {
+                    double cx = x + sx * halfWidth;
+                    double cz = z + sz * halfWidth;
+                    BlockPos p = BlockPos.containing(cx, feetY + 0.55, cz);
+                    if (!sampler.isLoaded(p)) {
+                        return false;
+                    }
+                    boolean supported = false;
+                    for (int down = 0; down <= 2; down++, p = p.below()) {
+                        if (sampler.isHazard(p)) {
+                            return false;
+                        }
+                        for (net.minecraft.world.phys.AABB box : sampler.getCollisionBoxes(p)) {
+                            double top = p.getY() + box.maxY;
+                            if (top >= feetY - 0.65 && top <= feetY + 0.65
+                                && cx >= p.getX() + box.minX && cx <= p.getX() + box.maxX
+                                && cz >= p.getZ() + box.minZ && cz <= p.getZ() + box.maxZ) {
+                                supported = true;
+                                break;
+                            }
+                        }
+                        if (supported) {
+                            break;
+                        }
+                    }
+                    if (!supported) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        public static boolean hasLethalOrDeepDropAhead(
+            FootprintSampler sampler,
+            double x,
+            double feetY,
+            double z,
+            double halfWidth
+        ) {
+            for (int sx = -1; sx <= 1; sx += 2) {
+                for (int sz = -1; sz <= 1; sz += 2) {
+                    double cx = x + sx * halfWidth;
+                    double cz = z + sz * halfWidth;
+                    BlockPos p = BlockPos.containing(cx, feetY + 0.55, cz);
+                    boolean landed = false;
+                    for (int down = 0; down <= 4; down++, p = p.below()) {
+                        if (!sampler.isLoaded(p) || sampler.isHazard(p)) {
+                            return true;
+                        }
+                        if (sampler.isWater(p)) {
+                            landed = true;
+                            break;
+                        }
+                        List<net.minecraft.world.phys.AABB> boxes = sampler.getCollisionBoxes(p);
+                        if (!boxes.isEmpty()) {
+                            double maxY = Double.NEGATIVE_INFINITY;
+                            for (net.minecraft.world.phys.AABB box : boxes) {
+                                if (box.maxY > maxY) {
+                                    maxY = box.maxY;
+                                }
+                            }
+                            if (feetY - (p.getY() + maxY) < 4.0) {
+                                landed = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (!landed) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public static boolean isProjectedMotionSafe(
+            FootprintSampler sampler,
+            double x,
+            double feetY,
+            double z,
+            double halfWidth,
+            double inertiaX,
+            double inertiaZ,
+            double vx,
+            double vz,
+            boolean activeInput,
+            boolean sneaking
+        ) {
+            double[] scales = {0.5, 1.0, 1.5};
+            for (double scale : scales) {
+                double px = x + (inertiaX + vx) * scale;
+                double pz = z + (inertiaZ + vz) * scale;
+                if (sneaking) {
+                    if (!hasSafeFootprint(sampler, px, feetY, pz, halfWidth, true)) {
+                        return false;
+                    }
+                } else if (activeInput) {
+                    if (hasLethalOrDeepDropAhead(sampler, px, feetY, pz, halfWidth)) {
+                        return false;
+                    }
+                } else if (!hasSafeFootprint(sampler, px, feetY, pz, halfWidth, false)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public static boolean countersImpulse(double ix, double iz, double vx, double vz) {
+            // Normalized dot product: reject sideways shortcuts, including diagonal movement
+            // that would add a new outward component to a predominantly inward correction.
+            double dot = ix * vx + iz * vz;
+            return dot < 0 && dot * dot >= 0.81 * (ix * ix + iz * iz) * (vx * vx + vz * vz);
+        }
 
         public static boolean canSprintNow(boolean wantsSprinting, boolean usingItem, int foodLevel) {
             return wantsSprinting && !usingItem && foodLevel > 6;
@@ -744,6 +923,8 @@ public final class CompanionPlayer extends ServerPlayer {
             return step.withinSnap();
         }
         this.setYRot(step.yaw());
+        // Player.aiStep owns head = gaze. LivingEntity.tickHeadTurn and the remote renderer
+        // follow actual strides and swings; forcing yBodyRot here would erase strafing.
         this.setYHeadRot(step.yaw());
         this.setXRot(step.pitch());
         return step.withinSnap();
@@ -802,6 +983,20 @@ public final class CompanionPlayer extends ServerPlayer {
         return isFacingAnglesWithin(this.getYRot(), this.getXRot(), targetYaw, targetPitch, tolDeg);
     }
 
+    public void setHeldSneak(boolean sneak) {
+        this.inputState.setHeldSneak(sneak);
+        if (sneak) {
+            this.setShiftKeyDown(true);
+            this.setSprinting(false);
+        } else {
+            this.setShiftKeyDown(this.inputState.hasMovementInput && this.inputState.wantsSneak);
+        }
+    }
+
+    public boolean isHeldSneak() {
+        return this.inputState.isHeldSneak();
+    }
+
     public void setMovementMotion(
         double vx,
         double vz,
@@ -816,9 +1011,11 @@ public final class CompanionPlayer extends ServerPlayer {
             clearMountedIntent();
         }
         this.inputState.setMovementMotion(vx, vz, jump, sprinting, sneak, climbUp, climbDown, swimUp);
-        this.setShiftKeyDown(sneak);
+        this.setShiftKeyDown(sneak || this.inputState.heldSneak);
         this.setSprinting(AutonomousInputState.canSprintNow(
-            this.inputState.wantsSprinting, this.isUsingItem(), this.getFoodData().getFoodLevel()
+            this.inputState.wantsSprinting && !this.inputState.heldSneak,
+            this.isUsingItem(),
+            this.getFoodData().getFoodLevel()
         ));
     }
 
@@ -849,7 +1046,7 @@ public final class CompanionPlayer extends ServerPlayer {
      */
     public void releaseAutonomousMovement() {
         this.inputState.releaseAutonomousMovement();
-        this.setShiftKeyDown(false);
+        this.setShiftKeyDown(this.inputState.isHeldSneak());
         this.setSprinting(false);
     }
 
@@ -973,67 +1170,63 @@ public final class CompanionPlayer extends ServerPlayer {
         }
     }
 
-    private static boolean isEdgeHazardState(BlockState state) {
+    public static boolean isEdgeHazardState(BlockState state) {
         return state.getFluidState().is(FluidTags.LAVA) || state.is(BlockTags.FIRE)
             || state.is(Blocks.MAGMA_BLOCK) || state.is(Blocks.CACTUS) || state.is(Blocks.POWDER_SNOW)
             || state.is(Blocks.CAMPFIRE) || state.is(Blocks.SOUL_CAMPFIRE);
     }
 
-    /** Check loaded support beneath the full player width, including half-height floors. */
-    public boolean hasSafeFootprint(double x, double z) {
-        double half = getBbWidth() * 0.5 - 0.01;
-        for (int sx = -1; sx <= 1; sx += 2) for (int sz = -1; sz <= 1; sz += 2) {
-            double cx = x + sx * half, cz = z + sz * half;
-            BlockPos p = BlockPos.containing(cx, getY() + 0.55, cz);
-            if (!level().hasChunkAt(p)) return false;
-            boolean supported = false;
-            for (int down = 0; down <= 2; down++, p = p.below()) {
-                var state = level().getBlockState(p);
-                if (isEdgeHazardState(state)) return false;
-                var shape = state.getCollisionShape(level(), p);
-                for (var box : shape.toAabbs()) {
-                    double top = p.getY() + box.maxY;
-                    if (top >= getY() - 0.65 && top <= getY() + 0.65
-                        && cx >= p.getX() + box.minX && cx <= p.getX() + box.maxX
-                        && cz >= p.getZ() + box.minZ && cz <= p.getZ() + box.maxZ) {
-                        supported = true;
-                        break;
-                    }
-                }
-                if (supported) break;
+    private AutonomousInputState.FootprintSampler liveFootprintSampler() {
+        return new AutonomousInputState.FootprintSampler() {
+            @Override
+            public boolean isLoaded(BlockPos pos) {
+                return level().hasChunkAt(pos);
             }
-            if (!supported) return false;
-        }
-        return true;
+
+            @Override
+            public boolean isHazard(BlockPos pos) {
+                return level().hasChunkAt(pos) && isEdgeHazardState(level().getBlockState(pos));
+            }
+
+            @Override
+            public boolean isWater(BlockPos pos) {
+                return level().hasChunkAt(pos) && level().getBlockState(pos).getFluidState().is(FluidTags.WATER);
+            }
+
+            @Override
+            public List<net.minecraft.world.phys.AABB> getCollisionBoxes(BlockPos pos) {
+                if (!level().hasChunkAt(pos)) {
+                    return List.of();
+                }
+                var shape = level().getBlockState(pos).getCollisionShape(level(), pos);
+                return shape.isEmpty() ? List.of() : shape.toAabbs();
+            }
+        };
+    }
+
+    /** Check loaded support beneath the player width, using overhang overlap when sneaking. */
+    public boolean hasSafeFootprint(double x, double z) {
+        return hasSafeFootprint(x, z, false);
+    }
+
+    public boolean hasSafeFootprint(double x, double z, boolean allowSneakOverhang) {
+        return AutonomousInputState.hasSafeFootprint(
+            liveFootprintSampler(), x, getY(), z, getBbWidth() * 0.5 - 0.01, allowSneakOverhang
+        );
     }
 
     /** True when projected footprint enters an unloaded cell, lethal hazard, or non-water drop >= 4 blocks. */
     public boolean hasLethalOrDeepDropAhead(double x, double z) {
-        double half = getBbWidth() * 0.5 - 0.01;
-        for (int sx = -1; sx <= 1; sx += 2) for (int sz = -1; sz <= 1; sz += 2) {
-            double cx = x + sx * half, cz = z + sz * half;
-            BlockPos p = BlockPos.containing(cx, getY() + 0.55, cz);
-            boolean landed = false;
-            for (int down = 0; down <= 4; down++, p = p.below()) {
-                if (!level().hasChunkAt(p)) return true;
-                var state = level().getBlockState(p);
-                if (isEdgeHazardState(state)) return true;
-                if (state.getFluidState().is(FluidTags.WATER)) {
-                    landed = true;
-                    break;
-                }
-                var shape = state.getCollisionShape(level(), p);
-                if (!shape.isEmpty()) {
-                    double top = p.getY() + shape.max(Direction.Axis.Y);
-                    if (getY() - top < 4.0) {
-                        landed = true;
-                    }
-                    break;
-                }
-            }
-            if (!landed) return true;
+        return hasLethalOrDeepDropAhead(x, z, false);
+    }
+
+    public boolean hasLethalOrDeepDropAhead(double x, double z, boolean allowSneakOverhang) {
+        if (allowSneakOverhang) {
+            return !hasSafeFootprint(x, z, true);
         }
-        return false;
+        return AutonomousInputState.hasLethalOrDeepDropAhead(
+            liveFootprintSampler(), x, getY(), z, getBbWidth() * 0.5 - 0.01
+        );
     }
 
     private boolean isCellPassableAndSafe(BlockPos p) {
@@ -1049,21 +1242,14 @@ public final class CompanionPlayer extends ServerPlayer {
         double inertiaZ,
         double vx,
         double vz,
-        boolean activeInput
+        boolean activeInput,
+        boolean sneaking
     ) {
-        double[] scales = {0.5, 1.0, 1.5};
-        for (double scale : scales) {
-            double px = getX() + (inertiaX + vx) * scale;
-            double pz = getZ() + (inertiaZ + vz) * scale;
-            if (activeInput) {
-                if (hasLethalOrDeepDropAhead(px, pz)) {
-                    return false;
-                }
-            } else if (!hasSafeFootprint(px, pz)) {
-                return false;
-            }
-        }
-        return true;
+        return AutonomousInputState.isProjectedMotionSafe(
+            liveFootprintSampler(),
+            getX(), getY(), getZ(), getBbWidth() * 0.5 - 0.01,
+            inertiaX, inertiaZ, vx, vz, activeInput, sneaking
+        );
     }
 
     private boolean hasLiveVerifiedJumpArc(double vx, double vz) {
@@ -1154,7 +1340,17 @@ public final class CompanionPlayer extends ServerPlayer {
                 jumpCancelled = true;
             }
         }
-        boolean combinedSafe = !evalEdge || isProjectedMotionSafe(inertia.x, inertia.z, vx, vz, inputState.hasMovementInput);
+        boolean effectiveWantsSneak = inputState.heldSneak || (inputState.hasMovementInput && inputState.wantsSneak);
+        boolean combinedSafe = !evalEdge || isProjectedMotionSafe(
+            inertia.x, inertia.z, vx, vz, inputState.hasMovementInput, effectiveWantsSneak
+        );
+        // A positive vertical impulse bypasses vanilla's ground sneak clamp. Suppressing
+        // a verified inward input here would leave the entire outward knockback intact.
+        if (!combinedSafe && inertia.y > 0 && !jumpAllowed && inputState.hasMovementInput
+                && AutonomousInputState.countersImpulse(inertia.x, inertia.z, vx, vz)
+                && isProjectedMotionSafe(0, 0, vx, vz, true, false)) {
+            combinedSafe = true;
+        }
         boolean safeFootprint = !evalEdge || inputState.hasMovementInput || combinedSafe;
         boolean lethalOrDeep = evalEdge && inputState.hasMovementInput && !jumpAllowed && !combinedSafe;
         boolean edgeBrake = AutonomousInputState.shouldApplyEdgeBrake(
@@ -1164,9 +1360,9 @@ public final class CompanionPlayer extends ServerPlayer {
         ) || jumpCancelled;
         if (evalEdge && inputState.hasMovementInput && !jumpAllowed && !combinedSafe) {
             boolean xOnlySafe = Math.abs(vx) > 0.003
-                && isProjectedMotionSafe(inertia.x, inertia.z, vx, 0.0, true);
+                && isProjectedMotionSafe(inertia.x, inertia.z, vx, 0.0, true, effectiveWantsSneak);
             boolean zOnlySafe = Math.abs(vz) > 0.003
-                && isProjectedMotionSafe(inertia.x, inertia.z, 0.0, vz, true);
+                && isProjectedMotionSafe(inertia.x, inertia.z, 0.0, vz, true, effectiveWantsSneak);
             double[] clamped = AutonomousInputState.clampHazardousHorizontalMotion(vx, vz, false, xOnlySafe, zOnlySafe);
             vx = clamped[0];
             vz = clamped[1];
@@ -1176,7 +1372,9 @@ public final class CompanionPlayer extends ServerPlayer {
 
         boolean usingItem = this.isUsingItem();
         int foodLevel = this.getFoodData().getFoodLevel();
-        boolean canSprint = AutonomousInputState.canSprintNow(inputState.wantsSprinting, usingItem, foodLevel);
+        boolean canSprint = AutonomousInputState.canSprintNow(
+            inputState.wantsSprinting && !inputState.heldSneak, usingItem, foodLevel
+        );
         float moveScale = AutonomousInputState.itemUseMoveScale(usingItem, this.isPassenger());
 
         this.yya = 0.0F;
@@ -1186,11 +1384,11 @@ public final class CompanionPlayer extends ServerPlayer {
             double cos = Math.cos(yawRad);
             double forward = -vx * sin + vz * cos;
             double left = vx * cos + vz * sin;
-            boolean slowSneak = (inputState.wantsSneak || edgeBrake) && !onLadder && !inWater;
+            boolean slowSneak = (effectiveWantsSneak || edgeBrake) && !onLadder && !inWater;
             float mag;
             if (slowSneak) {
                 float scaled = (float) (horiz / 0.18);
-                mag = (inputState.wantsSneak && !edgeBrake && horiz <= 0.12)
+                mag = (effectiveWantsSneak && !edgeBrake && horiz <= 0.12)
                     ? Math.min(1.0F, scaled)
                     : Math.min(0.3F, scaled);
             } else {
@@ -1224,7 +1422,7 @@ public final class CompanionPlayer extends ServerPlayer {
                 this.setJumping(false);
             }
         } else if (inWater) {
-            boolean sneakActive = inputState.hasMovementInput && inputState.wantsSneak;
+            boolean sneakActive = effectiveWantsSneak;
             boolean swimUpActive = inputState.wantsSwimUp || (inputState.hasMovementInput && inputState.wantsJump);
             this.setShiftKeyDown(sneakActive);
             this.setJumping(swimUpActive);
@@ -1241,9 +1439,12 @@ public final class CompanionPlayer extends ServerPlayer {
                 this.setSwimming(false);
             }
         } else {
-            boolean sneakActive = edgeBrake || (inputState.hasMovementInput && inputState.wantsSneak);
+            boolean sneakActive = AutonomousInputState.shouldKeepShiftKeyDown(
+                inputState.heldSneak, edgeBrake, inputState.hasMovementInput, inputState.wantsSneak
+            );
             this.setShiftKeyDown(sneakActive);
-            this.setJumping(jumpAllowed && !sneakActive);
+            // A ground jump has already passed the landing/arc guard. Shift is independent input.
+            this.setJumping(jumpAllowed);
             this.setSprinting(inputState.hasMovementInput && canSprint && !sneakActive && this.zza > 0.1F);
         }
     }

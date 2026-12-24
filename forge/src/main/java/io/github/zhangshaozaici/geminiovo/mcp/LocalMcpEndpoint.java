@@ -26,12 +26,14 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * In-process local MCP Streamable HTTP (2025-11-25) endpoint.
@@ -56,9 +58,23 @@ public final class LocalMcpEndpoint {
         "get_events"
     );
 
+    public static final Set<String> OBSERVER_CLIENT_NAMES = Set.of(
+        "geminiovo-telemetry-recorder"
+    );
+
+    public static boolean isObserverClientName(String clientName) {
+        if (clientName == null || clientName.isBlank()) {
+            return false;
+        }
+        return OBSERVER_CLIENT_NAMES.contains(clientName.trim().toLowerCase(Locale.ROOT));
+    }
+
     public interface ToolDispatcher {
         List<Map<String, Object>> listToolDefinitions();
         Map<String, Object> callTool(String toolName, JsonObject args);
+        default Map<String, Object> callTool(String toolName, JsonObject args, boolean observerSession) {
+            return callTool(toolName, args);
+        }
     }
 
     private final ToolDispatcher toolDispatcher;
@@ -72,6 +88,9 @@ public final class LocalMcpEndpoint {
     private int boundPort = -1;
 
     private final Set<String> activeSessions = ConcurrentHashMap.newKeySet();
+    private final Set<String> observerSessions = ConcurrentHashMap.newKeySet();
+    private final AtomicLong observerToolCalls = new AtomicLong(0);
+    private final AtomicLong controllerToolCalls = new AtomicLong(0);
     private volatile String writableControllerSessionId = null;
 
     public LocalMcpEndpoint(
@@ -100,6 +119,7 @@ public final class LocalMcpEndpoint {
         }
         this.token = newToken;
         activeSessions.clear();
+        observerSessions.clear();
         writableControllerSessionId = null;
         return newToken;
     }
@@ -141,7 +161,20 @@ public final class LocalMcpEndpoint {
             executor = null;
         }
         activeSessions.clear();
+        observerSessions.clear();
         writableControllerSessionId = null;
+    }
+
+    public boolean isObserverSession(String sessionId) {
+        return sessionId != null && observerSessions.contains(sessionId);
+    }
+
+    public long getObserverToolCalls() {
+        return observerToolCalls.get();
+    }
+
+    public long getControllerToolCalls() {
+        return controllerToolCalls.get();
     }
 
     public int getPort() {
@@ -203,6 +236,7 @@ public final class LocalMcpEndpoint {
                 String sid = ex.getRequestHeaders().getFirst("MCP-Session-Id");
                 if (sid != null) {
                     activeSessions.remove(sid);
+                    observerSessions.remove(sid);
                     synchronized (this) {
                         if (sid.equals(writableControllerSessionId)) {
                             writableControllerSessionId = null;
@@ -244,7 +278,7 @@ public final class LocalMcpEndpoint {
             }
 
             switch (rpcMethod) {
-                case "initialize" -> handleInitialize(ex, idEl);
+                case "initialize" -> handleInitialize(ex, idEl, params);
                 case "tools/list" -> {
                     Map<String, Object> result = Map.of("tools", toolDispatcher.listToolDefinitions());
                     sendJson(ex, 200, jsonRpcResult(idEl, result));
@@ -258,9 +292,17 @@ public final class LocalMcpEndpoint {
         }
     }
 
-    private void handleInitialize(HttpExchange ex, JsonElement idEl) throws IOException {
+    private void handleInitialize(HttpExchange ex, JsonElement idEl, JsonObject params) throws IOException {
         String sessionId = UUID.randomUUID().toString();
         activeSessions.add(sessionId);
+        if (params != null && params.has("clientInfo") && params.get("clientInfo").isJsonObject()) {
+            JsonObject clientInfo = params.getAsJsonObject("clientInfo");
+            String clientName = clientInfo.has("name") && !clientInfo.get("name").isJsonNull()
+                ? clientInfo.get("name").getAsString() : null;
+            if (isObserverClientName(clientName)) {
+                observerSessions.add(sessionId);
+            }
+        }
         ex.getResponseHeaders().set("MCP-Session-Id", sessionId);
 
         Map<String, Object> result = new LinkedHashMap<>();
@@ -268,9 +310,9 @@ public final class LocalMcpEndpoint {
         result.put("capabilities", Map.of("tools", Map.of("listChanged", false)));
         result.put("serverInfo", Map.of("name", "geminiovo-forge", "version", modVersion));
         result.put("instructions", "Join with companion_join, then companion_status. Batch authorized steps with plan_submit "
-            + "(request_id, budget, wait_s, after). Read events and brief_state.job, including delivery. "
+            + "(request_id, budget, wait_s=15, after, compact=true). Read events and brief_state.job, including delivery. "
             + "While idle use get_events(wait_mode=attention, summary=true, brief_state=true). "
-            + "Use observe(scope=actions, query=<type>) for parameters. Stop immediately on owner request.");
+            + "Observe with want_delta=true then reuse snapshot_id as base_id. Query actions only for unknown parameters. Stop immediately on owner request.");
         sendJson(ex, 200, jsonRpcResult(idEl, result));
     }
 
@@ -281,9 +323,18 @@ public final class LocalMcpEndpoint {
             ? params.getAsJsonObject("arguments") : new JsonObject();
 
         String sessionId = ex.getRequestHeaders().getFirst("MCP-Session-Id");
+        boolean observerSession = sessionId != null && observerSessions.contains(sessionId);
         boolean writable = !"stop".equals(toolName) && isWritableToolCall(toolName, args);
         if (sessionId != null && !activeSessions.contains(sessionId) && !"stop".equals(toolName)) {
             sendJson(ex, 404, jsonRpcError(idEl, -32001, "Session expired, initialize again", "SESSION_EXPIRED"));
+            return;
+        }
+        if (observerSession && ("stop".equals(toolName) || writable)) {
+            Map<String, Object> forbidden = new LinkedHashMap<>();
+            forbidden.put("ok", false);
+            forbidden.put("error_code", "OBSERVER_READ_ONLY");
+            forbidden.put("message", "Read-only observer session cannot invoke mutating or stop tools");
+            sendJson(ex, 403, jsonRpcToolResult(idEl, forbidden, true));
             return;
         }
 
@@ -309,9 +360,16 @@ public final class LocalMcpEndpoint {
             }
         }
 
-        Map<String, Object> payload = toolDispatcher.callTool(toolName, args);
+        if (observerSession) {
+            observerToolCalls.incrementAndGet();
+        } else {
+            controllerToolCalls.incrementAndGet();
+        }
+        Map<String, Object> payload = toolDispatcher.callTool(toolName, args, observerSession);
         boolean isErr = Boolean.FALSE.equals(payload.get("ok"));
-        sendJson(ex, 200, jsonRpcToolResult(idEl, payload, isErr));
+        boolean compact = args.has("compact") && args.get("compact").isJsonPrimitive()
+            && args.getAsJsonPrimitive("compact").isBoolean() && args.get("compact").getAsBoolean();
+        sendJson(ex, 200, jsonRpcToolResult(idEl, payload, isErr, compact));
     }
 
     private boolean isWritableToolCall(String toolName, JsonObject args) {
@@ -442,8 +500,14 @@ public final class LocalMcpEndpoint {
     }
 
     private static Map<String, Object> jsonRpcToolResult(JsonElement idEl, Map<String, Object> payload, boolean isError) {
+        return jsonRpcToolResult(idEl, payload, isError, false);
+    }
+
+    private static Map<String, Object> jsonRpcToolResult(
+        JsonElement idEl, Map<String, Object> payload, boolean isError, boolean compact
+    ) {
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("structuredContent", payload);
+        if (!compact) result.put("structuredContent", payload);
         result.put("content", List.of(Map.of("type", "text", "text", GSON.toJson(payload))));
         result.put("isError", isError);
         return jsonRpcResult(idEl, result);
