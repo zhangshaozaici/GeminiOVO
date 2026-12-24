@@ -87,7 +87,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
-import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /**
@@ -225,8 +224,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     @Nullable private volatile CompanionSkinCodec.SkinPayload currentSkin;
 
     @Nullable private volatile BiConsumer<CompanionPlayer, ServerPlayer> idleLookListener = null;
-    @Nullable private volatile Consumer<ActionExecutor.SpeakEvent> speakListener = null;
-    @Nullable private volatile Runnable stopSpeechCallback = null;
 
     public ServerRuntime(MinecraftServer server) {
         this.server = server;
@@ -274,36 +271,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         );
         this.companionLifecycle.setSkinSyncCallback(this::broadcastCurrentSkin);
         this.setIdleLookListener((companion, owner) -> companion.tickIdleLook(owner));
-        this.setSpeakListener(ev ->
-            GeminiNetwork.broadcastSpeak(server, ev.text(), ev.emotion(), ev.intensity(), serverTickCount));
-        this.setStopSpeechCallback(() ->
-            GeminiNetwork.broadcastTtsControl(server, "stop", null, null));
         this.stateLoaded = true;
         publishStatusSnapshot();
     }
 
     public void setIdleLookListener(@Nullable BiConsumer<CompanionPlayer, ServerPlayer> listener) {
         this.idleLookListener = listener;
-    }
-
-    public void setSpeakListener(@Nullable Consumer<ActionExecutor.SpeakEvent> listener) {
-        this.speakListener = listener;
-        this.actionExecutor.setSpeakListener(listener);
-    }
-
-    public void setStopSpeechCallback(@Nullable Runnable callback) {
-        this.stopSpeechCallback = callback;
-    }
-
-    private void invokeStopSpeechCallback() {
-        Runnable cb = this.stopSpeechCallback;
-        if (cb != null) {
-            try {
-                cb.run();
-            } catch (Exception e) {
-                LOGGER.warn("stopSpeechCallback failed", e);
-            }
-        }
     }
 
     public record PersistenceMetrics(
@@ -814,7 +787,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
         // Cancel active inputs before forwarding the bound owner’s stop message to the controller.
         if (trustedOwner && isOwnerStopPhrase(text)) {
-            invokeStopSpeechCallback();
             CompanionPlayer comp = companionLifecycle.getCompanion();
             actionControl.triggerStop("owner_chat_stop", serverTickCount, comp);
             if (comp != null && !comp.isRemoved()) {
@@ -1153,12 +1125,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "job_id", Map.of("type", "string", "description", "Optional job_id scope for attention-mode waits."),
                     "continuation", Map.of("type", "boolean", "description", "Internal bridge marker for a paired split plan_submit wait continuation.")
                 ), List.of()),
-            toolDef("say", "Send a natural in-game chat message as the companion (with optional TTS emotion/intensity).",
+            toolDef("say", "Send a natural in-game chat message as the companion.",
                 Map.of(
                     "text", Map.of("type", "string"),
-                    "reply_to", Map.of("type", "integer"),
-                    "emotion", Map.of("type", "string"),
-                    "intensity", Map.of("type", "number")
+                    "reply_to", Map.of("type", "integer")
                 ), List.of("text")),
             toolDef("protection", "List or update private chests and protected zones (double chests enforced symmetrically).",
                 Map.of(
@@ -2581,7 +2551,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private Map<String, Object> handleStop(JsonObject args) {
-        invokeStopSpeechCallback();
         String reason = args.has("reason") && !args.get("reason").isJsonNull() ? args.get("reason").getAsString() : "mcp_stop";
         CompanionPlayer comp = companionLifecycle.getCompanion();
         ActionControl.StopOutcome res = actionControl.triggerStop(reason, serverTickCount, comp);
@@ -2818,22 +2787,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
         String text = args.get("text").getAsString();
         String name = companionLifecycle.getCompanionName();
-        String emotion = optString(args, "emotion");
-        boolean hasIntensity = args.has("intensity") && !args.get("intensity").isJsonNull();
-        Double rawIntensity = hasIntensity ? args.get("intensity").getAsDouble() : null;
-        double intensity = (rawIntensity != null && Double.isFinite(rawIntensity))
-            ? Math.max(0.0, Math.min(1.0, rawIntensity)) : 1.0;
-        ActionExecutor.emitCompanionSay(server, name, text, emotion, rawIntensity, this.speakListener);
+        ActionExecutor.emitCompanionSay(server, name, text);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("sent_at_tick", serverTickCount);
         out.put("text", text);
-        if (emotion != null) {
-            out.put("emotion", emotion);
-        }
-        if (args.has("intensity") && !args.get("intensity").isJsonNull()) {
-            out.put("intensity", intensity);
-        }
         if (args.has("reply_to") && !args.get("reply_to").isJsonNull()) {
             out.put("reply_to", args.get("reply_to").getAsLong());
         }
@@ -3209,13 +3167,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Boolean allowPlace = optBoolPair(o, "allow_place", "allowPlace");
             Map<String, Object> rawExtras = new LinkedHashMap<>();
             BlockAim.parse(o, type, face, rawExtras);
-            String emotion = optString(o, "emotion");
-            if (emotion != null && !emotion.isBlank()) {
-                rawExtras.put("emotion", emotion.trim());
-            }
-            if (o.has("intensity") && !o.get("intensity").isJsonNull() && o.get("intensity").isJsonPrimitive() && o.get("intensity").getAsJsonPrimitive().isNumber()) {
-                rawExtras.put("intensity", o.get("intensity").getAsDouble());
-            }
             String slot = optString(o, "slot");
             if (slot != null && !slot.isBlank()) {
                 rawExtras.put("slot", slot.trim().toLowerCase(Locale.ROOT));

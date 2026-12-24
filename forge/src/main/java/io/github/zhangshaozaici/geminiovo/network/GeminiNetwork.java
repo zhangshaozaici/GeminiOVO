@@ -21,28 +21,21 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 
 /**
- * Common Forge network channel for S2C companion skin sync, speech, and TTS control packets.
+ * Common Forge network channel for S2C companion skin sync.
  * Must stay free of net.minecraft.client.* imports; client hooks attach via registerClientHandlers.
  */
 public final class GeminiNetwork {
     private static final String PROTOCOL_VERSION = "1";
     private static final int MAX_MODEL_LENGTH = 16;
-    private static final int MAX_SPEAK_TEXT_LENGTH = 2048;
-    private static final int MAX_EMOTION_LENGTH = 64;
-    private static final int MAX_CONTROL_ACTION_LENGTH = 64;
-    private static final int MAX_CONTROL_ARG_LENGTH = 1024;
 
     private static final AtomicBoolean REGISTERED = new AtomicBoolean(false);
     private static volatile SimpleChannel channel;
     @Nullable
     private static volatile ClientHandlers clientHandlers;
 
+    @FunctionalInterface
     public interface ClientHandlers {
         void onSkinSync(UUID companionUuid, String skinModel, int revision, byte[] pngBytes);
-
-        void onSpeak(String text, @Nullable String emotion, @Nullable Double intensity, long tick);
-
-        void onTtsControl(String action, @Nullable String arg1, @Nullable String arg2);
     }
 
     private GeminiNetwork() {}
@@ -63,22 +56,6 @@ public final class GeminiNetwork {
             SkinSyncPacket::encode,
             SkinSyncPacket::decode,
             SkinSyncPacket::handle,
-            Optional.of(NetworkDirection.PLAY_TO_CLIENT)
-        );
-        ch.registerMessage(
-            1,
-            SpeakPacket.class,
-            SpeakPacket::encode,
-            SpeakPacket::decode,
-            SpeakPacket::handle,
-            Optional.of(NetworkDirection.PLAY_TO_CLIENT)
-        );
-        ch.registerMessage(
-            2,
-            TtsControlPacket.class,
-            TtsControlPacket::encode,
-            TtsControlPacket::decode,
-            TtsControlPacket::handle,
             Optional.of(NetworkDirection.PLAY_TO_CLIENT)
         );
         channel = ch;
@@ -106,44 +83,6 @@ public final class GeminiNetwork {
         byte[] pngBytes
     ) {
         broadcast(server, new SkinSyncPacket(companionUuid, skinModel, revision, pngBytes));
-    }
-
-    public static void sendSpeakTo(
-        ServerPlayer target,
-        String text,
-        @Nullable String emotion,
-        @Nullable Double intensity,
-        long tick
-    ) {
-        sendTo(target, new SpeakPacket(text, emotion, intensity, tick));
-    }
-
-    public static void broadcastSpeak(
-        MinecraftServer server,
-        String text,
-        @Nullable String emotion,
-        @Nullable Double intensity,
-        long tick
-    ) {
-        broadcast(server, new SpeakPacket(text, emotion, intensity, tick));
-    }
-
-    public static void sendTtsControlTo(
-        ServerPlayer target,
-        String action,
-        @Nullable String arg1,
-        @Nullable String arg2
-    ) {
-        sendTo(target, new TtsControlPacket(action, arg1, arg2));
-    }
-
-    public static void broadcastTtsControl(
-        MinecraftServer server,
-        String action,
-        @Nullable String arg1,
-        @Nullable String arg2
-    ) {
-        broadcast(server, new TtsControlPacket(action, arg1, arg2));
     }
 
     private static boolean isModdedClient(SimpleChannel ch, @Nullable ServerPlayer player) {
@@ -196,18 +135,6 @@ public final class GeminiNetwork {
         return value.substring(0, end);
     }
 
-    private static void writeNullableUtf(FriendlyByteBuf buf, @Nullable String value, int maxLength) {
-        buf.writeBoolean(value != null);
-        if (value != null) {
-            buf.writeUtf(cap(value, maxLength), maxLength);
-        }
-    }
-
-    @Nullable
-    private static String readNullableUtf(FriendlyByteBuf buf, int maxLength) {
-        return buf.readBoolean() ? buf.readUtf(maxLength) : null;
-    }
-
     public record SkinSyncPacket(UUID companionUuid, String skinModel, int revision, byte[] pngBytes) {
         static void encode(SkinSyncPacket packet, FriendlyByteBuf buf) {
             byte[] bytes = packet.pngBytes == null ? new byte[0] : packet.pngBytes;
@@ -232,52 +159,6 @@ public final class GeminiNetwork {
 
         static void handle(SkinSyncPacket packet, Supplier<NetworkEvent.Context> ctxSupplier) {
             dispatch(ctxSupplier, h -> h.onSkinSync(packet.companionUuid, packet.skinModel, packet.revision, packet.pngBytes));
-        }
-    }
-
-    public record SpeakPacket(String text, @Nullable String emotion, @Nullable Double intensity, long tick) {
-        static void encode(SpeakPacket packet, FriendlyByteBuf buf) {
-            buf.writeUtf(cap(packet.text == null ? "" : packet.text, MAX_SPEAK_TEXT_LENGTH), MAX_SPEAK_TEXT_LENGTH);
-            writeNullableUtf(buf, packet.emotion, MAX_EMOTION_LENGTH);
-            buf.writeBoolean(packet.intensity != null);
-            if (packet.intensity != null) {
-                buf.writeDouble(packet.intensity);
-            }
-            buf.writeLong(packet.tick);
-        }
-
-        static SpeakPacket decode(FriendlyByteBuf buf) {
-            String text = buf.readUtf(MAX_SPEAK_TEXT_LENGTH);
-            String emotion = readNullableUtf(buf, MAX_EMOTION_LENGTH);
-            Double intensity = buf.readBoolean() ? buf.readDouble() : null;
-            long tick = buf.readLong();
-            return new SpeakPacket(text, emotion, intensity, tick);
-        }
-
-        static void handle(SpeakPacket packet, Supplier<NetworkEvent.Context> ctxSupplier) {
-            dispatch(ctxSupplier, h -> h.onSpeak(packet.text, packet.emotion, packet.intensity, packet.tick));
-        }
-    }
-
-    public record TtsControlPacket(String action, @Nullable String arg1, @Nullable String arg2) {
-        static void encode(TtsControlPacket packet, FriendlyByteBuf buf) {
-            buf.writeUtf(
-                cap(packet.action == null ? "" : packet.action, MAX_CONTROL_ACTION_LENGTH),
-                MAX_CONTROL_ACTION_LENGTH
-            );
-            writeNullableUtf(buf, packet.arg1, MAX_CONTROL_ARG_LENGTH);
-            writeNullableUtf(buf, packet.arg2, MAX_CONTROL_ARG_LENGTH);
-        }
-
-        static TtsControlPacket decode(FriendlyByteBuf buf) {
-            String action = buf.readUtf(MAX_CONTROL_ACTION_LENGTH);
-            String arg1 = readNullableUtf(buf, MAX_CONTROL_ARG_LENGTH);
-            String arg2 = readNullableUtf(buf, MAX_CONTROL_ARG_LENGTH);
-            return new TtsControlPacket(action, arg1, arg2);
-        }
-
-        static void handle(TtsControlPacket packet, Supplier<NetworkEvent.Context> ctxSupplier) {
-            dispatch(ctxSupplier, h -> h.onTtsControl(packet.action, packet.arg1, packet.arg2));
         }
     }
 }

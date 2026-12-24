@@ -61,10 +61,6 @@ public final class HomePaths {
         return homeDir.resolve("skin.model");
     }
 
-    public Path ttsConfigFile() {
-        return homeDir.resolve("tts.json");
-    }
-
     public Path logsDir() {
         return homeDir.resolve("logs");
     }

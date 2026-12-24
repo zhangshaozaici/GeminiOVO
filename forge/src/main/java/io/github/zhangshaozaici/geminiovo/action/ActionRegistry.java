@@ -345,8 +345,8 @@ public final class ActionRegistry {
             Map.of("id", "d1", "type", "drop_item", "item_id", "minecraft:cobblestone", "count", 1)));
         md.put("deliver_to_owner", new ActionMetadata(List.of("item_id|item_tag"), List.of("allow_place"), Map.of("count", 1), List.of(),
             Map.of("id", "dl1", "type", "deliver_to_owner", "item_id", "minecraft:oak_log", "count", 1)));
-        md.put("say", new ActionMetadata(List.of("text"), List.of("reply_to", "emotion", "intensity"),
-            Map.of("intensity", 1.0), List.of(), Map.of("id", "s1", "type", "say", "text", "done")));
+        md.put("say", new ActionMetadata(List.of("text"), List.of("reply_to"),
+            Map.of(), List.of(), Map.of("id", "s1", "type", "say", "text", "done")));
         md.put("wait", new ActionMetadata(List.of(),
             List.of("ticks", "wake_on", "max_wait_ticks", "range", "pos", "radius", "block_ids", "entity_type", "entity_uuid", "item_id", "item_tag", "dimension_id"),
             Map.of("ticks", 1), List.of(), Map.of("id", "w1", "type", "wait", "ticks", 10)));

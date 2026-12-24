@@ -1,12 +1,10 @@
 package io.github.zhangshaozaici.geminiovo.runtime;
 
 import com.mojang.brigadier.CommandDispatcher;
-import com.mojang.brigadier.arguments.FloatArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionSkinCodec;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.network.GeminiNetwork;
-import io.github.zhangshaozaici.geminiovo.tts.TtsConfig;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.arguments.coordinates.BlockPosArgument;
@@ -18,7 +16,6 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.UnaryOperator;
 
 /**
  * In-game commands for real singleplayer / LAN human players:
@@ -30,7 +27,6 @@ import java.util.function.UnaryOperator;
  * - /geminiovo private <x y z>  : mark chest (and double-chest partner) private
  * - /geminiovo unprivate <x y z>: remove private mark from chest
  * - /geminiovo skin ...         : inspect, reload, reset, or set companion skin PNG
- * - /geminiovo tts ...          : inspect, configure, test, stop, or restart client TTS
  */
 public final class GeminiCommands {
     public interface SkinHandler {
@@ -144,7 +140,6 @@ public final class GeminiCommands {
                         return 0;
                     }
                     rt.onCommandStateChanged(true);
-                    GeminiNetwork.broadcastTtsControl(player.getServer(), "stop", null, null);
                     ctx.getSource().sendSuccess(() -> Component.literal("[GeminiOVO] Current and queued actions cancelled"), false);
                     return 1;
                 }))
@@ -234,77 +229,6 @@ public final class GeminiCommands {
                                     StringArgumentType.getString(ctx, "model")
                                 );
                             })))))
-            .then(Commands.literal("tts")
-                .then(Commands.literal("status")
-                    .executes(ctx -> {
-                        ServerPlayer player = ctx.getSource().getPlayerOrException();
-                        ServerRuntime rt = GeminiOVO.getRuntime();
-                        if (rt == null) {
-                            ctx.getSource().sendFailure(Component.literal("[GeminiOVO] Runtime not active"));
-                            return 0;
-                        }
-                        GeminiNetwork.sendTtsControlTo(player, "status", null, null);
-                        TtsConfig cfg = TtsConfig.loadOrCreate(rt.getHomePaths().ttsConfigFile());
-                        String msg = "[GeminiOVO] TTS config: " + formatTts(cfg);
-                        ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
-                        return 1;
-                    }))
-                .then(Commands.literal("on")
-                    .executes(ctx -> {
-                        ServerPlayer player = ctx.getSource().getPlayerOrException();
-                        return updateTtsConfig(ctx.getSource(), player, cfg -> cfg.withEnabled(true), "TTS enabled");
-                    }))
-                .then(Commands.literal("off")
-                    .executes(ctx -> {
-                        ServerPlayer player = ctx.getSource().getPlayerOrException();
-                        return updateTtsConfig(ctx.getSource(), player, cfg -> cfg.withEnabled(false), "TTS disabled");
-                    }))
-                .then(Commands.literal("voice")
-                    .then(Commands.argument("id", StringArgumentType.word())
-                        .executes(ctx -> {
-                            ServerPlayer player = ctx.getSource().getPlayerOrException();
-                            String id = StringArgumentType.getString(ctx, "id");
-                            return updateTtsConfig(ctx.getSource(), player, cfg -> cfg.withVoiceProfile(id), "TTS voice=" + id);
-                        })))
-                .then(Commands.literal("volume")
-                    .then(Commands.argument("val", FloatArgumentType.floatArg(0.0f, 1.5f))
-                        .executes(ctx -> {
-                            ServerPlayer player = ctx.getSource().getPlayerOrException();
-                            float val = FloatArgumentType.getFloat(ctx, "val");
-                            return updateTtsConfig(ctx.getSource(), player, cfg -> cfg.withVolume(val), "TTS volume=" + val);
-                        })))
-                .then(Commands.literal("test")
-                    .then(Commands.argument("text", StringArgumentType.greedyString())
-                        .executes(ctx -> {
-                            ServerPlayer player = ctx.getSource().getPlayerOrException();
-                            ServerRuntime rt = GeminiOVO.getRuntime();
-                            if (rt == null) {
-                                ctx.getSource().sendFailure(Component.literal("[GeminiOVO] Runtime not active"));
-                                return 0;
-                            }
-                            String text = StringArgumentType.getString(ctx, "text");
-                            GeminiNetwork.sendSpeakTo(player, text, null, null, rt.getServerTickCount());
-                            ctx.getSource().sendSuccess(() -> Component.literal("[GeminiOVO] Sent TTS test"), false);
-                            return 1;
-                        })))
-                .then(Commands.literal("stop")
-                    .executes(ctx -> {
-                        ServerPlayer player = ctx.getSource().getPlayerOrException();
-                        ServerRuntime rt = requireManager(ctx.getSource(), player, "control TTS");
-                        if (rt == null) return 0;
-                        GeminiNetwork.broadcastTtsControl(player.getServer(), "stop", null, null);
-                        ctx.getSource().sendSuccess(() -> Component.literal("[GeminiOVO] TTS stop sent"), false);
-                        return 1;
-                    }))
-                .then(Commands.literal("restart")
-                    .executes(ctx -> {
-                        ServerPlayer player = ctx.getSource().getPlayerOrException();
-                        ServerRuntime rt = requireManager(ctx.getSource(), player, "control TTS");
-                        if (rt == null) return 0;
-                        GeminiNetwork.sendTtsControlTo(player, "restart", null, null);
-                        ctx.getSource().sendSuccess(() -> Component.literal("[GeminiOVO] TTS restart requested"), false);
-                        return 1;
-                    })))
         );
     }
 
@@ -378,38 +302,9 @@ public final class GeminiCommands {
         }
     }
 
-    private static int updateTtsConfig(
-        CommandSourceStack source,
-        ServerPlayer player,
-        UnaryOperator<TtsConfig> updater,
-        String summary
-    ) {
-        ServerRuntime rt = requireManager(source, player, "configure TTS");
-        if (rt == null) return 0;
-        try {
-            Path cfgFile = rt.getHomePaths().ttsConfigFile();
-            TtsConfig updated = updater.apply(TtsConfig.loadOrCreate(cfgFile));
-            TtsConfig.save(cfgFile, updated);
-            GeminiNetwork.broadcastTtsControl(player.getServer(), "reload", null, null);
-            source.sendSuccess(() -> Component.literal("[GeminiOVO] " + summary + " | " + formatTts(updated)), false);
-            return 1;
-        } catch (IOException e) {
-            source.sendFailure(Component.literal("[GeminiOVO] TTS config save failed: " + e.getMessage()));
-            return 0;
-        }
-    }
-
     private static String formatSkin(CompanionSkinCodec.SkinPayload skin) {
         return "source=" + (skin.custom() ? "custom" : "built-in")
             + " | model=" + skin.modelName()
             + " | label=" + skin.sourceLabel();
-    }
-
-    private static String formatTts(TtsConfig cfg) {
-        return "enabled=" + cfg.enabled()
-            + " | voice=" + cfg.voiceProfile()
-            + " | volume=" + cfg.volume()
-            + " | autoStart=" + cfg.autoStart()
-            + " | baseUrl=" + cfg.baseUrl();
     }
 }

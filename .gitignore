@@ -1,7 +1,6 @@
 .DS_Store
 *.log
-/logs/telemetry/
-/logs/*.log.gz
+/logs/
 .env
 .env.local
 *.key
@@ -11,4 +10,14 @@
 /runtime-endpoint.json
 /mcp-token
 *.bak
-.agents/plugins/
+
+# Local workspace and private extensions
+.agents/
+.cursor/
+/.local/
+/docs/
+AGENT.md
+AGENTS.md
+/plugin/skills/play-minecraft/references/
+tts/
+tts.json

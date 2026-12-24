@@ -1,7 +1,7 @@
 {
   "name": "gemini-ovo",
   "displayName": "GeminiOVO Forge Companion",
-  "description": "Drive the persistent GeminiOVO Forge 1.20.1 survival companion via its local Streamable HTTP MCP endpoint (127.0.0.1:38472), with optional client-side skin sync and AnifLive-TTS.",
+  "description": "Drive the persistent GeminiOVO Forge 1.20.1 survival companion via its local Streamable HTTP MCP endpoint (127.0.0.1:38472), with optional client-side skin sync.",
   "suggestedPrompts": [
     "连接我的 Minecraft 1.20.1 存档，让伙伴进服并打个招呼",
     "先观察周围资源和背包，再一次性规划砍树、做工作台和木镐",
