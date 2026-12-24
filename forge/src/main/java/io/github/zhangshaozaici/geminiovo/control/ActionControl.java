@@ -30,11 +30,13 @@ import io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import io.github.zhangshaozaici.geminiovo.protection.OwnerRegistry;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.level.entity.EntityTypeTest;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.AABB;
@@ -1078,8 +1080,8 @@ public final class ActionControl {
         return remainingBreakBudgetForActive();
     }
 
-    public synchronized Map<String, Integer> getInventoryCounts(@Nullable CompanionPlayer companion) {
-        return inventorySnapshotCache.getOrBuild(companion).counts();
+    public synchronized InventorySnapshotCache.CachedSnapshot inventorySnapshot(CompanionPlayer companion) {
+        return inventorySnapshotCache.getOrBuild(companion);
     }
 
     private boolean isActiveStepType(String type) {
@@ -1294,6 +1296,11 @@ public final class ActionControl {
     }
 
     public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion) {
+        return submitPrepared(plan, companionPresent, companion, true);
+    }
+
+    public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion,
+                                        boolean currentContext) {
         synchronized (this) {
             String requestId = plan.requestId, payloadHash = plan.signature, normPriority = plan.priority;
             Objective objective = plan.objective;
@@ -1314,6 +1321,11 @@ public final class ActionControl {
                     dup.jobId(), requestId, true, dup.lastPlanRev(), dup.lastStatus());
             }
 
+            if (!currentContext) {
+                return new SubmitOutcome(false, "STALE_SCENE",
+                    "Idle context changed. Read new events and choose from current facts.",
+                    null, requestId, false, 0, null);
+            }
             if (!companionPresent) {
                 return new SubmitOutcome(false, "WORLD_NOT_READY",
                     "Companion must be present and alive",
@@ -1814,6 +1826,7 @@ public final class ActionControl {
             final int maxChainIterations = 16;
             final int maxNonBlockingSteps = PlanEngine.MAX_SAME_TICK_CHAIN_STEPS;
             int nonBlockingStepsIssued = 0;
+            WatchBudget watchBudget = null;
             boolean writeCompletedThisTick = executor.shouldDeferWorldWrite(currentTick);
 
             for (int chainIter = 0; chainIter < maxChainIterations; chainIter++) {
@@ -1850,12 +1863,13 @@ public final class ActionControl {
                 Map<String, Map<String, String>> stepOutputsForTick = entry.confirmedStepOutputs.isEmpty()
                     ? Map.of()
                     : Map.copyOf(entry.confirmedStepOutputs);
-                if (currentPlanStep != null
-                    && "wait".equals(currentPlanStep.type())
-                    && ActionRegistry.isLocalWatchWakeSpec(currentPlanStep.wakeOn())) {
+                String watchType = currentPlanStep == null ? null : PlanEngine.localWatchFor(curState, currentPlanStep);
+                if (watchType != null) {
+                    if (watchBudget == null) watchBudget = new WatchBudget();
                     Map<String, String> localWatchPayload = evaluateLocalWatchForStep(
-                        entry, currentPlanStep, level, companion, currentTick, curState.getStepStarted()
+                        entry, currentPlanStep, watchType, level, companion, currentTick, curState.getStepStarted(), watchBudget
                     );
+                    if (localWatchPayload == null) break; // Exhausted this tick's read budget.
                     Map<String, Map<String, String>> merged = new LinkedHashMap<>(stepOutputsForTick);
                     merged.put(PlanEngine.LOCAL_WATCH_PREFIX + currentPlanStep.id(), localWatchPayload);
                     stepOutputsForTick = Collections.unmodifiableMap(merged);
@@ -2045,13 +2059,28 @@ public final class ActionControl {
         return spec != null && spec.mutatesAnyWrite();
     }
 
+    /** One allowance per server tick, shared by chained conditions and waits. */
+    private final class WatchBudget {
+        int cells = localWatchMaxCellsPerTick;
+        int entities = localWatchMaxEntitiesPerTick;
+
+        boolean canRead(LocalWatchSpec spec) {
+            if (!spec.isBlockWatch()) return entities > 0;
+            int side = 2 * spec.radius() + 1;
+            return cells >= Math.min(localWatchMaxCellsPerTick, side * side * side);
+        }
+    }
+
+    @Nullable
     private Map<String, String> evaluateLocalWatchForStep(
         JobEntry entry,
         PlanStepDto step,
+        String wakeType,
         @Nullable ServerLevel level,
         @Nullable CompanionPlayer companion,
         long currentTick,
-        boolean alreadyStarted
+        boolean alreadyStarted,
+        WatchBudget budget
     ) {
         long startNs = System.nanoTime();
         localWatchStats.totalChecks++;
@@ -2061,13 +2090,12 @@ public final class ActionControl {
                 : (level != null ? createLiveLocalWatchProbe(level, companion) : null);
             if (probe == null) {
                 clearLocalWatch();
-                return fatalUnknownPayload("local_watch_probe_unavailable", step.wakeOn());
+                return fatalUnknownPayload("local_watch_probe_unavailable", wakeType);
             }
             String currentDim = AccessPolicy.normalizeDimension(probe.currentDimension());
             String requestedDim = step.dimensionId() != null && !step.dimensionId().isBlank()
                 ? AccessPolicy.normalizeDimension(step.dimensionId())
                 : currentDim;
-            String wakeType = step.wakeOn().trim().toLowerCase(Locale.ROOT);
             int defaultRadius = ("block_changed".equals(wakeType) || "block_present".equals(wakeType))
                 ? ActionRegistry.DEFAULT_LOCAL_BLOCK_WATCH_RADIUS
                 : ActionRegistry.DEFAULT_LOCAL_ENTITY_WATCH_RADIUS;
@@ -2088,13 +2116,28 @@ public final class ActionControl {
                 return fatalUnknownPayload("dimension_changed: expected " + requestedDim + ", actual " + currentDim, spec.scopeKey());
             }
 
+            if (!budget.canRead(spec)) return null;
+            // Presence guards sample the current decision only. A later loop iteration must re-read,
+            // even if no event fired and the periodic wait recheck interval has not elapsed yet.
+            if (!"wait".equals(step.type())) {
+                clearLocalWatch();
+                if (level != null && !knownConditionTargets(spec)) {
+                    return fatalUnknownPayload("Unknown or unsupported local " + wakeType + " target", spec.scopeKey());
+                }
+                boolean shared = !spec.isBlockWatch() && budget.entities < localWatchMaxEntitiesPerTick;
+                LocalTargetEvalResult sample = runLocalWatchProbe(probe, spec, null, null, null, currentTick, budget);
+                recordLocalWatchScan(sample, false);
+                if (shared && sample.truncated() && sample.status() == WorldObservation.WatchEvalStatus.UNKNOWN) return null;
+                return toLocalWatchPayload(spec, sample.status(), sample);
+            }
+
             long curPolicyVer = probe.policyVersion();
             ActiveLocalWatch watch = activeLocalWatch;
             boolean isNew = watch == null || !watch.matches(entry.jobId, entry.state.getPlanRev(), step.id());
             if (isNew) {
                 watch = new ActiveLocalWatch(entry.jobId, entry.state.getPlanRev(), step.id(), spec, curPolicyVer, currentTick);
                 activeLocalWatch = watch;
-                LocalTargetEvalResult initial = runLocalWatchProbe(probe, spec, null, null, null, currentTick);
+                LocalTargetEvalResult initial = runLocalWatchProbe(probe, spec, null, null, null, currentTick, budget);
                 watch.lastScanTick = currentTick;
                 watch.baselineSnapshot = initial.blockSnapshot();
                 watch.latestSnapshot = initial.blockSnapshot();
@@ -2146,7 +2189,7 @@ public final class ActionControl {
             watch.lastScanTick = currentTick;
 
             WorldObservation.LocalBlockSnapshot prevForScan = watch.latestSnapshot;
-            LocalTargetEvalResult res = runLocalWatchProbe(probe, spec, prevForScan, dirtyChunksArg, dirtyPosArg, currentTick);
+            LocalTargetEvalResult res = runLocalWatchProbe(probe, spec, prevForScan, dirtyChunksArg, dirtyPosArg, currentTick, budget);
             if (res.blockSnapshot() != null) {
                 watch.latestSnapshot = res.blockSnapshot();
             }
@@ -2167,26 +2210,58 @@ public final class ActionControl {
         }
     }
 
+    // Check the current server's registries here, never on the HTTP validation thread.
+    private static boolean knownConditionTargets(LocalWatchSpec spec) {
+        if (spec.isBlockWatch()) {
+            for (String id : spec.blockIds()) {
+                var key = ResourceLocation.tryParse(id);
+                if (key == null || !ForgeRegistries.BLOCKS.containsKey(key)) return false;
+                var block = ForgeRegistries.BLOCKS.getValue(key);
+                if (block == null || block.defaultBlockState().isAir()) return false;
+            }
+        } else if ("entity_present".equals(spec.wakeType())) {
+            if (spec.entityType() != null) {
+                var key = ResourceLocation.tryParse(spec.entityType());
+                if (key == null || !ForgeRegistries.ENTITY_TYPES.containsKey(key)) return false;
+            }
+        } else {
+            if (spec.itemId() != null) {
+                var key = ResourceLocation.tryParse(spec.itemId());
+                if (key == null || !ForgeRegistries.ITEMS.containsKey(key) || "minecraft:air".equals(spec.itemId())) return false;
+            }
+            if (spec.itemTag() != null) {
+                var key = ResourceLocation.tryParse(spec.itemTag().replaceFirst("^(#|tag:)", ""));
+                var tags = ForgeRegistries.ITEMS.tags();
+                if (key == null || tags == null || !tags.isKnownTagName(tags.createTagKey(key))) return false;
+            }
+        }
+        return true;
+    }
+
     private LocalTargetEvalResult runLocalWatchProbe(
         LocalWatchProbe probe,
         LocalWatchSpec spec,
         @Nullable WorldObservation.LocalBlockSnapshot previous,
         @Nullable Set<Long> dirtyChunks,
         @Nullable Set<BlockPosDto> dirtyPositions,
-        long tick
+        long tick,
+        WatchBudget budget
     ) {
-        return switch (spec.wakeType()) {
+        LocalTargetEvalResult result = switch (spec.wakeType()) {
             case "block_changed", "block_present" ->
-                probe.evaluateBlock(spec, previous, dirtyChunks, dirtyPositions, tick, localWatchMaxCellsPerTick);
+                probe.evaluateBlock(spec, previous, dirtyChunks, dirtyPositions, tick, budget.cells);
             case "entity_present" ->
-                probe.evaluateEntity(spec, tick, localWatchMaxEntitiesPerTick);
+                probe.evaluateEntity(spec, tick, budget.entities);
             case "drop_present" ->
-                probe.evaluateDrop(spec, tick, localWatchMaxEntitiesPerTick);
+                probe.evaluateDrop(spec, tick, budget.entities);
             default -> new LocalTargetEvalResult(
                 WorldObservation.WatchEvalStatus.UNKNOWN, null, "unsupported_watch_type",
                 0, false, 0, 0, null, null
             );
         };
+        if (spec.isBlockWatch()) budget.cells -= result.scannedCount();
+        else budget.entities -= result.scannedCount();
+        return result;
     }
 
     private void recordLocalWatchScan(LocalTargetEvalResult res, boolean isPeriodic) {
@@ -2299,11 +2374,12 @@ public final class ActionControl {
                     return new LocalTargetEvalResult(WorldObservation.WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, unloadedChunks, 0, null, null);
                 }
                 AABB box = new AABB(center.x() - r, center.y() - r, center.z() - r, center.x() + r + 1, center.y() + r + 1, center.z() + r + 1);
-                List<Entity> candidates = level.getEntities((Entity) null, box, e -> e.isAlive() && !e.isRemoved());
+                List<Entity> candidates = new ArrayList<>();
+                level.getEntities(EntityTypeTest.forClass(Entity.class), box,
+                    e -> e != companion && e.isAlive() && !e.isRemoved(), candidates, maxEntitiesBudget + 1);
                 int scanned = 0;
                 boolean truncated = false;
                 for (Entity ent : candidates) {
-                    if (companion != null && ent.getUUID().equals(companion.getUUID())) continue;
                     if (scanned >= maxEntitiesBudget) {
                         truncated = true;
                         break;
@@ -2336,7 +2412,9 @@ public final class ActionControl {
                     return new LocalTargetEvalResult(WorldObservation.WatchEvalStatus.UNKNOWN, null, "chunk_unloaded", 0, false, unloadedChunks, 0, null, null);
                 }
                 AABB box = new AABB(center.x() - r, center.y() - r, center.z() - r, center.x() + r + 1, center.y() + r + 1, center.z() + r + 1);
-                List<ItemEntity> candidates = level.getEntitiesOfClass(ItemEntity.class, box, e -> e.isAlive() && !e.isRemoved());
+                List<ItemEntity> candidates = new ArrayList<>();
+                level.getEntities(EntityTypeTest.forClass(ItemEntity.class), box,
+                    e -> e.isAlive() && !e.isRemoved(), candidates, maxEntitiesBudget + 1);
                 String normTag = spec.itemTag() == null ? null : spec.itemTag().trim().toLowerCase(Locale.ROOT)
                     .replaceFirst("^#", "").replaceFirst("^tag:", "");
                 int scanned = 0;

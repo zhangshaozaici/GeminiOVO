@@ -355,13 +355,33 @@ public final class PathSearch {
 
     private PathSearch() {}
 
+    // A partial floor and the cell above it denote the same walk target. Short surfaces
+    // use their own cell, higher surfaces use the passable body cell above them.
+    private static int walkGoalY(TerrainSnapshot terrain, int x, int y, int z) {
+        if (terrain.get(x, y, z) == TerrainSnapshot.CellKind.SOLID) {
+            int height = terrain.surfaceHeightSixteenths(x, y, z);
+            if (height > 0 && height < 16 && terrain.isPassableBody(x, y + 1, z)
+                && terrain.isStandable(x, y + 1, z)) return y + 1;
+        }
+        if (terrain.get(x, y - 1, z) == TerrainSnapshot.CellKind.SLAB_BOTTOM
+            && terrain.isPassableBody(x, y, z) && terrain.isStandable(x, y - 1, z)) return y - 1;
+        return y;
+    }
+
+    private static int startFootCellY(TerrainSnapshot terrain, int x, int y, int z) {
+        if (terrain.isStandable(x, y, z) || terrain.requiresDoorOpen(x, y, z)) return y;
+        if (terrain.isStandable(x, y + 1, z)) return y + 1;
+        if (terrain.isStandable(x, y - 1, z)) return y - 1;
+        if (terrain.isStandable(x, y - 2, z)) return y - 2;
+        return y;
+    }
+
     // Exact walking goals cannot end mid-air. Water and ladder edges can also be entered vertically.
     static boolean canEndWalk(TerrainSnapshot terrain, int x, int y, int z) {
+        y = walkGoalY(terrain, x, y, z);
         var cell = terrain.get(x, y, z);
         return terrain.isStandable(x, y, z) || terrain.requiresDoorOpen(x, y, z)
-            || cell == TerrainSnapshot.CellKind.LADDER || TerrainSnapshot.isWaterKind(cell)
-            || (terrain.get(x, y - 1, z) == TerrainSnapshot.CellKind.SLAB_BOTTOM
-                && terrain.isPassableBody(x, y, z) && terrain.isStandable(x, y - 1, z));
+            || cell == TerrainSnapshot.CellKind.LADDER || TerrainSnapshot.isWaterKind(cell);
     }
 
     public static PathResult findPath(
@@ -393,32 +413,16 @@ public final class PathSearch {
         int nodeCap = Math.max(128, Math.min(maxNodes, 6000));
 
         int tx = target.x();
-        int ty = target.y();
         int tz = target.z();
+        int ty = walkGoalY(terrain, tx, target.y(), tz);
 
-        // Both the partial floor cell and the air cell above it denote the same walkable surface.
-        if (terrain.get(tx, ty - 1, tz) == TerrainSnapshot.CellKind.SLAB_BOTTOM
-            && terrain.isPassableBody(tx, ty, tz) && terrain.isStandable(tx, ty - 1, tz)) {
-            ty--;
-        }
-
-        // Normalize start to nearest standable block vertically if slightly above/below surface
         int sx = start.x();
-        int sy = start.y();
         int sz = start.z();
-        if (!terrain.isStandable(sx, sy, sz) && !terrain.requiresDoorOpen(sx, sy, sz)) {
-            if (terrain.isStandable(sx, sy + 1, sz)) {
-                sy = sy + 1;
-            } else if (terrain.isStandable(sx, sy - 1, sz)) {
-                sy = sy - 1;
-            } else if (terrain.isStandable(sx, sy - 2, sz)) {
-                sy = sy - 2;
-            }
-        }
+        int sy = startFootCellY(terrain, sx, start.y(), sz);
 
-        if (isGoal(start.x(), start.y(), start.z(), tx, ty, tz, range, terrain)) {
-            WaypointAction initial = initialActionFor(terrain, start.x(), start.y(), start.z());
-            return PathResult.success(List.of(start), List.of(initial), 0);
+        if (isGoal(sx, sy, sz, tx, ty, tz, range, terrain)) {
+            WaypointAction initial = initialActionFor(terrain, sx, sy, sz);
+            return PathResult.success(List.of(new BlockPosDto(sx, sy, sz)), List.of(initial), 0);
         }
 
         if (range < 1.0 && !allowClear && !allowPlace && !canEndWalk(terrain, tx, ty, tz)) {
@@ -524,19 +528,9 @@ public final class PathSearch {
         );
         Predicate<BlockPosDto> supportFilter = buildSupportFilter(terrain, goal);
 
-        // Normalize start to nearest standable block vertically if slightly above/below surface
         int sx = start.x();
-        int sy = start.y();
         int sz = start.z();
-        if (!terrain.isStandable(sx, sy, sz) && !terrain.requiresDoorOpen(sx, sy, sz)) {
-            if (terrain.isStandable(sx, sy + 1, sz)) {
-                sy = sy + 1;
-            } else if (terrain.isStandable(sx, sy - 1, sz)) {
-                sy = sy - 1;
-            } else if (terrain.isStandable(sx, sy - 2, sz)) {
-                sy = sy - 2;
-            }
-        }
+        int sy = startFootCellY(terrain, sx, start.y(), sz);
 
         // 1. Always evaluate current stand position first and reuse without moving if already reachable.
         String lastReachFailure = null;
@@ -562,7 +556,7 @@ public final class PathSearch {
                     double score = scoreStandCandidate(terrain, curPos, 0.0, bonus, goal.preferredStandPos());
                     WaypointAction initial = initialActionFor(terrain, sx, sy, sz);
                     return new InteractionPathResult(
-                        PathResult.success(List.of(start), List.of(initial), 0),
+                        PathResult.success(List.of(curPos), List.of(initial), 0),
                         curPos,
                         currentHit,
                         1 + bonus,

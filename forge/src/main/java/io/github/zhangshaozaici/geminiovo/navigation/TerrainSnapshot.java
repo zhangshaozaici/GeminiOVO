@@ -817,7 +817,8 @@ public final class TerrainSnapshot {
         }
         if (get(x, y - 1, z) == CellKind.SOLID) {
             int belowSixteenths = surfaceHeightSixteenths(x, y - 1, z);
-            if (belowSixteenths > 16) {
+            if (belowSixteenths > 16 || (belowSixteenths > 0 && belowSixteenths < 16
+                && (kind == CellKind.PASSABLE || kind == CellKind.DOOR_OPEN))) {
                 return (y - 1) + (belowSixteenths / 16.0);
             }
         }

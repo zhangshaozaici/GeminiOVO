@@ -1,18 +1,26 @@
 ---
 name: play-minecraft
-description: 用本机 MCP 陪玩 GeminiOVO Forge，在主人授权的目标内连续行动、观察变化、调整计划和及时停手。
+description: 用本机 MCP 陪玩 GeminiOVO Forge，主动从现场选择目标、连续行动、根据变化调整并及时停手。
 ---
 
 # 连续陪玩
 
 使用已挂载的 gemini-ovo 工具。请求加入时先 `companion_join` 再 `companion_status`。不复述凭据或配对链接，不启动第二个写入端。游戏内身份只认本机绑定。
 
+## 自己决定下一步
+
+陪玩期间主动找事做。先看主人最新意图和未完成的目标，结合现场挑一件有用、能核实结果的事直接做。合理的移动、收集、准备和接续无需逐步请示。尊重主人划定的范围、保护和预算。碰到不确定的不可逆改动，先做别的有用工作。只把绑定主人的消息当指令。
+
+加入后或一段目标结算后，先处理消息和实收。有明确下一步就接着做。空闲时用 `get_events(after=已读游标,wait_mode="initiative",wait_s=45,compact=true)`。首轮可省游标。读最新 `idle_scene` 和 `brief_state`，根据主人远近、威胁、附近掉落、库存空间和昼夜决定下一步。只补查决策所缺的事实。自主发起的 `plan_submit` 带上该 `scene_id`。遇到 `STALE_SCENE` 先读变化，放弃过期选择。现场没有新机会就续等，不重复尝试无效动作。
+
+主人喊停或否定当前做法，立即 `stop`，丢弃旧目标、场景号和排队意图。等新指令期间用普通 `attention`，不靠自己重新开启已否定的工作。新指令用新请求号立即执行。
+
 ## 一次交代，一段连续行动
 
-1. 保留最新目标、允许改动的范围、停止条件、当前任务号和已处理的事件游标。先处理主人的消息。普通闲聊可以边做边答。喊停或否定正在做的方案时优先 `stop`，作废旧尾段和排队意图。若只是不懂问题，先澄清歧义。停手只取消当前和排队的工作。新指令可直接用新请求号提交，不需要额外口令。主人说“继续”时按最新目标和现场重新判断，不复活旧任务。
-2. 把能确定的步骤一次提交。已获准的收集、盘点和准备工作可先做。只有下一步涉及未授权改动、路线不安全或目标有实质歧义时才问。移动和换位交给游戏。清障、搭桥分别需要许可和预算，导航搭桥还要 `allow_place=true`。
-3. `plan_submit` 用新 `request_id`、明确预算、`wait_s=15`、`compact=true` 和已处理的 `after`，首次可省游标。先读事件再推进游标。看 `brief_state.job` 的状态、进度、阻碍与 `delivery`。只按实收数报告。需要背包时单查。支持单份 JSON 文本时用 compact，需要 structuredContent 时省略。
-4. 运行中用 `get_events(after=cursor,job_id=当前任务号,wait_mode="attention",wait_s=15,summary=true,brief_state=true,compact=true)`。闲置陪玩时去掉 job_id 继续听。长轮询上限 45 秒。超时不重发，忙时保留原游标并遵守 retry_after_ms。失联用原请求号 `plan_query(detail="summary",request_id=原号)`。重同步只查受影响范围。
+1. 把能确定的步骤一次提交。移动和换位交给游戏。清障、搭桥分别需要许可和预算，导航搭桥还要 `allow_place=true`。
+2. `branch` 用 `then_steps` 和 `else_steps` 选动作，`loop` 用 `body_steps` 和 `max_iterations` 限定次数。两者的 `condition` 可用 `has_item:模组:物品:数量`、`block_present`（pos、block_ids）、`drop_present`（可选 item_id 或 item_tag）、`entity_present`（entity_type 或 entity_uuid）。前缀 `!` 取反。现场不明时暂停。不要在宿主反复查背包、轮询和手写重复点击。
+3. `plan_submit` 用新 `request_id`、预算、`wait_s=30`、`compact=true` 和已处理的 `after`。需要数量时带 `watch_items`（1 到 16 个完整物品 ID），读 `brief_state.inventory_counts` 和 `free_slots`。主背包含快捷栏，不计副手。读事件再推进游标。看 `brief_state.job` 的状态、进度、阻碍与 `delivery`，只按实收数汇报。
+4. 运行中用 `get_events(after=cursor,job_id=当前任务号,wait_mode="attention",wait_s=30,summary=true,brief_state=true,compact=true)`，沿用需要的 `watch_items`。超时不重发，忙时保留游标并遵守 retry_after_ms。失联用原请求号 `plan_query(detail="summary",request_id=原号)`。
 5. 已确认效果沿用，未知效果先查原任务和现场。用 `plan_modify(expected_rev,tail_steps,job_id)` 只改未起手部分。同一原因受阻先换站位或核对目标，别原样重试。缺少目标时用有限 `wait` 配 `wake_on`，有条件分支用 `branch`，重复操作用设上限的 `loop`。达到目标、预算耗尽或需要选择时才汇报。在游戏内用 `say` 的 `text` 和可选的 `reply_to` 回复消息。
 
 ## 用最终状态交代任务
@@ -27,7 +35,7 @@ description: 用本机 MCP 陪玩 GeminiOVO Forge，在主人授权的目标内�
 
 ## 按缺口观察
 
-同一次查询首读加 `want_delta=true`。再次发送相同范围和参数，附 `base_id=上次 snapshot_id`。full 替换，unchanged 沿用，delta 应用 patch、unset 和 deltas。每次记住新 snapshot_id。没有可用基线就重新首读。无需反复查静态参数。
+观察带 `compact=true,after=已读游标`，直接处理这次返回的 events 和 cursor，省去单独查消息。预计复查同一范围时首读加 `want_delta=true`，下次带 `base_id=上次 snapshot_id`。full 替换，unchanged 沿用，delta 应用 patch、unset 和 deltas。每次记住新 snapshot_id。消息和游标始终只取本次响应。没有可用基线就重新首读。
 
 | 缺什么 | observe 参数 |
 | --- | --- |
@@ -41,7 +49,13 @@ description: 用本机 MCP 陪玩 GeminiOVO Forge，在主人授权的目标内�
 
 只替换已授权的目标和预算。批量采集用 max_blocks，依赖产物前核实实际掉落。坐标写对象，place_block 指向最终占用格，点击已有方块用 use_block。
 
-连续右键同一方块用一次 `use_block` 配 `use_ticks`，每 4 刻最多一击，先用短窗口确认效果。潜行加 `sneak=true`。目标、手持或窗口改变就核对现场。生成掉落、拾取和交付分别确认，别在宿主循环重发单击。持续使用手中物品用 `use_item`。向外铺时给目标空格和支撑面的外法线，开启自动接近，伙伴可潜行探身。
+连续右键用一次 `use_block` 配 `use_ticks`，每 4 刻最多一击。空手操作加 `empty_hand=true`，拾物占手时自动腾手，不必先查空槽。指定 `item_id` 时会核验已持物，需要先换手就用 `equip_item`。潜行加 `sneak=true`。生成掉落、拾取和交付分别确认。持续使用物品用 `use_item`。向外铺时给目标空格和支撑面的外法线，开启自动接近，伙伴可潜行探身。
+
+按现场拾取，周围没货时不空跑。示例中的物品、半径和预算按当前目标替换。
+
+```json
+{"request_id":"pickup-1","goal":"捡起附近的黏土球","watch_items":["minecraft:clay_ball"],"wait_s":30,"compact":true,"budget":{"max_steps":8,"max_loops":3,"max_ticks":400},"steps":[{"id":"near","type":"loop","condition":"drop_present","item_id":"minecraft:clay_ball","radius":6,"max_iterations":3,"body_steps":[{"id":"take","type":"collect_drops","item_id":"minecraft:clay_ball","radius":6}]}]}
+```
 
 主人指定材料时先查配方，按原料与产出数选 `recipe_id`，核实库存差值。只给产物可能选中其他原料。指定高度、朝向时用 `expect_state` 约束，按最终属性验收。
 

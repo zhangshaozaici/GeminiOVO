@@ -10,7 +10,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.network.protocol.game.ServerboundPlayerActionPacket;
-import net.minecraft.network.protocol.game.ServerboundSetCarriedItemPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
@@ -1023,6 +1022,14 @@ public final class WorldInteractions {
     }
 
     public static ActionResult useBlockWithHit(
+        ServerLevel level, CompanionPlayer companion, AccessPolicy accessPolicy, BlockPosDto pos,
+        @Nullable Direction face, @Nullable InteractionHand hand, int remainingPlaceBudget,
+        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit
+    ) {
+        return useBlockWithHit(level, companion, accessPolicy, pos, face, hand, remainingPlaceBudget, verifiedLookHit, null);
+    }
+
+    public static ActionResult useBlockWithHit(
         ServerLevel level,
         CompanionPlayer companion,
         AccessPolicy accessPolicy,
@@ -1030,7 +1037,8 @@ public final class WorldInteractions {
         @Nullable Direction face,
         @Nullable InteractionHand hand,
         int remainingPlaceBudget,
-        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit
+        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit,
+        @Nullable PacketEvidenceBus.SlotItemSnapshot expectedHand
     ) {
         InteractionHand effectiveHand = hand == null ? InteractionHand.MAIN_HAND : hand;
         UseBlockPlan plan = planUseBlock(
@@ -1065,7 +1073,6 @@ public final class WorldInteractions {
         BlockPos adjPos = resolveUseBlockAdjacentPos(held, mcPos, hitFace, plan.candidate().placePos());
         BlockState adjBefore = level.hasChunkAt(adjPos) ? level.getBlockState(adjPos) : null;
         FluidState adjFluidBefore = adjBefore != null ? adjBefore.getFluidState() : null;
-        PacketEvidenceBus.SlotItemSnapshot handBefore = PacketEvidenceBus.captureItemStack(-1, held);
         long invFpBefore = snapshotInventoryFingerprint(companion);
         AbstractContainerMenu menuBefore = companion.containerMenu;
         int containerIdBefore = menuBefore != null ? menuBefore.containerId : -1;
@@ -1077,6 +1084,10 @@ public final class WorldInteractions {
         AABB dropArea = new AABB(mcPos).inflate(0.6);
         List<ItemEntity> dropsBefore = level.getEntitiesOfClass(ItemEntity.class, dropArea);
 
+        PacketEvidenceBus.SlotItemSnapshot handBefore = PacketEvidenceBus.captureItemStack(-1, held);
+        if (expectedHand != null && (!expectedHand.equals(handBefore) || held != companion.getItemInHand(effectiveHand))) {
+            return new ActionResult(Status.FAILED, "Hand changed before use_block", check.beforeBlockId(), null);
+        }
         InteractionResult result = companion.gameMode.useItemOn(companion, level, held, effectiveHand, hit);
         companion.inventoryMenu.broadcastChanges();
         if (companion.containerMenu != null) {
@@ -1285,8 +1296,14 @@ public final class WorldInteractions {
         if (companion.connection == null) {
             return new ActionResult(Status.FAILED, "Companion connection unavailable for select_hotbar", null, null);
         }
-        companion.connection.handleSetCarriedItem(new ServerboundSetCarriedItemPacket(slot));
-        if (companion.getInventory().selected != slot) {
+        var inventory = companion.getInventory();
+        ItemStack expected = inventory.getItem(slot).copy();
+        if (inventory.selected != slot && companion.getUsedItemHand() == InteractionHand.MAIN_HAND) {
+            companion.stopUsingItem();
+        }
+        inventory.selected = slot;
+        companion.resetLastActionTime();
+        if (inventory.selected != slot || !ItemStack.matches(expected, companion.getMainHandItem())) {
             return new ActionResult(Status.FAILED, "Server rejected hotbar slot " + slot, null, null);
         }
         return new ActionResult(Status.OK, "Selected hotbar slot " + slot, null, null);

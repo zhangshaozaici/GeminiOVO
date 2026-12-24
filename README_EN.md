@@ -1,66 +1,108 @@
-<div align="center">
+# GeminiOVO
 
-# GeminiOVO 2.0 · Forge
+GeminiOVO is a Forge mod that lets your AI join your Minecraft world as a survival companion.
 
-[**English**](README_EN.md) · [简体中文](README.md)
+**[Download the 2.1.0 mod](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.1.0/geminiovo-1.20.1-2.1.0.jar)** · [Release notes](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.1.0) · [简体中文](README.md)
 
-![Minecraft](https://img.shields.io/badge/Minecraft-Java%201.20.1-62B47A?style=flat-square)
-![Forge](https://img.shields.io/badge/Forge-47.4.10-E27D44?style=flat-square)
-![Java](https://img.shields.io/badge/Java-17-56CCF2?style=flat-square)
-[![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
+> I'll chop the trees. Can you pick up the logs, make a crafting table and put the rest in the chest by the door?
 
-</div>
+Your companion has its own inventory. Ask in game chat and you can watch it collect the logs and put them away. Changed your mind? Type `/geminiovo stop` and give it a new job.
 
-GeminiOVO lets an AI join your **Minecraft Java 1.20.1** world as a survival companion. It has its own inventory and can follow you, gather resources, place blocks, use containers and chat in-game. Run `/geminiovo stop` to interrupt it at any time.
+**New in 2.1** · If an item drops nearby while your companion is idle, your AI can decide to pick it up without waiting for you to ask. Keep your AI client connected.
 
-You need **Java 17, Forge 47.4.10** and an AI client that supports MCP tools. Run the client on the same machine as the game or dedicated server hosting the world.
+## Your first game together
 
-## Install 2.0
+**Game setup** · Minecraft Java Edition 1.20.1 · Forge 47.4.10 · Java 17
 
-[Download the Forge JAR](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.0.0/geminiovo-1.20.1-2.0.0.jar) · [Release notes and SHA-256 checksums](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.0.0)
+You'll also need an AI client that can call MCP tools. Run it on the same computer as Minecraft so it can connect to the mod's local server.
 
-1. Close the game or dedicated server. Remove older GeminiOVO JARs from the active instance's `mods` directory and put `geminiovo-1.20.1-2.0.0.jar` there. Modpacks usually have their own instance directory.
-2. Launch Minecraft 1.20.1 with Java 17 and Forge 47.4.10. Enter the world and run `/geminiovo bind` on first use, then `/geminiovo pair`. Keep the pairing link private.
-3. Connect your AI client using one of the methods below. Ask it to call `companion_join`, then `companion_status` to verify the companion is online.
+**1. Install the mod**
 
-When upgrading from 1.x, disable the previous launch command and MCP entry, then pair again from the game. Forge runs both the companion and the MCP service. Direct connections require no Node.js installation. Forge preview users can keep their world and `~/.gemini-ovo-forge/` settings.
+Close Minecraft. Put `geminiovo-1.20.1-2.1.0.jar` in the `mods` folder of the instance you play. Playing a modpack? Your launcher can open the game directory for that specific pack. Remove older GeminiOVO JARs.
 
-## Connect an MCP client
+**2. Open a singleplayer world**
 
-Open a world first, then choose one connection method.
+GeminiOVO automatically registers the host as the owner on first use. Press `T` to open chat. If you missed the pairing message, type `/geminiovo pair` to see it again.
 
-- **Streamable HTTP** Run `/geminiovo pair`, click “复制配置JSON” and import the configuration into a trusted local client. If the tools are already available, “复制给Agent” copies a prompt for joining the world.
-- **Stdio only** Install Node.js 24 and download the [bridge script](https://github.com/zhangshaozaici/GeminiOVO/raw/refs/tags/v2.0.0/plugin/forge-mcp-bridge.mjs). In the [configuration template](plugin/mcp_config.json), replace `${PLUGIN_ROOT}` with the absolute path to the script directory. On Windows the result might read `"args": ["C:/Minecraft/forge-mcp-bridge.mjs"]`. The script reads the current port and token locally and needs no npm packages.
-
-**Try it** Ask your AI client to “Join my world, say hello in chat and tell me what you are holding.” You should see the companion and its chat message in-game.
-
-**Connection problems** Check the address with `/geminiovo status`. If port `38472` was busy, copy the pairing configuration again to get the temporary port. The bridge reads `~/.gemini-ovo-forge/runtime-endpoint.json` by default. For a custom directory, set the same `GEMINI_OVO_FORGE_HOME` for the mod and bridge. Keep pairing credentials out of screenshots and public issues.
-
-## In-Game Commands
-
-| Command | Purpose |
+| Your AI client | Which button to click in chat |
 | --- | --- |
-| `/geminiovo pair` / `pair reset` | Display pairing links & config JSON, or rotate the MCP token (bound owner only) |
-| `/geminiovo bind` | Bind the current player as the local owner in `<home>/binding.json` |
-| `/geminiovo status` | Show owner binding, companion presence and MCP URL |
-| `/geminiovo stop` | Cancel active, suspended and queued work. New requests can start immediately |
-| `/geminiovo private <x y z>` / `unprivate <x y z>` | Protect or unprotect a chest (enforced symmetrically for double chests) |
-| `/geminiovo skin status\|reload\|reset\|set <path> [model]` | Inspect, reload, reset, or set a custom companion skin PNG |
+| Can make local HTTP requests | Click **复制首次接入** and send the entire prompt to your trusted AI client. |
+| Imports MCP configurations | Click **复制配置JSON** and import the JSON. Once the tools are available, click **复制给Agent** and send the prompt to your AI. |
+| Already has the GeminiOVO tools | Click **复制给Agent** and send the copied prompt to your AI. |
 
-The server validates the companion skin (`<home>/skin.png` and `<home>/skin.model`) and sends it only to clients with the mod installed.
+> [!WARNING]
+> The first connection prompt and configuration JSON contain a secret, so keep both out of screenshots and public issues. Shared one by mistake? Run `/geminiovo pair reset` and pair again.
 
-## MCP Tools (11)
+**3. Say hello in chat**
 
-`companion_join`, `companion_leave`, `companion_status`, `observe`, `plan_submit`, `plan_query`, `plan_modify`, `stop`, `get_events`, `say`, and `protection`. Query action types and parameters dynamically with `observe(scope="actions")`. See the [tested plan examples](plugin/skills/play-minecraft/SKILL.md).
+Once your companion joins the world, try asking it to come along.
 
-## Continuous play and verification
+> Follow me for a bit and tell me what you see nearby.
 
-Submit known positional actions with `for_each_pos`. Use `compact=true` for JSON text only and `wait_s=15` to receive the task result in the same call. Observe with `want_delta=true`, then pass the latest `snapshot_id` as `base_id` for the same query. A stop cancels outstanding work. A fresh request can start immediately, including after a restart.
+Can't see your companion? Run `/geminiovo status` and look for `CompanionPresent=true` to confirm it joined your world.
 
-## Build from source
+## Commands
 
-Use JDK 17 and Node.js 24 to run `node tools/check.mjs` from the repository root. On Windows set `JAVA_HOME` to JDK 17 first. After the checks pass, copy `forge/build/libs/geminiovo-1.20.1-2.0.0.jar` into the instance's `mods` directory. See the [contribution guide](CONTRIBUTING.md) for development and isolated server checks. Report sensitive issues privately as described in the [security policy](SECURITY.md).
+| What you want to do | In-game command |
+| --- | --- |
+| Stop current work and cancel queued jobs | `/geminiovo stop` |
+| Check the owner, companion and connection | `/geminiovo status` |
+| Show the pairing buttons again | `/geminiovo pair` |
+| Make a chest private, including both halves of a double chest | `/geminiovo private <x> <y> <z>` |
+| Remove chest protection | `/geminiovo unprivate <x> <y> <z>` |
 
-## License
+## Other setups and troubleshooting
 
-Released under the [MIT](LICENSE) license.
+<details>
+<summary>Connection problems or a new Minecraft account</summary>
+
+Open the world first. If another program is using port `38472` when the world starts, GeminiOVO picks a temporary port. Copy the current configuration with `/geminiovo pair`. Use one controller at a time.
+
+If you switched accounts and `/geminiovo status` still lists the previous owner, run `/geminiovo bind` as the singleplayer host. If you're upgrading from 1.x, disable the old Node service and MCP entry before pairing.
+
+</details>
+
+<details>
+<summary>My client only supports stdio</summary>
+
+Direct Streamable HTTP connections need no extra software.
+
+For stdio, install Node.js 24 and save the [bridge script](plugin/forge-mcp-bridge.mjs) on the same computer as the game. Replace `${PLUGIN_ROOT}` in the [configuration template](plugin/mcp_config.json) with the absolute path to the directory containing the script. On Windows, the resulting path might be `C:/Minecraft/forge-mcp-bridge.mjs`.
+
+The bridge reads `~/.gemini-ovo-forge/runtime-endpoint.json`. If you move that directory, set `GEMINI_OVO_FORGE_HOME` to the same location for the mod and the bridge.
+
+</details>
+
+<details>
+<summary>Dedicated servers</summary>
+
+Install the mod on the server. The MCP endpoint only accepts local connections, so run your AI client on the server machine too.
+
+Before you start the server, create `~/.gemini-ovo-forge/binding.json` under the account that runs it and replace the placeholder below with the owner's player UUID on that server.
+
+```json
+{ "owner_uuid": "<player UUID>" }
+```
+
+Start the server. Have the designated player join and run `/geminiovo pair` in chat to get the connection details. Server operators can't reassign the owner with `/geminiovo bind`.
+
+</details>
+
+<details>
+<summary>Custom skins</summary>
+
+Save your PNG on the computer hosting the world and load it in game with `/geminiovo skin set <path> [model]`. Only players with the mod can see it.
+
+| Action | Command |
+| --- | --- |
+| Check the current skin | `/geminiovo skin status` |
+| Reload the file | `/geminiovo skin reload` |
+| Restore the default | `/geminiovo skin reset` |
+
+</details>
+
+## Development
+
+Run `node tools/check.mjs` from the repository root with JDK 17 and Node.js 24. Look in `forge/build/libs/`. Install the JAR without the `-slim` suffix.
+
+[Agent examples](plugin/skills/play-minecraft/SKILL.md) · [Build and test](CONTRIBUTING.md) · [Report a security issue](SECURITY.md) · [MIT license](LICENSE)

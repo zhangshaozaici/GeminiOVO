@@ -139,6 +139,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final ActionExecutor actionExecutor;
     private final ActionControl actionControl;
     private final EventCursor eventCursor;
+    private final IdleScene idleScene = new IdleScene();
+    private final AtomicInteger initiativeWaiters = new AtomicInteger();
     private final ReceiptVersionTracker receiptVersionTracker = new ReceiptVersionTracker();
     private final LocalMcpEndpoint mcpEndpoint;
     public enum TickIntentOwner {
@@ -574,6 +576,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
         long publishStart = System.nanoTime();
         publishStatusSnapshot();
+        if (initiativeWaiters.get() > 0 && idleScene.due(serverTickCount)) publishIdleScene();
         timings.publish.record(publishStart, serverTickCount);
         timings.tickEnd.record(endStart, serverTickCount);
         if (tickStartNs != 0L) {
@@ -598,6 +601,21 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             fields.put("retreat_target", posToMap(retreatTarget));
         }
         eventCursor.publish("self_rescue", serverTickCount, fields);
+    }
+
+    private boolean canChooseGoal(@Nullable CompanionPlayer player) {
+        return running && ownerRegistry.isBound() && player != null && player.isAlive() && !player.isRemoved()
+            && lastTickIntentOwner == TickIntentOwner.IDLE && actionControl.getActiveJobId() == null
+            && !actionControl.isStopped() && !actionExecutor.hasAtomicMenuOrCursorWrite(player)
+            && !player.isUsingItem() && !player.isSleeping() && !player.isPassenger();
+    }
+
+    private void publishIdleScene() {
+        var player = companionLifecycle.getCompanion();
+        if (!canChooseGoal(player)) return;
+        var facts = IdleScene.inspect(player, findBoundOwner(), actionControl.inventorySnapshot(player));
+        var changed = idleScene.change(facts, ownerRegistry.getOwnerUuid(), actionControl.submissionEpoch(), serverTickCount);
+        if (changed != null) eventCursor.publish("idle_scene", serverTickCount, changed);
     }
 
     private void resetIdleDropSweep() {
@@ -713,12 +731,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public static String buildAttachedAgentPrompt() {
-        return "请用当前已挂载的 GeminiOVO 工具加入我的存档。直接调用 companion_join，再用 companion_status 确认。成功后在游戏里用 say 打个招呼并监听我的消息。不要打开网页、搜索项目、安装依赖或再建写连接。失败时告诉我卡在哪一步。";
+        return "请用当前已挂载的 GeminiOVO 工具加入我的存档。直接调用 companion_join，再用 companion_status 确认。成功后用 say 打个招呼。"
+            + LocalMcpEndpoint.PLAY_GUIDANCE + "不要打开网页、搜索项目、安装依赖或再建写连接。失败时告诉我卡在哪一步。";
     }
 
     public static String buildFirstConnectAgentPrompt(String pairUrl) {
         return "这是本机 GeminiOVO 的 Streamable HTTP MCP 地址：" + pairUrl
-            + "\n用同一会话 POST JSON-RPC initialize，保存响应头 MCP-Session-Id，发送 notifications/initialized，再调用 companion_join 与 companion_status 确认；成功后用 say 打个招呼并监听我的消息。勿当网页打开，不要拆掉链接中的认证路径或再拼一层 /mcp。";
+            + "\n用同一会话 POST JSON-RPC initialize，保存响应头 MCP-Session-Id，发送 notifications/initialized，再调用 companion_join 与 companion_status 确认。成功后用 say 打个招呼。"
+            + LocalMcpEndpoint.PLAY_GUIDANCE + "按 initialize.instructions 连续操作。勿当网页打开，不要拆掉链接中的认证路径或再拼一层 /mcp。";
     }
 
     public void sendPairingMessage(ServerPlayer player, boolean autoBound) {
@@ -784,6 +804,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     public void handleIncomingPlayerChat(UUID senderUuid, String senderName, String text) {
         if (text == null) return;
         boolean trustedOwner = ownerRegistry.isBoundOwner(senderUuid);
+        if (trustedOwner) idleScene.invalidate();
 
         // Cancel active inputs before forwarding the bound owner’s stop message to the controller.
         if (trustedOwner && isOwnerStopPhrase(text)) {
@@ -1028,19 +1049,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             "description", "Use pos={x,y,z} (place_block targets the replaceable cell). Block clicks accept face + aim:{u,v,tolerance?,yaw?,pitch?} (N/S=x,y E/W=z,y U/D=x,z, 0..1). place_block can require expect_state:{property:string}. harvest_blocks needs pos,radius,block_ids,max_blocks. Repeat positional actions with {id,for_each_pos,body_steps} instead of type. Body omits id and pos. Up to " + PositionBatch.MAX_EXPANDED_STEPS + " expanded steps.",
             "items", Map.of("type", "object", "required", List.of("id"),
                 "oneOf", List.of(Map.of("required", List.of("type")), Map.of("required", List.of("for_each_pos", "body_steps"))),
-                "properties", Map.of(
-                "for_each_pos", Map.of("description", "Ordered [{x,y,z},...] or {start:{x,y,z}, stride:{x,y,z}, count:N}"),
-                "body_steps", Map.of("type", "array", "items", Map.of("type", "object")),
-                "type", Map.of("type", "string", "enum", stepTypes),
-                "id", Map.of("type", "string"),
-                "pos", Map.of("type", "object", "properties", Map.of("x", integer, "y", integer, "z", integer)),
-                "radius", integer,
-                "block_ids", Map.of("type", "array", "items", Map.of("type", "string")),
-                "max_blocks", Map.of("type", "integer", "minimum", 1, "maximum", HarvestLoopPlanner.MAX_BLOCKS_LIMIT),
-                "use_ticks", Map.of("type", "integer", "minimum", 0, "description",
-                    "use_item duration or use_block repeat window (one verified click per 4 ticks, stop on hand/target/menu change)"),
-                "on_fail", Map.of("type", "string", "enum", ActionRegistry.VALID_ON_FAIL)
-            ))
+                "properties", stepProperties(stepTypes, integer))
         );
         Map<String, Object> observeProps = new LinkedHashMap<>();
         observeProps.put("scope", Map.of("type", "string", "enum", List.of(
@@ -1071,8 +1080,41 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("offset", Map.of("type", "integer"));
         observeProps.put("base_id", Map.of("type", "string"));
         observeProps.put("want_delta", Map.of("type", "boolean"));
+        observeProps.put("after", Map.of("type","integer","minimum",0,"description",
+            "Include intervening events and cursor with this read. No separate poll needed."));
         observeProps.put("compact", Map.of("type", "boolean", "description", "Return one JSON text copy only."));
+        return toolDefinitions(budgetSchema, stepArraySchema, integer, observeProps);
+    }
 
+    private static Map<String, Object> stepProperties(List<String> stepTypes, Map<String, Object> integer) {
+        Map<String, Object> props = new LinkedHashMap<>(Map.of(
+                "for_each_pos", Map.of("description", "Ordered [{x,y,z},...] or {start:{x,y,z}, stride:{x,y,z}, count:N}"),
+                "body_steps", Map.of("type", "array", "items", Map.of("type", "object")),
+                "type", Map.of("type", "string", "enum", stepTypes),
+                "id", Map.of("type", "string"),
+                "pos", Map.of("type", "object", "properties", Map.of("x", integer, "y", integer, "z", integer)),
+                "radius", integer,
+                "block_ids", Map.of("type", "array", "items", Map.of("type", "string")),
+                "max_blocks", Map.of("type", "integer", "minimum", 1, "maximum", HarvestLoopPlanner.MAX_BLOCKS_LIMIT),
+                "use_ticks", Map.of("type", "integer", "minimum", 0, "description",
+                    "use_item duration or use_block repeat window (one verified click per 4 ticks, stop on hand/target/menu change)"),
+                "on_fail", Map.of("type", "string", "enum", ActionRegistry.VALID_ON_FAIL)
+            ));
+        props.put("empty_hand", Map.of("type", "boolean", "description",
+            "use_block only. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
+        props.put("condition", Map.of("type", "string", "description",
+            "branch or loop. [!]has_item:mod:id:count, block_present (pos + block_ids), drop_present (item_id), entity_present (entity_type or entity_uuid). Unknown pauses."));
+        props.put("then_steps", props.get("body_steps"));
+        props.put("else_steps", props.get("body_steps"));
+        props.put("max_iterations", Map.of("type", "integer", "minimum", 1, "maximum", 50));
+        return props;
+    }
+
+    private static List<Map<String, Object>> toolDefinitions(Map<String, Object> budgetSchema,
+        Map<String, Object> stepArraySchema, Map<String, Object> integer, Map<String, Object> observeProps) {
+        var watch = Map.of("type", "array", "minItems", 1, "maxItems", 16, "uniqueItems", true,
+            "items", Map.of("type", "string"), "description",
+            "Item IDs to count in main inventory at wake. Returns brief_state.inventory_counts and free_slots.");
         return List.of(
             toolDef("companion_join", "Join the persistent survival companion into the current world save (idempotent).",
                 Map.of("request_id", Map.of("type", "string")), List.of()),
@@ -1088,6 +1130,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "goal", Map.of("type", "string"),
                     "priority", Map.of("type", "string", "enum", List.of("normal", "preempt", "urgent")),
                     "budget", budgetSchema,
+                    "watch_items", watch,
                     "compact", Map.of("type", "boolean"),
                     "wait_s", Map.of("type", "number", "minimum", 0, "maximum", 45),
                     "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed event cursor. Defaults to the cursor just before submission."),
@@ -1113,14 +1156,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 ), List.of("job_id", "expected_rev", "tail_steps")),
             toolDef("stop", "Cancel current and queued work and release inputs. Fresh plans can start immediately.",
                 Map.of("reason", Map.of("type", "string")), List.of()),
-            toolDef("get_events", "Read or long-poll companion events using a monotonic cursor. Use wait_mode='attention', summary=true, and brief_state=true for compact wakeups (not with full_state). Pass job_id to ignore unrelated plan settlements as wake triggers.",
+            toolDef("get_events", "Idle: wait_mode=initiative returns a new idle_scene for choosing a goal and waits on unchanged facts. Submit that scene_id with your plan. Active: attention with job_id, brief_state and summary. Always handle owner messages first.",
                 Map.of(
                     "after", Map.of("type", "integer"),
                     "wait_s", Map.of("type", "number"),
-                    "wait_mode", Map.of("type", "string", "enum", List.of("immediate", "attention")),
+                    "wait_mode", Map.of("type", "string", "enum", List.of("immediate", "attention", "initiative")),
                     "summary", Map.of("type", "boolean"),
                     "full_state", Map.of("type", "boolean"),
                     "brief_state", Map.of("type", "boolean"),
+                    "watch_items", watch,
                     "compact", Map.of("type", "boolean", "description", "Keep decisions and delivery, omit repeated inventory and instance metadata."),
                     "job_id", Map.of("type", "string", "description", "Optional job_id scope for attention-mode waits."),
                     "continuation", Map.of("type", "boolean", "description", "Internal bridge marker for a paired split plan_submit wait continuation.")
@@ -1145,10 +1189,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private static Map<String, Object> toolDef(String name, String description, Map<String, Object> properties, List<String> required) {
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
-        schema.put("properties", properties);
         if ("plan_submit".equals(name)) {
+            properties = new LinkedHashMap<>(properties);
+            properties.put("scene_id", Map.of("type", "string", "description",
+                "For a self-chosen goal, use the latest idle_scene ID. Stale proposals cannot queue or interrupt a task."));
             schema.put("oneOf", List.of(Map.of("required", List.of("steps")), Map.of("required", List.of("objective"))));
         }
+        schema.put("properties", properties);
         if (!required.isEmpty()) {
             schema.put("required", required);
         }
@@ -1181,6 +1228,20 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     this::publishedJobSummary
                 );
             }
+            if (args != null && "initiative".equalsIgnoreCase(optString(args, "wait_mode"))) {
+                if (args.has("job_id") || args.has("continuation") || server.isSameThread())
+                    return error("INVALID_PARAMS", "Use initiative on an idle HTTP controller without job_id");
+                initiativeWaiters.incrementAndGet();
+                try {
+                    runOnServerThread(() -> {
+                        if (idleScene.due(serverTickCount)) publishIdleScene();
+                        return null;
+                    });
+                    return handleGetEvents(args);
+                } finally {
+                    initiativeWaiters.decrementAndGet();
+                }
+            }
             return handleGetEvents(args);
         }
         if ("companion_status".equals(toolName)) {
@@ -1205,6 +1266,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if ("plan_submit".equals(toolName)) {
             return dispatchPlanSubmit(eventCursor, args, server.isSameThread(),
                 () -> prepareAndSubmit(args), () -> cachedBriefStateSnapshot, this::publishedJobSummary);
+        }
+        if ("observe".equals(toolName) && args != null && args.has("after")) {
+            return observeWithEvents(eventCursor, args, () -> dispatchOnGameThread(toolName, args, null, null));
         }
         if ("companion_join".equals(toolName) && !server.isSameThread()
             && !Boolean.TRUE.equals(cachedStatusSnapshot.get("companion_present"))) {
@@ -1378,9 +1442,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         brief.put("active_job_id", activeJobId);
         brief.put("plan_rev", activeSnap != null ? activeSnap.planRev() : null);
         brief.put("receipt_version", activeSnap != null ? activeSnap.receiptVersion() : null);
-        Map<String, Integer> allCounts = present ? actionControl.getInventoryCounts(comp) : Map.of();
         brief.put("selected_hotbar", present ? comp.getInventory().selected : null);
-        brief.put("inventory_counts", allCounts);
+        if (present) {
+            var inventory = actionControl.inventorySnapshot(comp);
+            brief.put("inventory_counts", inventory.counts());
+            brief.put("main_counts", inventory.mainCounts());
+            brief.put("free_slots", inventory.freeMainSlots());
+        } else {
+            brief.put("inventory_counts", Map.of());
+        }
         brief.put("inventory_truncated", false);
         brief.put("pending_deliveries", actionControl.pendingDeliverySummaries());
         return brief;
@@ -2085,6 +2155,45 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("recipe_check", rc);
     }
 
+    // Events belong to this reader, never to the cached observation or its delta baseline.
+    static Map<String, Object> observeWithEvents(EventCursor cursor, JsonObject args,
+                                                 java.util.function.Supplier<Map<String, Object>> observe) {
+        long after;
+        try {
+            after = eventOffset(args.get("after"));
+        } catch (IllegalArgumentException bad) {
+            return error("INVALID_PARAMS", bad.getMessage());
+        }
+        Map<String, Object> observation = observe.get();
+        if (Boolean.FALSE.equals(observation.get("ok"))) return observation;
+        Map<String, Object> response = new LinkedHashMap<>(observation);
+        response.putAll(pollFields(cursor.poll(after, 0, "attention", true)));
+        return response;
+    }
+
+    private static long eventOffset(JsonElement el) {
+        if (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber()) {
+            try {
+                long n = el.getAsBigDecimal().longValueExact();
+                if (n >= 0) return n;
+            } catch (ArithmeticException | NumberFormatException ignored) { }
+        }
+        throw new IllegalArgumentException("after must be a non-negative integer cursor");
+    }
+
+    private static Set<String> watchItems(@Nullable JsonObject args) {
+        if (args == null || !args.has("watch_items")) return Set.of();
+        if (!args.get("watch_items").isJsonArray() || args.getAsJsonArray("watch_items").isEmpty()
+            || args.getAsJsonArray("watch_items").size() > 16)
+            throw new IllegalArgumentException("watch_items requires 1..16 unique item IDs");
+        Set<String> ids = new java.util.LinkedHashSet<>();
+        for (JsonElement id : args.getAsJsonArray("watch_items")) {
+            if (!id.isJsonPrimitive() || !id.getAsJsonPrimitive().isString() || !ids.add(objectiveItem(id.getAsString())))
+                throw new IllegalArgumentException("watch_items requires unique namespaced item IDs");
+        }
+        return ids;
+    }
+
     // Admission and submission stay on the server thread. Only the HTTP caller may block.
     static Map<String, Object> dispatchPlanSubmit(
         EventCursor cursor, JsonObject args, boolean onGameThread,
@@ -2105,18 +2214,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             }
         }
         long start = cursor.currentCursor();
-        if (after != null && !after.isJsonNull()) {
-            try {
-                if (!after.isJsonPrimitive() || !after.getAsJsonPrimitive().isNumber()) {
-                    return error("INVALID_PARAMS", "after must be a non-negative integer cursor");
-                }
-                start = after.getAsBigDecimal().longValueExact();
-                if (start < 0) {
-                    return error("INVALID_PARAMS", "after must be a non-negative integer cursor");
-                }
-            } catch (ArithmeticException | NumberFormatException invalid) {
-                return error("INVALID_PARAMS", "after must be a non-negative integer cursor");
-            }
+        Set<String> watch;
+        try {
+            watch = watchItems(args);
+            if (after != null && !after.isJsonNull()) start = eventOffset(after);
+        } catch (IllegalArgumentException invalid) {
+            return error("INVALID_PARAMS", invalid.getMessage());
         }
         boolean reportCursor = false;
         JsonElement reportCursorEl = args.get("report_cursor");
@@ -2154,7 +2257,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             result.remove("next_action");
         }
         result.put("brief_state", brief);
-        return compactIfRequested(args, result);
+        return projectBriefState(args, result, watch);
     }
 
     static Objective parseObjective(JsonObject args, String dimension) {
@@ -2199,7 +2302,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return id;
     }
 
-    private record Submission(ActionControl.PreparedPlan plan, long epoch, String dimension, String owner) {}
+    private record Submission(ActionControl.PreparedPlan plan, long epoch, String dimension, String owner, String sceneId) {}
 
     private Map<String, Object> prepareAndSubmit(JsonObject args) {
         long epoch = actionControl.submissionEpoch();
@@ -2212,7 +2315,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             var budget = parseBudget(args.has("budget") && args.get("budget").isJsonObject() ? args.getAsJsonObject("budget") : null);
             var plan = ActionControl.preparePlan(worldId, optString(args, "request_id"), optString(args, "goal"),
                 budget, steps, optString(args, "priority"), objective);
-            submission = new Submission(plan, epoch, dimension, owner);
+            String scene = optString(args, "scene_id");
+            if (args.has("scene_id") && (scene == null || scene.isBlank() || !args.getAsJsonPrimitive("scene_id").isString()))
+                throw new IllegalArgumentException("scene_id must be a non-empty string");
+            submission = new Submission(plan, epoch, dimension, owner, scene);
         } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException invalid) {
             return error("INVALID_PARAMS", invalid.getMessage());
         }
@@ -2230,11 +2336,16 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             || (companion != null && !Objects.equals(submission.dimension(), AccessPolicy.dimensionIdOf(companion.serverLevel())))) {
             return error("WORLD_NOT_READY", "Owner, control or world changed while preparing this request");
         }
-        ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.plan(), companionLifecycle.isAlive(), companion);
+        boolean current = submission.sceneId() == null || (canChooseGoal(companion)
+            && idleScene.current(submission.sceneId(), ownerRegistry.getOwnerUuid(), submission.epoch(),
+                IdleScene.inspect(companion, findBoundOwner(), actionControl.inventorySnapshot(companion))));
+        ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.plan(), companionLifecycle.isAlive(), companion, current);
         if (!res.ok()) {
             return error(res.errorCode(), res.message());
         }
         if (!res.deduplicated()) {
+            if (submission.sceneId() == null) idleScene.invalidate();
+            else idleScene.consume();
             totalModelWakeups.incrementAndGet();
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -2610,7 +2721,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             && args.get("wait_mode").isJsonPrimitive() && args.get("wait_mode").getAsJsonPrimitive().isString())
             ? args.get("wait_mode").getAsString() : "immediate";
         return Boolean.TRUE.equals(res.get("ok"))
-            && "attention".equalsIgnoreCase(waitMode)
+            && ("attention".equalsIgnoreCase(waitMode) || "initiative".equalsIgnoreCase(waitMode))
             && res.get("events") instanceof List<?> evs && !evs.isEmpty();
     }
 
@@ -2635,7 +2746,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         java.util.function.Supplier<Map<String, Object>> briefStateSupplier,
         java.util.function.Function<String, Map<String, Object>> jobSummaryLookup
     ) {
-        long after = args != null && args.has("after") && !args.get("after").isJsonNull() ? args.get("after").getAsLong() : 0L;
+        long after;
+        Set<String> watch;
+        try {
+            watch = watchItems(args);
+            after = args != null && args.has("after") && !args.get("after").isJsonNull() ? eventOffset(args.get("after")) : 0L;
+        } catch (IllegalArgumentException invalid) {
+            return error("INVALID_PARAMS", invalid.getMessage());
+        }
         double waitS = args != null && args.has("wait_s") && !args.get("wait_s").isJsonNull() ? args.get("wait_s").getAsDouble() : 0.0;
         String waitMode = args != null && args.has("wait_mode") && !args.get("wait_mode").isJsonNull()
             ? args.get("wait_mode").getAsString() : "immediate";
@@ -2643,8 +2761,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             && args.get("summary").getAsBoolean();
         boolean fullState = args != null && args.has("full_state") && !args.get("full_state").isJsonNull()
             && args.get("full_state").getAsBoolean();
-        boolean briefState = args != null && args.has("brief_state") && !args.get("brief_state").isJsonNull()
-            && args.get("brief_state").getAsBoolean();
+        boolean briefState = !watch.isEmpty() || (args != null && args.has("brief_state") && !args.get("brief_state").isJsonNull()
+            && args.get("brief_state").getAsBoolean());
         String jobId = null;
         if (args != null && args.has("job_id") && !args.get("job_id").isJsonNull()) {
             JsonElement jobIdEl = args.get("job_id");
@@ -2668,6 +2786,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             return error("INVALID_PARAMS", "continuation requires wait_mode='attention' and a non-empty job_id");
         }
 
+        boolean initiative = "initiative".equalsIgnoreCase(waitMode);
+        if (initiative && jobId != null) return error("INVALID_PARAMS", "initiative requires no active job_id");
+        if (initiative && !fullState) briefState = true;
         if (briefState && fullState) {
             return error("INVALID_PARAMS", "brief_state and full_state cannot both be true");
         }
@@ -2675,25 +2796,39 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         EventCursor.PollResult poll = scopedAttention
             ? cursor.pollForJob(after, waitS, summary, jobId)
             : cursor.poll(after, waitS, waitMode, summary);
-        return compactIfRequested(args, formatPollResult(
+        return projectBriefState(args, formatPollResult(
             cursor,
             poll,
-            "attention".equalsIgnoreCase(waitMode),
+            waitMode,
             fullState && !poll.longPollBusy(),
             briefState,
             scopedAttention ? jobId : null,
             fullStateSupplier,
             briefStateSupplier,
             jobSummaryLookup
-        ));
+        ), watch);
     }
 
     /** Only project response-local maps. Published snapshots and receipt evidence stay immutable. */
-    private static Map<String, Object> compactIfRequested(@Nullable JsonObject args, Map<String, Object> result) {
-        if (args == null || !args.has("compact") || !args.get("compact").isJsonPrimitive()
-            || !args.getAsJsonPrimitive("compact").isBoolean() || !args.get("compact").getAsBoolean()
-            || !(result.get("brief_state") instanceof Map<?, ?> source)) return result;
+    private static Map<String, Object> projectBriefState(@Nullable JsonObject args, Map<String, Object> result, Set<String> watch) {
+        if (!(result.get("brief_state") instanceof Map<?, ?> source)) return result;
+        boolean compact = args != null && args.has("compact") && args.get("compact").isJsonPrimitive()
+            && args.getAsJsonPrimitive("compact").isBoolean() && args.get("compact").getAsBoolean();
         Map<String, Object> brief = new LinkedHashMap<>();
+        if (!compact) source.forEach((k, v) -> {
+            if (k instanceof String name && !name.equals("main_counts")) brief.put(name, v);
+        });
+        if (!watch.isEmpty()) {
+            brief.remove("inventory_counts");
+            if (source.get("main_counts") instanceof Map<?, ?> counts && source.get("free_slots") instanceof Integer free) {
+                var selected = new LinkedHashMap<String, Integer>();
+                for (var id : watch) selected.put(id, counts.get(id) instanceof Integer n ? n : 0);
+                brief.put("inventory_counts", selected);
+                brief.put("free_slots", free);
+            }
+        }
+        result.put("brief_state", brief);
+        if (!compact) return result;
         for (String key : List.of("stopped", "dimension", "position", "health", "food_level", "main_hand",
             "off_hand", "active_job_id", "pending_deliveries")) {
             Object value = source.get(key);
@@ -2707,15 +2842,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             });
             brief.put("job", fields);
         }
-        result.put("brief_state", brief);
         return result;
     }
 
-    private static boolean hasAttentionEvent(EventCursor cursor, List<Map<String, Object>> events, boolean attentionMode) {
+    private static boolean hasAttentionEvent(EventCursor cursor, List<Map<String, Object>> events, String waitMode) {
         for (Map<String, Object> ev : events) {
             if (!(ev.get("type") instanceof String s)) continue;
-            // Preserve EventCursor.isAttentionEvent on attention-mode polls to keep existing McpAndObservationTest contract intact.
-            if (attentionMode ? EventCursor.isAttentionEvent(s, ev) : cursor.isWakeEvent(s, ev)) {
+            if ("initiative".equalsIgnoreCase(waitMode) && "idle_scene".equals(s)) return true;
+            if ("attention".equalsIgnoreCase(waitMode) ? EventCursor.isAttentionEvent(s, ev) : cursor.isWakeEvent(s, ev)) {
                 return true;
             }
         }
@@ -2742,7 +2876,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private static Map<String, Object> formatPollResult(
         EventCursor cursor,
         EventCursor.PollResult poll,
-        boolean attentionMode,
+        String waitMode,
         boolean includeFullState,
         boolean briefState,
         @Nullable String scopedJobId,
@@ -2753,7 +2887,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> out = pollFields(poll);
         if (includeFullState) {
             out.put("state", fullStateSupplier.get());
-        } else if (briefState && !poll.longPollBusy() && (poll.resyncRequired() || scopedJobId != null || hasAttentionEvent(cursor, poll.events(), attentionMode))) {
+        } else if (briefState && !poll.longPollBusy() && (poll.resyncRequired() || scopedJobId != null || hasAttentionEvent(cursor, poll.events(), waitMode))) {
             Map<String, Object> brief = new LinkedHashMap<>(briefStateSupplier.get());
             String wokenJobId = scopedJobId != null ? scopedJobId : findWokenJobId(cursor, poll.events());
             if (wokenJobId != null) {
@@ -3182,6 +3316,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Boolean release = optBoolPair(o, "release", "release");
             if (release != null) {
                 rawExtras.put("release", release);
+            }
+            if (o.has("empty_hand")) {
+                JsonElement empty = o.get("empty_hand");
+                rawExtras.put("empty_hand", empty.isJsonPrimitive() && empty.getAsJsonPrimitive().isBoolean()
+                    ? empty.getAsBoolean() : empty.toString());
             }
             if (o.has("sneak") && !o.get("sneak").isJsonNull()) {
                 JsonElement sneakEl = o.get("sneak");
