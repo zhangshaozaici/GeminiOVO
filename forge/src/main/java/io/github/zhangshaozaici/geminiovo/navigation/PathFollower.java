@@ -1073,6 +1073,17 @@ public final class PathFollower {
                 horizThresh = Math.min(0.02, effectiveRange * 0.5);
             }
             if (Math.hypot(dx, dz) < horizThresh && dy < dyTol) {
+                // The live eye ray above still missed. A final centre exactly at reach can
+                // be a fraction of a tick ahead. Let inertia carry us there, then raycast
+                // again instead of throwing away a valid route just before arrival.
+                if (isFinalWp && !isFrontierSegment && goalMode == GoalMode.INTERACTION) {
+                    Vec3 velocity = companion.getDeltaMovement();
+                    double distanceSq = dx * dx + dz * dz;
+                    if (distanceSq > 0 && dx * velocity.x + dz * velocity.z >= distanceSq) {
+                        companion.releaseAutonomousMovement();
+                        return FollowStatus.MOVING;
+                    }
+                }
                 waypointIndex++;
                 stallTicks = 0;
                 doorOpenAttempts = 0;
