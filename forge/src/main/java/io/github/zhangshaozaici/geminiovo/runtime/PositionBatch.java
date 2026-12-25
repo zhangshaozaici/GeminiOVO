@@ -5,8 +5,12 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import io.github.zhangshaozaici.geminiovo.action.ActionRegistry;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.Level;
 
+import java.util.ArrayList;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 /** Wire shorthand only. The planner, dedup index, budgets and receipts see ordinary ordered steps. */
@@ -36,23 +40,8 @@ final class PositionBatch {
                 throw new IllegalArgumentException("Use {id, for_each_pos, body_steps} for a position batch");
             }
             JsonArray body = group.getAsJsonArray("body_steps");
-            JsonElement spec = group.get("for_each_pos");
-            JsonObject line = spec.isJsonObject() ? spec.getAsJsonObject() : null;
-            int count = line != null ? integer(line, "count") : spec.isJsonArray() ? spec.getAsJsonArray().size() : 0;
-            if (count < 1 || body.size() == 0 || (long) count * body.size() + out.size() > MAX_EXPANDED_STEPS) {
-                throw new IllegalArgumentException("Position batch needs 1.." + MAX_EXPANDED_STEPS + " expanded steps");
-            }
-            BlockPosDto start = null, stride = null;
-            if (line != null) {
-                if (!line.keySet().equals(Set.of("start", "stride", "count"))) {
-                    throw new IllegalArgumentException("Use {start, stride, count} or a list of positions");
-                }
-                start = position(line.get("start"));
-                stride = position(line.get("stride"));
-                if (stride.x() == 0 && stride.y() == 0 && stride.z() == 0) {
-                    throw new IllegalArgumentException("Position stride must be nonzero");
-                }
-            }
+            checkCount(body.size(), MAX_EXPANDED_STEPS - out.size());
+            List<BlockPosDto> positions = positions(group.get("for_each_pos"), (MAX_EXPANDED_STEPS - out.size()) / body.size());
             for (JsonElement raw : body) {
                 if (!raw.isJsonObject()) throw new IllegalArgumentException("Batch action must be an object");
                 JsonObject action = raw.getAsJsonObject();
@@ -61,8 +50,14 @@ final class PositionBatch {
                     throw new IllegalArgumentException("Use positional actions without id, target, references or nested steps in body_steps");
                 }
             }
-            for (int i = 0; i < count; i++) {
-                BlockPosDto pos = line == null ? position(spec.getAsJsonArray().get(i)) : offset(start, stride, i);
+            for (int i = 0; i < positions.size(); i++) {
+                BlockPosDto pos = positions.get(i);
+                // Packed coordinates must not alias another target. The live level narrows these bounds at admission.
+                if (pos.x() < -Level.MAX_LEVEL_SIZE || pos.x() >= Level.MAX_LEVEL_SIZE
+                    || pos.z() < -Level.MAX_LEVEL_SIZE || pos.z() >= Level.MAX_LEVEL_SIZE
+                    || BlockPos.getY(BlockPos.asLong(0, pos.y(), 0)) != pos.y()) {
+                    throw new IllegalArgumentException("Position outside world bounds: " + pos.key());
+                }
                 JsonObject point = new JsonObject();
                 point.addProperty("x", pos.x());
                 point.addProperty("y", pos.y());
@@ -90,6 +85,96 @@ final class PositionBatch {
         return out;
     }
 
+    private static void checkCount(int count, int limit) {
+        if (count < 1 || count > limit) {
+            throw new IllegalArgumentException("Position batch needs 1.." + MAX_EXPANDED_STEPS + " expanded steps");
+        }
+    }
+
+    static List<BlockPosDto> positions(JsonElement spec, int limit) {
+        List<BlockPosDto> result = new ArrayList<>();
+        if (spec.isJsonArray()) {
+            checkCount(spec.getAsJsonArray().size(), limit);
+            for (JsonElement point : spec.getAsJsonArray()) result.add(position(point));
+            return List.copyOf(result);
+        }
+        if (!spec.isJsonObject()) throw new IllegalArgumentException("Expected a position list or layout");
+        JsonObject layout = spec.getAsJsonObject();
+        if (layout.keySet().equals(Set.of("start", "stride", "count"))) {
+            int count = integer(layout, "count");
+            checkCount(count, limit);
+            BlockPosDto start = position(layout.get("start"));
+            BlockPosDto stride = position(layout.get("stride"));
+            if (stride.x() == 0 && stride.y() == 0 && stride.z() == 0) {
+                throw new IllegalArgumentException("Position stride must be nonzero");
+            }
+            for (int i = 0; i < count; i++) result.add(offset(start, stride, i));
+            return List.copyOf(result);
+        }
+        if (layout.keySet().equals(Set.of("origin", "offsets")) && layout.get("offsets").isJsonArray()) {
+            JsonArray offsets = layout.getAsJsonArray("offsets");
+            checkCount(offsets.size(), limit);
+            for (JsonElement point : offsets) result.add(triple(point));
+            return translated(result, position(layout.get("origin")));
+        }
+        if (layout.keySet().equals(Set.of("origin", "size"))) {
+            BlockPosDto size = triple(layout.get("size"));
+            checkCount(size.x(), limit);
+            checkCount(size.z(), limit / size.x());
+            checkCount(size.y(), limit / size.x() / size.z());
+            for (int y = 0; y < size.y(); y++) {
+                for (int z = 0; z < size.z(); z++) {
+                    for (int x = 0; x < size.x(); x++) result.add(new BlockPosDto(x, y, z));
+                }
+            }
+            return translated(result, position(layout.get("origin")));
+        }
+        if (layout.keySet().equals(Set.of("origin", "layers")) && layout.get("layers").isJsonArray()) {
+            return translated(layers(layout.getAsJsonArray("layers"), limit), position(layout.get("origin")));
+        }
+        throw new IllegalArgumentException("Expected a single for_each_pos layout");
+    }
+
+    private static List<BlockPosDto> layers(JsonArray layers, int limit) {
+        List<BlockPosDto> points = new ArrayList<>();
+        int depth = 0, width = 0;
+        for (int y = 0; y < layers.size(); y++) {
+            if (!layers.get(y).isJsonArray()) throw new IllegalArgumentException("Expected a layer of rows");
+            JsonArray rows = layers.get(y).getAsJsonArray();
+            if (y == 0) depth = rows.size();
+            if (depth == 0 || rows.size() != depth) throw new IllegalArgumentException("Use equally deep, nonempty layers");
+            for (int z = 0; z < depth; z++) {
+                JsonElement row = rows.get(z);
+                if (!row.isJsonPrimitive() || !row.getAsJsonPrimitive().isString()) {
+                    throw new IllegalArgumentException("Expected a row string");
+                }
+                String mask = row.getAsString();
+                if (y == 0 && z == 0) width = mask.length();
+                if (width == 0 || mask.length() != width) throw new IllegalArgumentException("Use equally wide, nonempty rows");
+                for (int x = 0; x < width; x++) {
+                    if (mask.charAt(x) == '.') continue;
+                    if (mask.charAt(x) != '#') throw new IllegalArgumentException("Use # for targets and . for gaps");
+                    checkCount(points.size() + 1, limit);
+                    points.add(new BlockPosDto(x, y, z));
+                }
+            }
+        }
+        checkCount(points.size(), limit);
+        return points;
+    }
+
+    static List<BlockPosDto> translated(List<BlockPosDto> points, BlockPosDto delta) {
+        return points.stream().map(p -> offset(p, delta, 1)).toList();
+    }
+
+    private static BlockPosDto triple(JsonElement el) {
+        if (!el.isJsonArray() || el.getAsJsonArray().size() != 3) {
+            throw new IllegalArgumentException("Expected integer triple [x,y,z]");
+        }
+        JsonArray t = el.getAsJsonArray();
+        return new BlockPosDto(integer(t.get(0), "x"), integer(t.get(1), "y"), integer(t.get(2), "z"));
+    }
+
     static BlockPosDto position(JsonElement el) {
         if (el == null || !el.isJsonObject()) throw new IllegalArgumentException("Use pos={x,y,z} with integer coordinates");
         JsonObject obj = el.getAsJsonObject();
@@ -97,7 +182,10 @@ final class PositionBatch {
     }
 
     static int integer(JsonObject obj, String name) {
-        JsonElement value = obj.get(name);
+        return integer(obj.get(name), name);
+    }
+
+    private static int integer(JsonElement value, String name) {
         if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isNumber()) {
             try {
                 return value.getAsBigDecimal().intValueExact();
