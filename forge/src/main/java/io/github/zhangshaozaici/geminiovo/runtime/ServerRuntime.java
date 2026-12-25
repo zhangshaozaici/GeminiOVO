@@ -1167,7 +1167,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
             toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, exact block_pos also returns current cell and detection tick, radius box or item_filter before/after, source, job_id, limit <=64. Check stale, unreadable and truncated.",
                 observeProps, List.of("scope")),
-            toolDef("plan_submit", "Batch authorized steps with request_id and budgets. wait_s=15, after and compact=true return events, cursor and brief_state.job without repeated inventory. Use for_each_pos for rows, offsets, boxes or masks. Check status and delivery. Never replay on timeout.",
+            toolDef("plan_submit", "Batch authorized steps or for_each_pos with request_id and budgets. wait_s=15, after, compact=true and want_delta=true give one brief_state.job with job_id, status, step_input, delivery and reusable position_sets. Use this result directly. Never replay unknown effects or timeouts.",
                 Map.of(
                     "request_id", Map.of("type", "string"),
                     "goal", Map.of("type", "string"),
@@ -1199,7 +1199,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 ), List.of("job_id", "expected_rev", "tail_steps")),
             toolDef("stop", "Cancel current and queued work and release inputs. Fresh plans can start immediately.",
                 Map.of("reason", Map.of("type", "string")), List.of()),
-            toolDef("get_events", "Idle: wait_mode=initiative returns a new idle_scene for choosing a goal and waits on unchanged facts. Submit that scene_id with your plan. Active: attention with job_id, brief_state and summary. Always handle owner messages first.",
+            toolDef("get_events", "Idle: wait_mode=initiative returns a new idle_scene. Submit that scene_id with your plan. Active: attention with job_id, summary, compact and same watch_items. base_id=last brief_state.snapshot_id for scoped changes. Handle owner messages and resync first.",
                 Map.of(
                     "after", Map.of("type", "integer"),
                     "wait_s", Map.of("type", "number"),
@@ -1232,8 +1232,16 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private static Map<String, Object> toolDef(String name, String description, Map<String, Object> properties, List<String> required) {
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
-        if ("plan_submit".equals(name)) {
+        if ("plan_submit".equals(name) || "get_events".equals(name)) {
             properties = new LinkedHashMap<>(properties);
+            properties.put("want_delta", Map.of("type", "boolean", "description",
+                "Start a compact job baseline during a wait. Read job fields only in brief_state.job when present."));
+        }
+        if ("get_events".equals(name)) {
+            properties.put("base_id", Map.of("type", "string", "description",
+                "Match brief_state.base_id before applying patch/unset and deltas.job. Full replaces, unchanged reuses. On mismatch omit base_id, request want_delta=true."));
+        }
+        if ("plan_submit".equals(name)) {
             properties.put("scene_id", Map.of("type", "string", "description",
                 "For a self-chosen goal, use the latest idle_scene ID. Stale proposals cannot queue or interrupt a task."));
             schema.put("oneOf", List.of(Map.of("required", List.of("steps")), Map.of("required", List.of("objective"))));
@@ -1263,13 +1271,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         // get_events blocks on HTTP worker thread (never on game thread!)
         if ("get_events".equals(toolName)) {
             if (observerSession) {
-                return dispatchGetEvents(
+                return encodeBriefDelta(args, dispatchGetEvents(
                     eventCursor,
                     args,
                     () -> runOnServerThread(() -> handleCompanionStatus(new JsonObject())),
                     () -> cachedBriefStateSnapshot,
                     this::publishedJobSummary
-                );
+                ));
             }
             if (args != null && "initiative".equalsIgnoreCase(optString(args, "wait_mode"))) {
                 if (args.has("job_id") || args.has("continuation") || server.isSameThread())
@@ -1307,8 +1315,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             }
         }
         if ("plan_submit".equals(toolName)) {
-            return dispatchPlanSubmit(eventCursor, args, server.isSameThread(),
-                () -> prepareAndSubmit(args), () -> cachedBriefStateSnapshot, this::publishedJobSummary);
+            return encodeBriefDelta(args, dispatchPlanSubmit(eventCursor, args, server.isSameThread(),
+                () -> prepareAndSubmit(args), () -> cachedBriefStateSnapshot, this::publishedJobSummary));
         }
         if ("observe".equals(toolName) && args != null && args.has("after")) {
             return observeWithEvents(eventCursor, args, () -> dispatchOnGameThread(toolName, args, null, null));
@@ -2286,6 +2294,22 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return ids;
     }
 
+    private static boolean briefDeltaEnabled(@Nullable JsonObject args, boolean submission) {
+        if (args == null || !args.has("want_delta") && !args.has("base_id")) return false;
+        var delta = args.get("want_delta");
+        var base = args.get("base_id");
+        if (delta != null && (!delta.isJsonPrimitive() || !delta.getAsJsonPrimitive().isBoolean()))
+            throw new IllegalArgumentException("want_delta must be a boolean");
+        if (base != null && (submission || !base.isJsonPrimitive() || !base.getAsJsonPrimitive().isString()
+            || base.getAsString().isBlank()))
+            throw new IllegalArgumentException("Use base_id from the previous brief_state only with get_events");
+        if (delta != null && !delta.getAsBoolean() && base == null) return false;
+        if (!args.has("compact") || !args.get("compact").isJsonPrimitive()
+            || !args.getAsJsonPrimitive("compact").isBoolean() || !args.get("compact").getAsBoolean())
+            throw new IllegalArgumentException("Incremental job feedback requires compact=true");
+        return true;
+    }
+
     // Admission and submission stay on the server thread. Only the HTTP caller may block.
     static Map<String, Object> dispatchPlanSubmit(
         EventCursor cursor, JsonObject args, boolean onGameThread,
@@ -2308,6 +2332,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         long start = cursor.currentCursor();
         Set<String> watch;
         try {
+            briefDeltaEnabled(args, true);
             watch = watchItems(args);
             if (after != null && !after.isJsonNull()) start = eventOffset(after);
         } catch (IllegalArgumentException invalid) {
@@ -2608,6 +2633,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             OperationReceiptView op = unresolved.get(i);
             Map<String, Object> bm = new LinkedHashMap<>();
             bm.put("op_id", op.opId());
+            bm.put("step_id", op.stepId());
             bm.put("kind", op.kind());
             bm.put("effects", op.effects().wire());
             String reason = (op.detail() != null && !op.detail().isBlank())
@@ -2623,6 +2649,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (keyOp != null) {
             recentOp = new LinkedHashMap<>();
             recentOp.put("op_id", keyOp.opId());
+            recentOp.put("step_id", keyOp.stepId());
             recentOp.put("kind", keyOp.kind());
             recentOp.put("effects", keyOp.effects().wire());
             if (keyOp.lateEvidenceApplied()) {
@@ -2693,6 +2720,20 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private static void addTaskProgress(Map<String, Object> out, ActionControl.JobQuerySnapshot snap) {
+        var input = snap.blockInput();
+        if (input != null && (snap.stepId() == null || input.step().id().equals(snap.stepId()))) {
+            var step = input.step();
+            var fields = new LinkedHashMap<String, Object>();
+            fields.put("step_id", step.id());
+            fields.put("kind", step.type());
+            fields.put("state", input.state());
+            if (input.opId() != null) fields.put("op_id", input.opId());
+            if (step.targetPos() != null) fields.put("pos", posToMap(step.targetPos()));
+            if (step.itemId() != null) fields.put("expected_item", step.itemId());
+            if (input.actualBlock() != null) fields.put("actual_block", input.actualBlock());
+            out.put("step_input", fields);
+            out.put("unattempted_steps", Math.max(0, snap.totalSteps() - input.index() - 1));
+        }
         if (!snap.positionSets().isEmpty()) {
             var refs = new LinkedHashMap<String, Object>();
             snap.positionSets().forEach((id, positions) -> refs.put(id, positions.summary()));
@@ -2723,7 +2764,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return switch (snap.status()) {
             case STOPPED -> "submit_new_plan";
             case COMPLETED -> "report_result";
-            case FAILED, INVALIDATED -> "inspect_error";
+            case FAILED, INVALIDATED -> hasUnresolved ? "wait_for_evidence" : "inspect_error";
             case BLOCKED -> "resolve_blocker";
             case QUEUED -> snap.nextAction() != null ? snap.nextAction() : "wait_for_turn";
             case WAITING -> "wait_for_event";
@@ -2893,7 +2934,40 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (shouldIncrementModelWakeupForGetEvents(args, res)) {
             totalModelWakeups.incrementAndGet();
         }
-        return res;
+        return encodeBriefDelta(args, res);
+    }
+
+    /** Keep events and cursors outside the baseline. The scope belongs to exactly one job and stock selection. */
+    private Map<String, Object> encodeBriefDelta(JsonObject args, Map<String, Object> result) {
+        if (!(result.get("brief_state") instanceof Map<?, ?> brief)
+            || !(brief.get("job") instanceof Map<?, ?> job) || !(job.get("job_id") instanceof String jobId)) return result;
+        if (!briefDeltaEnabled(args, false)) return result;
+        String base = args.has("want_delta") && !args.get("want_delta").getAsBoolean() ? null : optString(args, "base_id");
+        Map<String, Object> state = new LinkedHashMap<>();
+        brief.forEach((k, v) -> state.put((String) k, v));
+        Map<String, Object> progress = new LinkedHashMap<>();
+        job.forEach((k, v) -> progress.put((String) k, v));
+        if (Boolean.FALSE.equals(progress.get("more_blocking"))) progress.remove("more_blocking");
+        if (progress.get("recent_op") instanceof Map<?, ?> op && progress.get("step_input") instanceof Map<?, ?> input
+            && op.get("op_id") != null && op.get("op_id").equals(input.get("op_id"))
+            && !Boolean.TRUE.equals(op.get("late_evidence"))) progress.remove("recent_op");
+        state.put("job", progress);
+        long tick = serverTickCount;
+        state.put("observed_at_tick", tick);
+        var status = cachedStatusSnapshot;
+        var identity = new ObservationStore.DeltaScopeIdentity((String) status.get("instance_id"),
+            (String) status.get("world_id"), (String) state.get("dimension"), "brief", jobId,
+            (String) status.get("owner_uuid"), (String) status.get("companion_uuid"), observationStore.currentVersion(),
+            String.join(",", watchItems(args)));
+        if (Boolean.TRUE.equals(result.get("resync_required"))) base = null;
+        var encoded = observationStore.encodeIncrementalResponse(identity, tick, base, true, state);
+        result.put("brief_state", encoded);
+        if (jobId.equals(result.get("job_id"))) {
+            result.remove("job_id");
+            result.remove("status");
+            result.remove("plan_rev");
+        }
+        return result;
     }
 
     static Map<String, Object> dispatchGetEvents(
@@ -2905,7 +2979,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     ) {
         long after;
         Set<String> watch;
+        boolean incremental;
         try {
+            incremental = briefDeltaEnabled(args, false);
             watch = watchItems(args);
             after = args != null && args.has("after") && !args.get("after").isJsonNull() ? eventOffset(args.get("after")) : 0L;
         } catch (IllegalArgumentException invalid) {
@@ -2918,7 +2994,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             && args.get("summary").getAsBoolean();
         boolean fullState = args != null && args.has("full_state") && !args.get("full_state").isJsonNull()
             && args.get("full_state").getAsBoolean();
-        boolean briefState = !watch.isEmpty() || (args != null && args.has("brief_state") && !args.get("brief_state").isJsonNull()
+        boolean briefState = incremental || !watch.isEmpty() || (args != null && args.has("brief_state") && !args.get("brief_state").isJsonNull()
             && args.get("brief_state").getAsBoolean());
         String jobId = null;
         if (args != null && args.has("job_id") && !args.get("job_id").isJsonNull()) {
@@ -2950,6 +3026,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             return error("INVALID_PARAMS", "brief_state and full_state cannot both be true");
         }
         boolean scopedAttention = jobId != null && "attention".equalsIgnoreCase(waitMode);
+        if (incremental && !scopedAttention)
+            return error("INVALID_PARAMS", "Incremental job feedback requires job_id and wait_mode=attention");
         EventCursor.PollResult poll = scopedAttention
             ? cursor.pollForJob(after, waitS, summary, jobId)
             : cursor.poll(after, waitS, waitMode, summary);
