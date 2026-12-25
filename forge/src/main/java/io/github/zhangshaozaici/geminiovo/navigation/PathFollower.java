@@ -733,7 +733,7 @@ public final class PathFollower {
     /**
      * Approaches a safe stand position that legitimately reaches target via TargetReachPolicy
      * from live eye height (getEyePosition()). Reuses the current stand position without moving
-     * if already reachable and never applies move_to's 2.0 range cap or 2-block vertical limit.
+     * if already reachable without applying walking range or vertical tolerance.
      */
     public FollowStatus startOrContinueInteraction(
         ServerLevel level,
@@ -842,7 +842,7 @@ public final class PathFollower {
     ) {
         double effectiveRange = requestedMode == GoalMode.INTERACTION
             ? TargetReachPolicy.effectiveReach(requestedKind != null ? requestedKind : TargetReachPolicy.ActionKind.BREAK, requestedMaxReach)
-            : Math.max(0.5, range);
+            : Math.max(0.0, range);
         ClipContext.Fluid effectiveFluid = requestedFluidMode != null ? requestedFluidMode : ClipContext.Fluid.NONE;
         AccessPolicy effectivePolicy = policy != null ? policy : this.accessPolicy;
         long currentTick = resolveTick(level);
@@ -1007,6 +1007,11 @@ public final class PathFollower {
             double horizThresh = isFinalWp
                 ? (goalMode == GoalMode.INTERACTION ? 0.16 : 0.25)
                 : (nextIsJump ? 0.42 : 0.45);
+            // A final cell centre can be just inside the allowed radius while the player
+            // is still outside. Keep steering instead of consuming a replan every tick.
+            if (isFinalWp && goalMode == GoalMode.MOVE_TO && !isFrontierSegment) {
+                horizThresh = Math.min(0.02, effectiveRange * 0.5);
+            }
             if (Math.hypot(dx, dz) < horizThresh && dy < dyTol) {
                 waypointIndex++;
                 stallTicks = 0;
@@ -2323,6 +2328,9 @@ public final class PathFollower {
         @Nullable Double maxReachOverride,
         @Nullable ClipContext.Fluid fluidMode, @Nullable BlockAim aim
     ) {
+        if (!hasArrivalSupport(level, companion)) {
+            return TargetReachPolicy.HitCandidate.unreachable(target, null, requestedFace, target, "No safe footing yet");
+        }
         ClipContext.Fluid effectiveFluid = fluidMode != null ? fluidMode : ClipContext.Fluid.NONE;
         if (kind == TargetReachPolicy.ActionKind.PLACE) {
             BlockPos targetMc = target.toBlockPos();
@@ -2434,9 +2442,8 @@ public final class PathFollower {
             return null;
         }
         BlockPosDto anchor = currentWaypoints.get(anchorIdx);
-        double pathGoalRange = acceptRange <= 0.75 ? Math.max(0.5, acceptRange) : Math.max(0.5, acceptRange - 0.25);
         PathSearch.PathResult tail = PathSearch.findPath(
-            tailSnap, anchor, newTarget, pathGoalRange, TAIL_REPAIR_MAX_NODES, SearchOptions.DEFAULT
+            tailSnap, anchor, newTarget, acceptRange, TAIL_REPAIR_MAX_NODES, SearchOptions.DEFAULT
         );
         if (!tail.found() || tail.waypoints().isEmpty()) {
             return null;
@@ -2488,7 +2495,7 @@ public final class PathFollower {
                 ? SearchOptions.withBudgets(clearBudget, placeBudget)
                 : SearchOptions.DEFAULT;
         }
-        if (goalMode == GoalMode.MOVE_TO && range < 1.25 && !start.equals(target)
+        if (goalMode == GoalMode.MOVE_TO && range < 1.0 && !start.equals(target)
             && !options.canClear() && !options.canPlace()
             && TerrainSnapshot.impossibleExactWalk(level, start, target, 10)) {
             this.waypoints = List.of();
@@ -2551,7 +2558,7 @@ public final class PathFollower {
             this.segmentTarget = null;
             this.segmentStartDistToGoal = Double.POSITIVE_INFINITY;
             BlockPosDto searchTarget = target;
-            double pathGoalRange = range <= 0.75 ? Math.max(0.5, range) : Math.max(0.5, range - 0.25);
+            double pathGoalRange = range;
             if (!snap.isInBounds(target.x(), target.y(), target.z())) {
                 searchTarget = TerrainSnapshot.computeFrontierTarget(start, target, snap);
                 this.isFrontierSegment = true;
@@ -2628,6 +2635,17 @@ public final class PathFollower {
         return true;
     }
 
+    /** A route may pass through the goal in midair. Recheck collision even when the last physics
+     * tick reported ground, since a supporting block may have disappeared in the meantime. */
+    public static boolean hasArrivalSupport(ServerLevel level, CompanionPlayer companion) {
+        if (!level.hasChunkAt(companion.blockPosition()) || companion.isInLava()) return false;
+        var body = companion.getBoundingBox().deflate(1e-5);
+        if (level.getBlockCollisions(companion, body).iterator().hasNext()) return false;
+        if (companion.isPassenger() || companion.isInWater() || companion.onClimbable()) return true;
+        return companion.isGrounded() && companion.hasSafeFootprint(companion.getX(), companion.getZ(), true)
+            && level.getBlockCollisions(companion, body.move(0.0, -0.001, 0.0)).iterator().hasNext();
+    }
+
     private static boolean isCloseEnough(CompanionPlayer companion, BlockPosDto target, double range) {
         double horizontal = target.horizontalDistSq(companion.getX(), companion.getZ());
         if (horizontal > range * range) return false;
@@ -2635,15 +2653,20 @@ public final class PathFollower {
         double dy = feet - target.y();
         BlockPos floor = target.toBlockPos();
         ServerLevel level = companion.serverLevel();
-        if (Math.abs(dy) <= 1.0 && level.hasChunkAt(floor)) {
-            if (dy < 0.0) floor = floor.below();
+        if (level.hasChunkAt(floor)) {
             var shape = level.getBlockState(floor).getCollisionShape(level, floor);
+            // Both the surface cell and the air above a partial block name that same surface,
+            // regardless of which side of the height change we approach from.
+            if (shape.isEmpty()) {
+                floor = floor.below();
+                shape = level.getBlockState(floor).getCollisionShape(level, floor);
+            }
             if (!shape.isEmpty()) {
                 double top = shape.max(Direction.Axis.Y);
                 if (top > 0.0 && top < 1.0) dy = feet - (floor.getY() + top);
             }
         }
-        return Math.abs(dy) <= 2.2 && horizontal + dy * dy <= range * range;
+        return PathSearch.withinWalkRange(horizontal, dy, range) && hasArrivalSupport(level, companion);
     }
 
     private static boolean hasClearProximity(ServerLevel level, CompanionPlayer companion, BlockPosDto target) {

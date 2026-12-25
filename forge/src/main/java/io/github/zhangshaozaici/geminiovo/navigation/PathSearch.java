@@ -409,8 +409,8 @@ public final class PathSearch {
         int maxPlaces = allowPlace ? Math.min(options.placeBudget(), MAX_PLACE_BUDGET) : 0;
         int placeStride = maxPlaces + 1;
 
-        double range = Math.max(0.5, acceptRange);
-        int nodeCap = Math.max(128, Math.min(maxNodes, 6000));
+        double range = Math.max(0.0, acceptRange);
+        int nodeCap = Math.max(0, Math.min(maxNodes, 6000));
 
         int tx = target.x();
         int tz = target.z();
@@ -420,7 +420,7 @@ public final class PathSearch {
         int sz = start.z();
         int sy = startFootCellY(terrain, sx, start.y(), sz);
 
-        if (isGoal(sx, sy, sz, tx, ty, tz, range, terrain)) {
+        if (terrain.isStandable(sx, sy, sz) && isGoal(sx, sy, sz, tx, ty, tz, range, terrain)) {
             WaypointAction initial = initialActionFor(terrain, sx, sy, sz);
             return PathResult.success(List.of(new BlockPosDto(sx, sy, sz)), List.of(initial), 0);
         }
@@ -438,7 +438,8 @@ public final class PathSearch {
         WaypointAction startAction = initialActionFor(terrain, sx, sy, sz);
         int startNode = arena.add(startKey, NO_PARENT, startAction, 0, 0);
         gScoreMap(gScoreByBudget, 0, 0, placeStride).put(startKey, 0.0);
-        open.push(startNode, 0.0, heuristic(sx, sy, sz, tx, ty, tz));
+        GoalBound bound = new GoalBound(tx, tz, range);
+        open.push(startNode, 0.0, bound.estimate(sx, sz));
 
         int expanded = 0;
         while (!open.isEmpty() && expanded < nodeCap) {
@@ -459,22 +460,23 @@ public final class PathSearch {
             int cy = BlockPos.getY(curKey);
             int cz = BlockPos.getZ(curKey);
 
-            if (isGoal(cx, cy, cz, tx, ty, tz, range, terrain)) {
+            if (curId != startNode && isGoal(cx, cy, cz, tx, ty, tz, range, terrain)) {
                 return reconstruct(arena, curId, expanded);
             }
 
-            expandNeighbors(curId, curG, curBreaks, curPlaces, cx, cy, cz, tx, ty, tz,
+            expandNeighbors(curId, curG, curBreaks, curPlaces, cx, cy, cz, bound,
                 terrain, options, allowClear, maxBreaks, allowPlace, maxPlaces,
                 arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
         }
 
+        if (!open.isEmpty()) return PathResult.blocked(expanded, "node_budget_exhausted (expanded=" + expanded + ")");
         return PathResult.blocked(expanded, "No safe reachable path to " + target.key() + " (expanded=" + expanded + ")");
     }
 
     /**
      * Finds a safe, loaded stand position (preferring current stand position without moving)
      * from which eye height legitimately hits the target block via TargetReachPolicy.
-     * Does NOT apply move_to's 2-block vertical truncation or PathFollower's 2.0 range cap.
+     * Uses eye-to-hit reach independently of walking range and vertical tolerance.
      */
     public static InteractionPathResult findInteractionPath(
         TerrainSnapshot terrain,
@@ -515,7 +517,7 @@ public final class PathSearch {
         boolean allowPlace = !options.mounted() && options.canPlace();
         int maxPlaces = allowPlace ? Math.min(options.placeBudget(), MAX_PLACE_BUDGET) : 0;
         int placeStride = maxPlaces + 1;
-        int nodeCap = Math.max(128, Math.min(maxNodes, 6000));
+        int nodeCap = Math.max(0, Math.min(maxNodes, 6000));
         double eyeHeight = goal.crouching()
             ? TargetReachPolicy.CROUCHING_EYE_HEIGHT
             : TargetReachPolicy.STANDING_EYE_HEIGHT;
@@ -535,7 +537,7 @@ public final class PathSearch {
         // 1. Always evaluate current stand position first and reuse without moving if already reachable.
         String lastReachFailure = null;
         boolean startOverlapsPlace = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE
-            && standOverlapsPlaceTarget(sx, sy, sz, tx, ty, tz);
+            && standOverlapsPlaceTarget(sx, terrain.standFootY(sx, sy, sz), sz, tx, ty, tz, goal.crouching());
         if (!startOverlapsPlace && isSafeInteractionStand(terrain, sx, sy, sz, goal.avoidEdgeDrop())) {
             Vec3 eye = new Vec3(sx + 0.5, terrain.standFootY(sx, sy, sz) + eyeHeight, sz + 0.5);
             double boxExpand = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE ? 1.0 : 0.0;
@@ -581,7 +583,10 @@ public final class PathSearch {
         WaypointAction startAction = initialActionFor(terrain, sx, sy, sz);
         int startNode = arena.add(startKey, NO_PARENT, startAction, 0, 0);
         gScoreMap(gScoreByBudget, 0, 0, placeStride).put(startKey, 0.0);
-        open.push(startNode, 0.0, heuristic(sx, sy, sz, tx, ty, tz));
+        double boxExpand = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE ? 1.0 : 0.0;
+        // The hit may be on a corner or on an adjacent support face.
+        GoalBound bound = new GoalBound(tx, tz, effectiveReach + 0.05 + Math.sqrt(2.0) * (0.5 + boxExpand));
+        open.push(startNode, 0.0, bound.estimate(sx, sz));
 
         int expanded = 0;
         int expandedAfterBest = 0;
@@ -593,7 +598,6 @@ public final class PathSearch {
         int bestNodeId = NO_PARENT;
         TargetReachPolicy.HitCandidate bestHit = null;
         int bestReachCount = 0;
-        double boxExpand = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE ? 1.0 : 0.0;
 
         while (!open.isEmpty() && expanded < nodeCap) {
             int curId = open.popNodeId();
@@ -624,7 +628,7 @@ public final class PathSearch {
             int cz = BlockPos.getZ(curKey);
 
             boolean overlapsPlace = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE
-                && standOverlapsPlaceTarget(cx, cy, cz, tx, ty, tz);
+                && standOverlapsPlaceTarget(cx, terrain.standFootY(cx, cy, cz), cz, tx, ty, tz, goal.crouching());
             if (!overlapsPlace && isSafeInteractionStand(terrain, cx, cy, cz, goal.avoidEdgeDrop())
                 && !(cx == sx && cy == sy && cz == sz)) {
                 Vec3 eye = new Vec3(cx + 0.5, terrain.standFootY(cx, cy, cz) + eyeHeight, cz + 0.5);
@@ -670,7 +674,7 @@ public final class PathSearch {
                 }
             }
 
-            expandNeighbors(curId, curG, curBreaks, curPlaces, cx, cy, cz, tx, ty, tz,
+            expandNeighbors(curId, curG, curBreaks, curPlaces, cx, cy, cz, bound,
                 terrain, options, allowClear, maxBreaks, allowPlace, maxPlaces,
                 arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
         }
@@ -685,6 +689,9 @@ public final class PathSearch {
                 false
             );
         }
+        if (!open.isEmpty() && expanded >= nodeCap && (lastReachFailure == null || !lastReachFailure.endsWith("budget_exhausted"))) {
+            return InteractionPathResult.blocked(expanded, "node_budget_exhausted (expanded=" + expanded + ")");
+        }
         String reason = lastReachFailure != null
             ? lastReachFailure
             : "No safe reachable stand position for " + target.key() + " (expanded=" + expanded + ")";
@@ -692,7 +699,14 @@ public final class PathSearch {
     }
 
     public static boolean standOverlapsPlaceTarget(int sx, int sy, int sz, int tx, int ty, int tz) {
-        return sx == tx && sz == tz && (sy == ty || sy + 1 == ty);
+        return standOverlapsPlaceTarget(sx, sy, sz, tx, ty, tz, false);
+    }
+
+    private static boolean standOverlapsPlaceTarget(
+        int sx, double feet, int sz, int tx, int ty, int tz, boolean crouching
+    ) {
+        double height = crouching ? 1.5 : 1.8;
+        return sx == tx && sz == tz && feet < ty + 1.0 && feet + height > ty;
     }
 
     public static boolean isSafeInteractionStand(
@@ -803,7 +817,7 @@ public final class PathSearch {
         int curBreaks,
         int curPlaces,
         int cx, int cy, int cz,
-        int tx, int ty, int tz,
+        GoalBound bound,
         TerrainSnapshot terrain,
         SearchOptions options,
         boolean allowClear,
@@ -830,16 +844,16 @@ public final class PathSearch {
                     if (terrain.get(cx, cy + 1, cz) == TerrainSnapshot.CellKind.LADDER
                         && terrain.isPassableBody(cx, cy + 2, cz)) {
                         relax(curId, curG, curBreaks, curPlaces, cx, cy + 1, cz, COST_CLIMB_UP, WaypointAction.CLIMB,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     }
                     if (terrain.get(cx, cy - 1, cz) == TerrainSnapshot.CellKind.LADDER) {
                         relax(curId, curG, curBreaks, curPlaces, cx, cy - 1, cz, COST_CLIMB_DOWN, WaypointAction.CLIMB,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     }
                 } else if (terrain.get(cx, cy - 1, cz) == TerrainSnapshot.CellKind.LADDER
                     && terrain.isPassableBody(cx, cy, cz)) {
                     relax(curId, curG, curBreaks, curPlaces, cx, cy - 1, cz, COST_CLIMB_DOWN, WaypointAction.CLIMB,
-                        tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                        bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                 }
             }
 
@@ -855,7 +869,7 @@ public final class PathSearch {
                 && terrain.get(cx, cy + 2, cz) != TerrainSnapshot.CellKind.HAZARD) {
                 relax(curId, curG, curBreaks, curPlaces + 1, cx, cy + 1, cz,
                     COST_PLACE_BLOCK + COST_JUMP, WaypointAction.PLACE_BLOCK,
-                    tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                    bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
             }
 
             // 2. Water vertical swimming (up / down)
@@ -863,11 +877,11 @@ public final class PathSearch {
                 if (TerrainSnapshot.isWaterKind(terrain.get(cx, cy + 1, cz))
                     && terrain.isPassableBody(cx, cy + 2, cz)) {
                     relax(curId, curG, curBreaks, curPlaces, cx, cy + 1, cz, COST_WATER_UP, WaypointAction.SWIM,
-                        tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                        bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                 }
                 if (TerrainSnapshot.isWaterKind(terrain.get(cx, cy - 1, cz))) {
                     relax(curId, curG, curBreaks, curPlaces, cx, cy - 1, cz, COST_WATER_DOWN, WaypointAction.SWIM,
-                        tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                        bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                 }
             }
 
@@ -880,7 +894,7 @@ public final class PathSearch {
                 // 3a. Openable wooden door or fence gate (never iron doors; disallowed when mounted)
                 if (!options.mounted() && terrain.requiresDoorOpen(nx, cy, nz)) {
                     relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, COST_OPEN_DOOR, WaypointAction.OPEN_DOOR,
-                        tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                        bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     continue;
                 }
 
@@ -888,15 +902,15 @@ public final class PathSearch {
                 if (terrain.isStandable(nx, cy, nz)) {
                     if (TerrainSnapshot.isWaterKind(destSame)) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, COST_WATER, WaypointAction.SWIM,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     } else if (destSame == TerrainSnapshot.CellKind.LADDER) {
                         if (!options.mounted()) {
                             relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, COST_CLIMB_UP, WaypointAction.CLIMB,
-                                tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                                bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                         }
                     } else if (TerrainSnapshot.isWaterKind(curKind)) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, COST_WATER_EXIT, WaypointAction.SWIM,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     } else if (destSame == TerrainSnapshot.CellKind.SLAB_BOTTOM
                         || destSame == TerrainSnapshot.CellKind.STAIRS) {
                         double dh = terrain.standFootY(nx, cy, nz) - curFootY;
@@ -905,7 +919,7 @@ public final class PathSearch {
                             double cost = sneak ? COST_SNEAK : COST_SLAB_WALK;
                             WaypointAction act = sneak ? WaypointAction.SNEAK : WaypointAction.WALK;
                             relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, cost, act,
-                                tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                                bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                         }
                     } else {
                         boolean sneak = (destSame != TerrainSnapshot.CellKind.DOOR_OPEN)
@@ -913,7 +927,7 @@ public final class PathSearch {
                         double cost = sneak ? COST_SNEAK : COST_WALK;
                         WaypointAction act = sneak ? WaypointAction.SNEAK : WaypointAction.WALK;
                         relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, cost, act,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     }
                     continue;
                 }
@@ -926,11 +940,11 @@ public final class PathSearch {
                     if (curKind == TerrainSnapshot.CellKind.LADDER) {
                         if (!options.mounted()) {
                             relax(curId, curG, curBreaks, curPlaces, nx, cy + 1, nz, COST_CLIMB_UP, WaypointAction.CLIMB,
-                                tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                                bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                         }
                     } else if (TerrainSnapshot.isWaterKind(curKind)) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy + 1, nz, COST_WATER_EXIT_UP, WaypointAction.SWIM,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     } else if (dh <= 0.6001
                         || (curKind == TerrainSnapshot.CellKind.STAIRS
                             && (destUp == TerrainSnapshot.CellKind.STAIRS
@@ -938,10 +952,10 @@ public final class PathSearch {
                                 || destUp == TerrainSnapshot.CellKind.SLAB_BOTTOM
                                 || destUp == TerrainSnapshot.CellKind.DOOR_OPEN))) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy + 1, nz, COST_STEP_UP_WALK, WaypointAction.WALK,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     } else if (dh <= 1.25) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy + 1, nz, COST_JUMP, WaypointAction.JUMP,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     }
                     continue;
                 }
@@ -977,7 +991,7 @@ public final class PathSearch {
                                 cost = 1.0 + drop * (drop == 3 ? 0.6 : 0.35);
                             }
                             relax(curId, curG, curBreaks, curPlaces, nx, ny, nz, cost, act,
-                                tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                                bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                             break;
                         }
                         if (atLanding != TerrainSnapshot.CellKind.PASSABLE) {
@@ -1000,7 +1014,7 @@ public final class PathSearch {
                             && terrain.isPassableBody(lx, cy + 2, lz)
                             && terrain.standFootY(lx, cy, lz) - curFootY <= 0.6001) {
                             relax(curId, curG, curBreaks, curPlaces, lx, cy, lz, COST_GAP_JUMP, WaypointAction.JUMP,
-                                tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                                bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                         }
                     }
                     // 3g. Guarded PLACE_BLOCK bridging across gap / void / non-hazard water (multi-block chains bounded by placeBudget)
@@ -1013,7 +1027,7 @@ public final class PathSearch {
                         && terrain.isReplaceableForPlace(nx, cy - 1, nz)) {
                         relax(curId, curG, curBreaks, curPlaces + 1, nx, cy, nz,
                             COST_PLACE_BLOCK, WaypointAction.PLACE_BLOCK,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     }
                     continue;
                 }
@@ -1024,7 +1038,7 @@ public final class PathSearch {
                     if (neededBreaks > 0 && curBreaks + neededBreaks <= maxBreaks) {
                         relax(curId, curG, curBreaks + neededBreaks, curPlaces, nx, cy, nz,
                             COST_CLEAR_BLOCK * neededBreaks, WaypointAction.CLEAR_BLOCK,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     }
                     // Staircase up clearing onto (nx, cy + 1, nz)
                     if (!options.mounted() && terrain.isPassableBody(cx, cy + 2, cz)
@@ -1033,7 +1047,7 @@ public final class PathSearch {
                         if (upBreaks > 0 && curBreaks + upBreaks <= maxBreaks) {
                             relax(curId, curG, curBreaks + upBreaks, curPlaces, nx, cy + 1, nz,
                                 COST_CLEAR_BLOCK * upBreaks + COST_JUMP, WaypointAction.CLEAR_BLOCK,
-                                tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                                bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                         }
                     }
                     // Staircase down clearing into (nx, cy - 1, nz)
@@ -1043,7 +1057,7 @@ public final class PathSearch {
                         if (downBreaks > 0 && curBreaks + downBreaks <= maxBreaks) {
                             relax(curId, curG, curBreaks + downBreaks, curPlaces, nx, cy - 1, nz,
                                 COST_CLEAR_BLOCK * downBreaks + 0.5, WaypointAction.CLEAR_BLOCK,
-                                tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                                bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                         }
                     }
                 }
@@ -1063,10 +1077,10 @@ public final class PathSearch {
                     && terrain.isPassableColumn(cx, cy, cz + d[1])) {
                     if (TerrainSnapshot.isWaterKind(dest)) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, COST_DIAG * COST_WATER, WaypointAction.SWIM,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     } else if (TerrainSnapshot.isWaterKind(curKind)) {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy, nz, COST_DIAG * COST_WATER_EXIT, WaypointAction.SWIM,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     } else if (dest == TerrainSnapshot.CellKind.SLAB_BOTTOM
                         || dest == TerrainSnapshot.CellKind.STAIRS) {
                         double dh = terrain.standFootY(nx, cy, nz) - curFootY;
@@ -1075,7 +1089,7 @@ public final class PathSearch {
                             relax(curId, curG, curBreaks, curPlaces, nx, cy, nz,
                                 sneak ? COST_DIAG * COST_SNEAK : COST_DIAG * COST_SLAB_WALK,
                                 sneak ? WaypointAction.SNEAK : WaypointAction.WALK,
-                                tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                                bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                         }
                     } else {
                         boolean sneak = (dest != TerrainSnapshot.CellKind.DOOR_OPEN)
@@ -1083,7 +1097,7 @@ public final class PathSearch {
                         relax(curId, curG, curBreaks, curPlaces, nx, cy, nz,
                             sneak ? COST_DIAG * COST_SNEAK : COST_DIAG,
                             sneak ? WaypointAction.SNEAK : WaypointAction.WALK,
-                            tx, ty, tz, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+                            bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     }
                 }
             }
@@ -1138,14 +1152,17 @@ public final class PathSearch {
     }
 
     private static boolean isGoal(int x, int y, int z, int tx, int ty, int tz, double range, TerrainSnapshot terrain) {
-        double dx = (x + 0.5) - (tx + 0.5);
-        double dy = (y + 0.5) - (ty + 0.5);
-        double dz = (z + 0.5) - (tz + 0.5);
-        double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        if (dist > range || Math.abs(y - ty) > 2) {
-            return false;
-        }
-        return hasLineOfSight(terrain, x, y, z, tx, ty, tz, dist);
+        double dx = x - tx;
+        double dz = z - tz;
+        double horizontalSq = dx * dx + dz * dz;
+        if (horizontalSq > range * range) return false;
+        double dy = terrain.standFootY(x, y, z) - terrain.standFootY(tx, ty, tz);
+        return withinWalkRange(horizontalSq, dy, range)
+            && hasLineOfSight(terrain, x, y, z, tx, ty, tz, Math.sqrt(horizontalSq + dy * dy));
+    }
+
+    static boolean withinWalkRange(double horizontalSq, double dy, double range) {
+        return Math.abs(dy) <= 2.2 && horizontalSq + dy * dy <= range * range;
     }
 
     private static boolean hasLineOfSight(
@@ -1183,11 +1200,19 @@ public final class PathSearch {
         return true;
     }
 
-    private static double heuristic(int ax, int ay, int az, int bx, int by, int bz) {
-        double dx = ax - bx;
-        double dy = ay - by;
-        double dz = az - bz;
-        return Math.sqrt(dx * dx + dy * dy + dz * dz);
+    // Each edge costs at least its horizontal octile length, even on a drop.
+    // Subtract the maximum octile length inside the allowed disk. For radii below
+    // one cell only the target column can qualify. Visibility may narrow this set.
+    private record GoalBound(int x, int z, double range) {
+        private static final double DIAGONAL_EXTRA = COST_DIAG - COST_WALK;
+        private static final double MAX_OCTILE_PER_BLOCK = Math.hypot(COST_WALK, DIAGONAL_EXTRA);
+
+        double estimate(int fromX, int fromZ) {
+            double dx = Math.abs(fromX - x);
+            double dz = Math.abs(fromZ - z);
+            double octile = COST_WALK * Math.max(dx, dz) + DIAGONAL_EXTRA * Math.min(dx, dz);
+            return range < 1.0 ? octile : Math.max(0.0, octile - range * MAX_OCTILE_PER_BLOCK);
+        }
     }
 
     private static boolean isClosedDominated(
@@ -1246,7 +1271,7 @@ public final class PathSearch {
         int nx, int ny, int nz,
         double stepCost,
         WaypointAction action,
-        int tx, int ty, int tz,
+        GoalBound bound,
         TerrainSnapshot terrain,
         SearchOptions options,
         NodeArena arena,
@@ -1270,7 +1295,7 @@ public final class PathSearch {
         if (tentativeG < gMap.get(nextKey)) {
             gMap.put(nextKey, tentativeG);
             int nextId = arena.add(nextKey, curId, action, nextBreaks, nextPlaces);
-            open.push(nextId, tentativeG, tentativeG + heuristic(nx, ny, nz, tx, ty, tz));
+            open.push(nextId, tentativeG, tentativeG + bound.estimate(nx, nz));
         }
     }
 
