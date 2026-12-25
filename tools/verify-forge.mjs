@@ -3,7 +3,7 @@
 import { loopbackPort, startWitness } from "./observer/witness.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
   throw Error("Observer opens Minecraft and may capture the mouse. Run only on an available desktop with --open-game-window.");
@@ -27,7 +27,7 @@ const home = path.join(dir, "home");
 const evidence = path.join(root, "build", "verification", path.basename(dir) + ".json");
 const proof = { feature: mode, forge: version("forge_version"), mod: version("mod_version"), checks: [] };
 let child, ended, exit, closed = false, lastError = "", endpoint, session, seq = 0;
-const endpointFile = path.join(home, "runtime-endpoint.json");
+let endpointFile;
 function check(value, label, data = {}) {
   if (!value) throw Error(label);
   proof.checks.push({ label, ...data });
@@ -68,7 +68,9 @@ async function seed() {
   await writeFile(path.join(home, "binding.json"), JSON.stringify({ owner_uuid: randomUUID(), owner_name: "TestHost" }));
 }
 
-async function launch() {
+async function launch(runDir = dir) {
+  const runHome = path.join(runDir, "home");
+  endpointFile = path.join(runHome, "runtime-endpoint.json");
   endpoint = session = undefined;
   closed = false;
   exit = undefined;
@@ -76,7 +78,7 @@ async function launch() {
   const win = process.platform === "win32";
   const flags = ["--console=plain", "--no-daemon", "-x", "downloadAssets", ...(process.argv.includes("--offline") ? ["--offline"] : []), "runServer"];
   child = spawn(win ? "cmd.exe" : "./gradlew", win ? ["/d", "/c", "gradlew.bat", ...flags] : flags, {
-    cwd: root, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_VERIFY_DIR: dir, GEMINI_OVO_FORGE_HOME: home,
+    cwd: root, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_VERIFY_DIR: runDir, GEMINI_OVO_FORGE_HOME: runHome,
       GEMINI_OVO_VERIFY_REFRESH: refresh ?? "hybrid",
       GEMINI_OVO_VERIFY_JFR: String(mode === "profile" && !process.argv.includes("--no-jfr")) },
   });
@@ -272,7 +274,7 @@ async function drive() {
     const { verifyRefs } = await import("./verify-refs.mjs");
     await verifyRefs({ call, check, command: line => child.stdin.write(line + "\n") });
   }
-  if (mode === "all" || mode === "goals") {
+  if (mode === "all" || mode === "goals" || mode === "journey") {
     const { verifyGoals } = await import("./verify-goals.mjs");
     await verifyGoals({ call, check, command: line => child.stdin.write(line + "\n") });
   }
@@ -846,12 +848,12 @@ async function drive() {
     origin = (await call("companion_status")).position;
   }
   let checkRouteAfterRestart;
-  if (mode === "all" || mode === "reroute") {
+  if (mode === "all" || mode === "reroute" || mode === "journey") {
     const { verifyReroute } = await import("./verify-reroute.mjs");
     checkRouteAfterRestart = await verifyReroute({ call, check, child });
     origin = (await call("companion_status")).position;
   }
-  if (mode === "all" || mode === "stop" || mode === "memory" || mode === "reroute") {
+  if (mode === "all" || mode === "stop" || mode === "memory" || mode === "reroute" || mode === "journey") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });
     await call("stop");
     const state = await call("companion_status");
@@ -933,6 +935,28 @@ try {
   await launch();
   await doctor();
   if (mode !== "doctor") await drive();
+  if (mode === "journey" || mode === "all") {
+    const { verifyJourney } = await import("./verify-journey.mjs");
+    const world = endpoint.world_id;
+    await verifyJourney({ call, check, switchSession, command: line => child.stdin.write(line + "\n"),
+      async restartCopy(name) {
+        const previous = endpoint.instance_id;
+        await shutdown();
+        await rm(endpointFile, { force: true });
+        const copy = path.join(dir, name);
+        const copyHome = path.join(copy, "home");
+        await mkdir(copyHome, { recursive: true });
+        await copyFile(path.join(home, "binding.json"), path.join(copyHome, "binding.json"));
+        for (const file of ["world", "server.properties", "eula.txt"])
+          await cp(path.join(dir, file), path.join(copy, file), { recursive: true });
+        await launch(copy);
+        await doctor(true);
+        check(world === endpoint.world_id && previous !== endpoint.instance_id, "new process on a copy of the stopped save");
+        await call("companion_join");
+        return copyHome;
+      }
+    });
+  }
   proof.passed = true;
 } catch (error) {
   proof.passed = false;

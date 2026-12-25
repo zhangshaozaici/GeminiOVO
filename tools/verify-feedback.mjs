@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 
-async function withBridge(home, run) {
+export async function withBridge(home, run) {
   const script = fileURLToPath(new URL("../plugin/forge-mcp-bridge.mjs", import.meta.url));
   const child = spawn(process.execPath, [script], { windowsHide: true, stdio: ["pipe", "pipe", "ignore"],
     env: { ...process.env, GEMINI_OVO_FORGE_HOME: home, GEMINI_OVO_BRIDGE_INLINE_WAIT: "" } });
@@ -29,9 +29,10 @@ async function withBridge(home, run) {
   });
   try {
     await request("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "play-test", version: "1" } });
-    await run(async (name, args) => {
+    await run(async (name, args, measure) => {
       const result = await request("tools/call", { name, arguments: args });
       if (args.compact && result.structuredContent) throw Error("Repeated bridge JSON");
+      measure?.(Buffer.byteLength(JSON.stringify({ name, arguments: args })), Buffer.byteLength(result.content[0].text));
       return JSON.parse(result.content[0].text);
     });
   } finally {
