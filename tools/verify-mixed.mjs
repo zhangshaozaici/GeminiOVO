@@ -41,14 +41,25 @@ export async function verifyMixed({ call, check, child }) {
       await read() === (placing ? "glass air air bedrock" : "glass air glass bedrock"));
   };
   const args = (id, step, breaks, places, wait_s = 15) => ({
-    request_id: "mixed-" + id, wait_s, steps: [{ id, auto_approach: true, ...step }],
+    request_id: "mixed-" + id, wait_s, steps: [{ id, ...step }],
     budget: { max_steps: 1, max_ticks: 260, break_budget: breaks, place_budget: places }
   });
   const query = async ({ job_id }) => call("plan_query", { job_id });
   const both = { allow_clear: true, allow_place: true };
-  const dig = { type: "break_block", pos: target, face: "west", ensure: true };
-  const place = { type: "place_block", pos: target, face: "west", item_id: "minecraft:cobblestone", ensure: true };
+  const dig = { type: "break_block", pos: target, face: "west", ensure: true, auto_approach: true };
+  const place = { type: "place_block", pos: target, face: "west", item_id: "minecraft:cobblestone",
+    ensure: true, auto_approach: true };
   const submit = async params => query(await call("plan_submit", params));
+  const history = async job => {
+    const { spatial } = await call("observe", { scope: "spatial", job_id: job.job_id });
+    const purposes = ["clear", "bridge", "target"];
+    const edits = job.receipt.operations.filter(op => op.kind !== "select_hotbar");
+    check(!spatial.truncated && !spatial.unreadable && spatial.entries.length === 3 &&
+      edits.length === 3 && edits.every((op, i) => spatial.entries.some(e => e.op_id === op.op_id &&
+        e.source === op.kind && e.purpose === purposes[i] && e.step_id === op.step_id &&
+        e.tick === op.settled_at_tick && coords(e.pos) === coords(cells[i]))),
+      "each change is attributed to the right position and operation for " + edits[2].kind);
+  };
   const blocked = async (id, step, breaks, places, protectedCell) => {
     if (protectedCell) await call("protection", { action: "set_zone", name: "mixed", min: protectedCell, max: protectedCell });
     const denied = await submit(args(id, step, breaks, places));
@@ -78,6 +89,7 @@ export async function verifyMixed({ call, check, child }) {
   check(ops.map(op => op.kind).join() === "path_clear,path_scaffold,break_block" &&
     ops.every((op, i) => op.effects === "confirmed" && (!i || op.issued_at_tick > ops[i-1].settled_at_tick)),
     "path and target operations settle separately");
+  await history(job);
   const hand = (await call("get_events", { brief_state: true, summary: true })).brief_state.main_hand;
   const replay = await submit(request);
   check(hand?.item_id === "minecraft:iron_pickaxe" && replay.job_id === job.job_id &&
@@ -94,6 +106,33 @@ export async function verifyMixed({ call, check, child }) {
     built.receipt.operations.map(op => op.kind).join() === "path_clear,path_scaffold,place_block" &&
     built.receipt.operations.every(op => op.effects === "confirmed"),
     "placement uses the requested block and charges the bridge separately");
+  await history(built);
+
+  await reset();
+  const walk = { type: "move_to", pos: at(8, 0), range: 0.45 };
+  const unchanged = await submit(args("walk", walk, 1, 1));
+  check(unchanged.status === "blocked" && unchanged.receipt.operations.length === 0 &&
+    await read() === "glass air glass bedrock", "movement also requires explicit grants");
+  const moved = await submit(args("move", { ...walk, ...both }, 1, 1));
+  check(moved.status === "completed" && coords(await here()) === coords(walk.pos) &&
+    moved.receipt.operations.map(op => op.kind).join() === "path_clear,path_scaffold" &&
+    await count("dirt") === 0 && await read() === "air dirt glass bedrock",
+    "ordinary movement uses the same two edits and leaves the distant target untouched");
+
+  await reset();
+  command(`setblock ${coords(target)} lever[face=wall,facing=west,powered=false]`);
+  const lever = async () => (await call("observe", { scope: "blocks", block_pos: target, radius: 1,
+    vertical_radius: 1, item_filter: "minecraft:lever", detail: "full" })).blocks.blocks
+    .find(b => coords(b.pos) === coords(target))?.properties.powered;
+  await until(async () => await lever() === "false");
+  const clicked = await submit(args("click", { type: "use_block", pos: target,
+    auto_approach: true, empty_hand: true, ...both }, 1, 1));
+  check(clicked.status === "completed" && (await here()).x >= x + 5 && await lever() === "true" &&
+    clicked.receipt.operations.map(op => op.kind).join() === "path_clear,path_scaffold,select_hotbar,use_block" &&
+    clicked.receipt.operations.every(op => op.effects === "confirmed") && await count("iron_pickaxe") === 1 &&
+    await count("dirt") === 0 && await read() === "air dirt lever bedrock",
+    "a single empty-hand click uses both route grants and keeps the wall attachment");
+  await history(clicked);
 
   await reset();
   const resume = await call("plan_submit", args("resume", { ...dig, ...both }, 2, 1, 0));
