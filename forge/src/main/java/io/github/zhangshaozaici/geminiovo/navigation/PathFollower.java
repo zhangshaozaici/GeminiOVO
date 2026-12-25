@@ -74,7 +74,11 @@ public final class PathFollower {
     public record Motion(double vx, double vz, boolean jump, boolean sprint, boolean sneak,
                          boolean climbUp, boolean climbDown, boolean swimUp, float yaw, float pitch) {}
     public enum Change { CLEAR, SCAFFOLD, DOOR }
-    public record BlockRequest(Change kind, BlockPosDto pos, Direction face, int budget) {}
+    public record BlockRequest(Change kind, BlockPosDto pos, Direction face, int budget, boolean pillar) {
+        public BlockRequest(Change kind, BlockPosDto pos, Direction face, int budget) {
+            this(kind, pos, face, budget, false);
+        }
+    }
 
     /** The owning executor can deny a proposed action even after search has succeeded. */
     public interface Output {
@@ -1575,7 +1579,7 @@ public final class PathFollower {
                 lastReason = livePillarLook.failureReason();
                 return FollowStatus.MOVING;
             }
-            WorldInteractions.ActionResult res = output.perform(companion, new BlockRequest(Change.SCAFFOLD, placeDto, Direction.UP, budgetNow));
+            WorldInteractions.ActionResult res = output.perform(companion, new BlockRequest(Change.SCAFFOLD, placeDto, Direction.UP, budgetNow, true));
             if (!res.ok()) {
                 if (res.status() == WorldInteractions.Status.PROTECTION_DENIED
                     || res.status() == WorldInteractions.Status.BUDGET_EXHAUSTED) {

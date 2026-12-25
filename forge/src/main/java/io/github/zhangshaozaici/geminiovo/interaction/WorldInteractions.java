@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.interaction;
 
+import io.github.zhangshaozaici.geminiovo.model.BlockChange;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
@@ -230,15 +231,26 @@ public final class WorldInteractions {
         }
     }
 
-    public record BreakTickResult(Status status, String detail, @Nullable BreakSession session) {}
+    public record BreakTickResult(Status status, String detail, @Nullable BreakSession session,
+                                  @Nullable BlockChange change) {
+        public BreakTickResult(Status status, String detail, @Nullable BreakSession session) {
+            this(status, detail, session, null);
+        }
+    }
 
     public record ActionResult(
         Status status,
         String detail,
         @Nullable String beforeBlockId,
         @Nullable String expectedAfterBlockId,
-        boolean placedSideEffect
+        boolean placedSideEffect,
+        @Nullable BlockChange change
     ) {
+        public ActionResult(Status status, String detail, @Nullable String beforeBlockId,
+                            @Nullable String expectedAfterBlockId, boolean placedSideEffect) {
+            this(status, detail, beforeBlockId, expectedAfterBlockId, placedSideEffect, null);
+        }
+
         public ActionResult(
             Status status,
             String detail,
@@ -513,7 +525,8 @@ public final class WorldInteractions {
                 if (!afterStart.equals(state)) {
                     companion.inventoryMenu.broadcastChanges();
                     return new BreakTickResult(Status.COMPLETED_ACTION,
-                        "block_changed: " + currentBlockId + " -> " + blockIdOf(afterStart) + " at " + pos.key(), null);
+                        "block_changed: " + currentBlockId + " -> " + blockIdOf(afterStart) + " at " + pos.key(), null,
+                        BlockChange.capture(AccessPolicy.dimensionIdOf(level), pos, state, afterStart));
                 }
                 abortBlockBreak(companion, level, session);
                 return new BreakTickResult(Status.FAILED, "Server rejected instant block break at " + pos.key(), null);
@@ -565,7 +578,8 @@ public final class WorldInteractions {
         if (!afterStop.equals(state)) {
             clearBreakSessionState(existingSession);
             return new BreakTickResult(Status.COMPLETED_ACTION,
-                "block_changed: " + currentBlockId + " -> " + blockIdOf(afterStop) + " at " + pos.key(), null);
+                "block_changed: " + currentBlockId + " -> " + blockIdOf(afterStop) + " at " + pos.key(), null,
+                BlockChange.capture(AccessPolicy.dimensionIdOf(level), pos, state, afterStop));
         }
         abortBlockBreak(companion, level, existingSession);
         return new BreakTickResult(Status.FAILED,
@@ -822,7 +836,8 @@ public final class WorldInteractions {
                     + blockIdOf(beforeState) + " -> " + blockIdOf(afterState) + " at " + placePos.key(),
                 check.beforeBlockId(),
                 blockIdOf(afterState),
-                blockChanged || handChanged
+                blockChanged || handChanged,
+                BlockChange.capture(AccessPolicy.dimensionIdOf(level), placePos, beforeState, afterState)
             );
         }
         if (handChanged || blockChanged) {
@@ -1154,12 +1169,22 @@ public final class WorldInteractions {
         boolean placedSideEffect = isActualPlacementSideEffect(mayPlace, placedAtAdjacent, replacedTarget, handOrInvChanged);
 
         if (!changes.isEmpty()) {
+            // A click can place next to the hit cell. Inventory/menu changes alone have no block evidence.
+            BlockChange change = null;
+            if (placedSideEffect && placedAtAdjacent && level.hasChunkAt(adjPos)) {
+                change = BlockChange.capture(AccessPolicy.dimensionIdOf(level), BlockPosDto.from(adjPos),
+                    adjBefore, level.getBlockState(adjPos));
+            } else if (!level.getBlockState(mcPos).equals(targetBefore)) {
+                change = BlockChange.capture(AccessPolicy.dimensionIdOf(level), pos,
+                    targetBefore, level.getBlockState(mcPos));
+            }
             return new ActionResult(
                 Status.COMPLETED_ACTION,
                 "use_block verified (" + String.join(",", changes) + ") at " + pos.key(),
                 check.beforeBlockId(),
                 null,
-                placedSideEffect
+                placedSideEffect,
+                change
             );
         }
         return new ActionResult(

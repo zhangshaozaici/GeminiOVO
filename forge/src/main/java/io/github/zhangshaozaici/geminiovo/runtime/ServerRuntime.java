@@ -32,6 +32,8 @@ import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
 import net.minecraft.world.phys.Vec3;
 import io.github.zhangshaozaici.geminiovo.network.GeminiNetwork;
+import io.github.zhangshaozaici.geminiovo.model.BlockChange;
+import io.github.zhangshaozaici.geminiovo.perception.BlockHistory;
 import io.github.zhangshaozaici.geminiovo.perception.EnvironmentMemory;
 import io.github.zhangshaozaici.geminiovo.perception.ObservationStore;
 import io.github.zhangshaozaici.geminiovo.perception.WorldObservation;
@@ -134,6 +136,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final OperationJournal operationJournal;
     private final ObservationStore observationStore;
     private final EnvironmentMemory environmentMemory;
+    private final BlockHistory blockHistory;
     private final SelfRescueController selfRescueController;
     private final WorldObservation worldObservation;
     private final CompanionLifecycle companionLifecycle;
@@ -244,6 +247,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
         this.evidenceBus = new PacketEvidenceBus();
         this.operationJournal = new OperationJournal();
+        this.blockHistory = companionStore.blockHistory();
+        this.operationJournal.setBlockListener(write -> {
+            blockHistory.record(historyScope(write.change().dimension()), write);
+            companionStore.setDirty();
+        });
 
         this.observationStore = new ObservationStore();
         this.environmentMemory = new EnvironmentMemory(this.accessPolicy);
@@ -1054,7 +1062,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         );
         Map<String, Object> observeProps = new LinkedHashMap<>();
         observeProps.put("scope", Map.of("type", "string", "enum", List.of(
-            "world", "inventory", "container", "recipes", "menu", "catalog", "memory",
+            "world", "inventory", "container", "recipes", "menu", "catalog", "memory", "spatial",
             "blocks", "schematic", "actions", "all"
         )));
         observeProps.put("radius", Map.of("type", "integer"));
@@ -1062,6 +1070,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("block_pos", Map.of("type", "object"));
         observeProps.put("block_positions", Map.of("type", "array", "minItems", 1, "maxItems", MAX_CONTAINER_POSITIONS,
             "items", Map.of("type", "object"), "description", "container only, returns containers in request order instead of container."));
+        observeProps.put("source", Map.of("type", "string", "description",
+            "spatial only: place_block, break_block, use_block, path_clear, path_scaffold, path_door or rescue_clear"));
+        observeProps.put("job_id", Map.of("type", "string", "description", "spatial only: original job"));
         observeProps.put("item_filter", Map.of("type", "string"));
         observeProps.put("recipe_id", Map.of("type", "string"));
         observeProps.put("item_tag", Map.of("type", "string"));
@@ -1125,7 +1136,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("request_id", Map.of("type", "string")), List.of()),
             toolDef("companion_status", "Read current companion survival state, binding, active jobs, Kotlin engine, and optional runtime metrics.",
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
-            toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id.",
+            toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, block_pos exact or radius box, item_filter before/after, source, job_id, limit <=64. Check stale, unreadable and truncated.",
                 observeProps, List.of("scope")),
             toolDef("plan_submit", "Batch authorized steps with request_id and budgets. wait_s=15, after and compact=true return events, cursor and brief_state.job without repeated inventory. For rows use for_each_pos. Check status and delivery. Never replay on timeout.",
                 Map.of(
@@ -1477,6 +1488,19 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return out;
     }
 
+    private static BlockHistory.Query spatialQuery(JsonObject args, BlockPosDto center) {
+        int radius = args.has("radius") ? PositionBatch.integer(args, "radius") : 0;
+        int height = args.has("vertical_radius") ? PositionBatch.integer(args, "vertical_radius") : radius;
+        boolean bounded = args.has("block_pos") || args.has("radius") || args.has("vertical_radius");
+        return new BlockHistory.Query(bounded ? center : null, radius, height,
+            optString(args, "source"), optString(args, "job_id"), optString(args, "item_filter"),
+            args.has("limit") ? PositionBatch.integer(args, "limit") : 16);
+    }
+
+    private BlockHistory.Scope historyScope(String dimension) {
+        return new BlockHistory.Scope(worldId, companionStore.getCompanionUuid(), ownerRegistry.getOwnerUuid(), dimension);
+    }
+
     private Map<String, Object> handleObserve(JsonObject args) {
         if (args == null || !args.has("scope") || args.get("scope").isJsonNull()) {
             return error("INVALID_PARAMS", "observe requires 'scope'");
@@ -1519,9 +1543,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         boolean wantDelta = args.has("want_delta") && !args.get("want_delta").isJsonNull()
             ? args.get("want_delta").getAsBoolean() : baseId != null && !baseId.isBlank();
         BlockPosDto openContainerPos = actionExecutor.getOpenContainerPos();
-        String normalizedQuery = normalizeObserveQueryKey(
-            scope, args, center, requestedDim, blockPos, openContainerPos, environmentMemory.revision()
-        );
+        String normalizedQuery;
+        try {
+            normalizedQuery = normalizeObserveQueryKey(
+                scope, args, center, requestedDim, blockPos, openContainerPos, environmentMemory.revision()
+            );
+        } catch (IllegalArgumentException invalid) {
+            return error("INVALID_PARAMS", invalid.getMessage());
+        }
         Map<String, Object> fullPayload;
         if (!shouldCacheSameTickObserveScope(scope)) {
             fullPayload = computeObserve(scope, args, comp, targetLevel, targetDimId, center, requestedDim, blockPos, itemFilter, radius);
@@ -1579,7 +1608,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public static boolean shouldCacheSameTickObserveScope(@Nullable String scope) {
-        return !"container".equals(scope) && !"menu".equals(scope);
+        return !"container".equals(scope) && !"menu".equals(scope) && !"spatial".equals(scope);
     }
 
     public static String normalizeObserveQueryKey(
@@ -1654,6 +1683,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 yield "kind=" + kind + "|q=" + query + "|mod=" + modId + "|tag=" + tag
                     + "|detail=" + detail + "|lim=" + limit + "|off=" + offset;
             }
+            case "spatial" -> PRETTY_GSON.toJson(spatialQuery(args, center));
             case "memory" -> {
                 String dimFilter = (requestedDim == null || requestedDim.isBlank())
                     ? "*" : AccessPolicy.normalizeDimension(requestedDim);
@@ -2068,6 +2098,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             out.put("catalog", catMap);
         }
 
+        if ("spatial".equals(scope)) {
+            if (comp == null || comp.isRemoved() || comp.serverLevel() != targetLevel || !ownerRegistry.isBound()) {
+                return error("WORLD_NOT_READY", "Spatial history requires the bound companion in this dimension");
+            }
+            out.put("spatial", blockHistory.query(historyScope(targetDimId), accessPolicy, spatialQuery(args, center), pos -> {
+                var access = accessPolicy.checkContainerAccess(targetLevel, pos);
+                if (access == AccessPolicy.ContainerAccess.UNLOADED) return new BlockHistory.Reading(true, null);
+                if (access != AccessPolicy.ContainerAccess.ALLOWED) return new BlockHistory.Reading(false, null);
+                return new BlockHistory.Reading(true, BlockChange.State.capture(targetLevel.getBlockState(pos.toBlockPos())));
+            }));
+        }
         if ("memory".equals(scope)) {
             String ownerUuidStr = ownerRegistry.getOwnerUuid() != null ? ownerRegistry.getOwnerUuid().toString() : null;
             int limit = args.has("limit") && !args.get("limit").isJsonNull()

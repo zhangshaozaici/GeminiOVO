@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.storage;
 
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
+import io.github.zhangshaozaici.geminiovo.perception.BlockHistory;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -82,6 +83,9 @@ public final class CompanionStore extends SavedData {
     private final List<AccessPolicy.ProtectionZone> zones = new ArrayList<>();
     private final List<StoppedTodoRecord> stoppedTodos = new ArrayList<>();
     private final List<EnvironmentMemoryRecord> environmentMemories = new ArrayList<>();
+    private final BlockHistory blockHistory = new BlockHistory();
+
+    public BlockHistory blockHistory() { return blockHistory; }
 
     public CompanionStore() {
         this.worldId = UUID.randomUUID().toString();
@@ -193,10 +197,11 @@ public final class CompanionStore extends SavedData {
                 ));
             }
         }
+        BlockHistoryTag.load(store.blockHistory, tag.getList("blockHistory", Tag.TAG_COMPOUND));
         // Preserve extension fields and old v5 records verbatim. Known fields are always rebuilt from live state.
         var owned = Set.of("schemaVersion", "worldId", "companionUuid", "companionName",
             "companionEverSpawned", "companionWasPresentOnShutdown", "stopped", "stopGeneration",
-            "stopReason", "privateChests", "zones", "stoppedTodos", "environmentMemories");
+            "stopReason", "privateChests", "zones", "stoppedTodos", "environmentMemories", "blockHistory");
         for (String key : tag.getAllKeys()) {
             if (!owned.contains(key)) store.retainedFields.put(key, tag.get(key).copy());
         }
@@ -339,6 +344,7 @@ public final class CompanionStore extends SavedData {
             memList.add(m);
         }
         tag.put("environmentMemories", memList);
+        tag.put("blockHistory", BlockHistoryTag.save(blockHistory));
         return tag;
     }
 

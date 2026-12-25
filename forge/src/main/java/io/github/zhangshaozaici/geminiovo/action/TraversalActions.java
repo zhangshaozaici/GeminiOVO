@@ -58,6 +58,12 @@ public final class TraversalActions implements PathFollower.Output {
         WorldInteractions.ActionResult res,
         long tick
     ) {
+        return recordTraversalOutcome(kind, pos, res, tick, false);
+    }
+
+    private WorldInteractions.ActionResult recordTraversalOutcome(
+        PathFollower.Change kind, BlockPosDto pos, WorldInteractions.ActionResult res, long tick, boolean pillar
+    ) {
         syncUnknownStepKey();
         String key = targetKey(kind, pos);
         WorldInteractions.ActionResult existing = unknownTargets.get(key);
@@ -74,7 +80,12 @@ public final class TraversalActions implements PathFollower.Output {
             case CONFIRMED_CHANGE, ACCEPTED_ONLY -> {
                 owner.markWorldWrite(tick);
                 owner.stepState.traversalMutatedThisStep = true;
-                owner.recordOp(opKind, eff.effectsState(), 1, eff.confirmedCount(), res.detail(), tick);
+                String purpose = switch (kind) {
+                    case SCAFFOLD -> pillar ? "pillar" : "bridge";
+                    case CLEAR -> "clear";
+                    case DOOR -> "open";
+                };
+                owner.recordBlockOp(opKind, purpose, eff, res.detail(), tick, res.change());
             }
             case UNKNOWN_EFFECT -> {
                 owner.markWorldWrite(tick);
@@ -148,7 +159,8 @@ public final class TraversalActions implements PathFollower.Output {
                     yield denied("Path clearing not authorized");
                 }
                 WorldInteractions.BreakTickResult tickRes = owner.tickActiveBreak(level, player, pos, face, budget);
-                WorldInteractions.ActionResult res = new WorldInteractions.ActionResult(tickRes.status(), tickRes.detail(), null, null);
+                WorldInteractions.ActionResult res = new WorldInteractions.ActionResult(
+                    tickRes.status(), tickRes.detail(), null, null, false, tickRes.change());
                 yield recordTraversalOutcome(PathFollower.Change.CLEAR, pos, res, owner.getLastServerTick());
             }
             case SCAFFOLD -> {
@@ -158,7 +170,7 @@ public final class TraversalActions implements PathFollower.Output {
                 this.lastScaffoldTick = owner.getLastServerTick();
                 WorldInteractions.ActionResult res = WorldInteractions.placeBlock(level, player, owner.accessPolicy, pos, face, InteractionHand.MAIN_HAND,
                     budget, PacketEvidenceBus.itemIdOf(player.getMainHandItem()));
-                yield recordTraversalOutcome(PathFollower.Change.SCAFFOLD, pos, res, owner.getLastServerTick());
+                yield recordTraversalOutcome(PathFollower.Change.SCAFFOLD, pos, res, owner.getLastServerTick(), request.pillar());
             }
             case DOOR -> {
                 InteractionHand hand = WorldInteractions.mayPlaceOrModifyAdjacent(player.getMainHandItem())
