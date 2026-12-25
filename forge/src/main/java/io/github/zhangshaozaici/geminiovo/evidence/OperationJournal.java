@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.evidence;
 
+import io.github.zhangshaozaici.geminiovo.model.BlockChange;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EvidenceSource;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobReceiptView;
@@ -72,6 +73,27 @@ public final class OperationJournal {
             this.droppedCap = droppedCap;
             this.issuedAtTick = issuedAtTick;
         }
+    }
+
+    public record BlockWrite(String jobId, String stepId, String opId, String source, String purpose,
+                             long tick, BlockChange change) {}
+
+    private java.util.function.Consumer<BlockWrite> blockListener = ignored -> {};
+
+    public void setBlockListener(java.util.function.Consumer<BlockWrite> listener) {
+        blockListener = java.util.Objects.requireNonNull(listener);
+    }
+
+    public String recordBlockOp(String jobId, String stepId, String kind, String purpose,
+                                EffectsState effects, int confirmed, String detail, long tick,
+                                @Nullable BlockChange change) {
+        String opId = recordCompletedOp(jobId, stepId, kind, effects, 1, confirmed, detail, tick);
+        if (effects == EffectsState.CONFIRMED && confirmed == 1 && change != null
+            && !change.before().blockId().isBlank() && !change.after().blockId().isBlank()
+            && !change.before().equals(change.after()) && jobId != null && !jobId.isBlank()) {
+            blockListener.accept(new BlockWrite(jobId, stepId, opId, kind, purpose, tick, change));
+        }
+        return opId;
     }
 
     private volatile java.util.function.Consumer<String> deliveryChanged = jobId -> {};

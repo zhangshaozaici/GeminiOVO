@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.action;
 
+import io.github.zhangshaozaici.geminiovo.model.BlockChange;
 import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
@@ -405,7 +406,7 @@ public final class ActionExecutor {
         if (res.status() == WorldInteractions.Status.COMPLETED_ACTION) {
             markWorldWrite(currentTick);
             recordBreakUsed(1);
-            recordOp("rescue_clear", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
+            recordBlockOp("rescue_clear", "rescue", WorldInteractions.classifyActionEffect(res), res.detail(), currentTick, res.change());
             return true;
         }
         return res.status() == WorldInteractions.Status.IN_PROGRESS;
@@ -1176,6 +1177,14 @@ public final class ActionExecutor {
     TickOutcome denyMenuAccess(CompanionPlayer companion, String detail) {
         closeOpenContainer(companion);
         return finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED, detail));
+    }
+
+    String recordBlockOp(String kind, String purpose, WorldInteractions.EffectClassification effect,
+                         String detail, long tick, @Nullable BlockChange change) {
+        if (journal == null) return "";
+        String stepId = stepState.activeStep == null ? "" : stepState.activeStep.id();
+        return journal.recordBlockOp(stepState.activeJobId, stepId, kind, purpose,
+            effect.effectsState(), effect.confirmedCount(), detail, tick, change);
     }
 
     String recordOp(String kind, EffectsState effects, int requested, int confirmed, String detail, long tick) {
