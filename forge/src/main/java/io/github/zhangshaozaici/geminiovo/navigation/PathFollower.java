@@ -630,6 +630,11 @@ public final class PathFollower {
         return true;
     }
 
+    public boolean reservedForInteraction(BlockPosDto pos) {
+        return goalMode == GoalMode.INTERACTION
+            && PathSearch.reservedForInteraction(goalTarget, pos.x(), pos.y(), pos.z());
+    }
+
     public boolean hasActiveRouteFor(BlockPosDto target, GoalMode mode) {
         return target != null && target.equals(goalTarget) && goalMode == mode
             && !waypoints.isEmpty() && waypointIndex < waypoints.size();

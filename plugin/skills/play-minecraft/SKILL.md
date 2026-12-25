@@ -17,7 +17,7 @@ description: 用本机 MCP 陪玩 GeminiOVO Forge，主动从现场选择目标�
 
 ## 一次交代，一段连续行动
 
-1. 把能确定的步骤一次提交。移动和换位交给游戏。清障、搭桥分别需要许可和预算，导航搭桥还要 `allow_place=true`。
+1. 把能确定的步骤一次提交。移动和自动接近共用授权。允许清障时给步骤加 `allow_clear=true` 和任务的 `break_budget`，允许搭桥或垫高时加 `allow_place=true` 和 `place_budget`。省略许可只走现有路线。预算要包含目标本身的拆放。
 2. `branch` 用 `then_steps` 和 `else_steps` 选动作，`loop` 用 `body_steps` 和 `max_iterations` 限定次数。两者的 `condition` 可用 `has_item:模组:物品:数量`、`block_present`（pos、block_ids）、`drop_present`（可选 item_id 或 item_tag）、`entity_present`（entity_type 或 entity_uuid）。前缀 `!` 取反。现场不明时暂停。不要在宿主反复查背包、轮询和手写重复点击。
 3. `plan_submit` 用新 `request_id`、预算、`wait_s=30`、`compact=true` 和已处理的 `after`。需要数量时带 `watch_items`（1 到 16 个完整物品 ID），读 `brief_state.inventory_counts` 和 `free_slots`。主背包含快捷栏，不计副手。读事件再推进游标。看 `brief_state.job` 的状态、进度、阻碍与 `delivery`，只按实收数汇报。
 4. 运行中用 `get_events(after=cursor,job_id=当前任务号,wait_mode="attention",wait_s=30,summary=true,brief_state=true,compact=true)`，沿用需要的 `watch_items`。超时不重发，忙时保留游标并遵守 retry_after_ms。失联用原请求号 `plan_query(detail="summary",request_id=原号)`。
@@ -55,6 +55,12 @@ description: 用本机 MCP 陪玩 GeminiOVO Forge，主动从现场选择目标�
 
 ```json
 {"request_id":"pickup-1","goal":"捡起附近的黏土球","watch_items":["minecraft:clay_ball"],"wait_s":30,"compact":true,"budget":{"max_steps":8,"max_loops":3,"max_ticks":400},"steps":[{"id":"near","type":"loop","condition":"drop_present","item_id":"minecraft:clay_ball","radius":6,"max_iterations":3,"body_steps":[{"id":"take","type":"collect_drops","item_id":"minecraft:clay_ball","radius":6}]}]}
+```
+
+主人允许为接近目标最多拆一格、搭一格时，直接交代目标。下面的破坏预算含目标一格。回执中的 `path_clear` 和 `path_scaffold` 记录途中拆放。
+
+```json
+{"request_id":"approach-1","goal":"拆掉指定方块，途中可清障和搭桥各一格","wait_s":15,"compact":true,"budget":{"max_steps":1,"max_ticks":260,"break_budget":2,"place_budget":1},"steps":[{"id":"dig","type":"break_block","pos":{"x":12,"y":66,"z":-4},"auto_approach":true,"allow_clear":true,"allow_place":true}]}
 ```
 
 主人指定材料时先查配方，按原料与产出数选 `recipe_id`，核实库存差值。只给产物可能选中其他原料。指定高度、朝向时用 `expect_state` 约束，按最终属性验收。
