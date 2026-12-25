@@ -4,6 +4,12 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import io.github.zhangshaozaici.geminiovo.action.ActionRegistry;
+import io.github.zhangshaozaici.geminiovo.control.PositionSets.Batch;
+import io.github.zhangshaozaici.geminiovo.control.PositionSets.Published;
+import io.github.zhangshaozaici.geminiovo.control.PositionSets.Selection;
+import io.github.zhangshaozaici.geminiovo.control.PositionSets.Unavailable;
+import io.github.zhangshaozaici.geminiovo.control.RequestDedupIndex;
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.Level;
@@ -12,8 +18,9 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Function;
 
-/** Wire shorthand only. The planner, dedup index, budgets and receipts see ordinary ordered steps. */
+/** Expand to ordinary steps, retaining just the layout and any source needed for admission and settlement. */
 final class PositionBatch {
     static final int MAX_EXPANDED_STEPS = 256;
     private static final Set<String> CONFLICTS = Set.of(
@@ -31,7 +38,41 @@ final class PositionBatch {
         return false;
     }
 
+    /** Preserve the submitted version, selector and offset in the key even when two selections currently coincide. */
+    static String referenceSignature(JsonArray input, String world, String owner, String priority, String goal, PlanBudgetDto budget) {
+        if (input == null) return null;
+        for (JsonElement step : input) {
+            if (!step.isJsonObject()) continue;
+            var spec = step.getAsJsonObject().get("for_each_pos");
+            if (spec == null || !spec.isJsonObject() || !spec.getAsJsonObject().has("ref")) continue;
+            var intent = new JsonArray();
+            intent.add(owner);
+            intent.add(goal == null ? "" : goal);
+            intent.add(ordered(input, 0));
+            return "ref:" + RequestDedupIndex.computePayloadSignature(world, priority, intent.toString(), budget, List.of());
+        }
+        return null;
+    }
+
+    private static JsonElement ordered(JsonElement element, int depth) {
+        if (depth > 64) throw new IllegalArgumentException("Plan nesting too deep");
+        if (element.isJsonArray()) {
+            var array = new JsonArray();
+            element.getAsJsonArray().forEach(child -> array.add(ordered(child, depth + 1)));
+            return array;
+        }
+        if (!element.isJsonObject()) return element;
+        var object = element.getAsJsonObject();
+        var sorted = new JsonObject();
+        object.keySet().stream().sorted().forEach(key -> sorted.add(key, ordered(object.get(key), depth + 1)));
+        return sorted;
+    }
+
     static JsonArray expand(JsonArray input) {
+        return expand(input, new ArrayList<>(), ref -> null);
+    }
+
+    static JsonArray expand(JsonArray input, List<Batch> batches, Function<String, Published> lookup) {
         JsonArray out = new JsonArray();
         boolean batched = false;
         for (JsonElement el : input) {
@@ -49,7 +90,18 @@ final class PositionBatch {
             }
             JsonArray body = group.getAsJsonArray("body_steps");
             checkCount(body.size(), MAX_EXPANDED_STEPS - out.size());
-            List<BlockPosDto> positions = positions(group.get("for_each_pos"), (MAX_EXPANDED_STEPS - out.size()) / body.size());
+            int limit = (MAX_EXPANDED_STEPS - out.size()) / body.size();
+            JsonElement spec = group.get("for_each_pos");
+            Selection source = null;
+            List<BlockPosDto> positions;
+            if (spec.isJsonObject() && spec.getAsJsonObject().has("ref")) {
+                var layout = spec.getAsJsonObject();
+                source = selection(layout, lookup);
+                checkCount(source.points().size(), limit);
+                positions = layout.has("offset") ? translated(source.points(), triple(layout.get("offset"))) : source.points();
+            } else {
+                positions = positions(spec, limit);
+            }
             for (JsonElement raw : body) {
                 if (!raw.isJsonObject()) throw new IllegalArgumentException("Batch action must be an object");
                 JsonObject action = raw.getAsJsonObject();
@@ -58,12 +110,15 @@ final class PositionBatch {
                     throw new IllegalArgumentException("Use positional actions without id, target, references or nested steps in body_steps");
                 }
             }
+            Batch batch = new Batch(group.get("id").getAsString(), positions, body.size(), source);
+            batches.add(batch);
             for (int i = 0; i < positions.size(); i++) {
                 BlockPosDto pos = positions.get(i);
                 // Packed coordinates must not alias another target. The live level narrows these bounds at admission.
                 if (pos.x() < -Level.MAX_LEVEL_SIZE || pos.x() >= Level.MAX_LEVEL_SIZE
                     || pos.z() < -Level.MAX_LEVEL_SIZE || pos.z() >= Level.MAX_LEVEL_SIZE
                     || BlockPos.getY(BlockPos.asLong(0, pos.y(), 0)) != pos.y()) {
+                    if (source != null) throw new IllegalArgumentException("Referenced position outside world bounds");
                     throw new IllegalArgumentException("Position outside world bounds: " + pos.key());
                 }
                 JsonObject point = new JsonObject();
@@ -74,7 +129,7 @@ final class PositionBatch {
                 for (JsonElement raw : body) {
                     JsonObject step = new JsonObject();
                     raw.getAsJsonObject().entrySet().forEach(e -> step.add(e.getKey(), e.getValue()));
-                    step.addProperty("id", group.get("id").getAsString() + "_" + (i + 1) + "_" + (++part));
+                    step.addProperty("id", batch.stepId(i, part++));
                     step.add("pos", point);
                     out.add(step);
                 }
@@ -91,6 +146,17 @@ final class PositionBatch {
             }
         }
         return out;
+    }
+
+    private static Selection selection(JsonObject layout, Function<String, Published> lookup) {
+        Set<String> keys = layout.has("offset") ? Set.of("ref", "select", "offset") : Set.of("ref", "select");
+        if (!layout.keySet().equals(keys) || !layout.get("ref").isJsonPrimitive() || !layout.getAsJsonPrimitive("ref").isString()
+            || !layout.get("select").isJsonPrimitive() || !layout.getAsJsonPrimitive("select").isString()) {
+            throw new IllegalArgumentException("Use {ref,select,offset?} for a published position set");
+        }
+        var set = lookup.apply(layout.get("ref").getAsString());
+        if (set == null) throw new Unavailable();
+        return set.select(layout.get("select").getAsString());
     }
 
     private static void checkCount(int count, int limit) {

@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "refs"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
   throw Error("Observer opens Minecraft and may capture the mouse. Run only on an available desktop with --open-game-window.");
@@ -252,6 +252,10 @@ async function drive() {
   if (mode === "all" || mode === "positions") {
     const { verifyPositions } = await import("./verify-positions.mjs");
     await verifyPositions({ call, check, command: line => child.stdin.write(line + "\n") });
+  }
+  if (mode === "all" || mode === "refs") {
+    const { verifyRefs } = await import("./verify-refs.mjs");
+    await verifyRefs({ call, check, command: line => child.stdin.write(line + "\n") });
   }
   if (mode === "all" || mode === "goals") {
     const { verifyGoals } = await import("./verify-goals.mjs");
