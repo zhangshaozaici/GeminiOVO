@@ -275,7 +275,7 @@ public final class WorldActionHandler {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
                 exec.recordBreakUsed(1);
-                String opId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                String opId = exec.recordBlockOp("break_block", "target", eff, res.detail(), currentTick, res.change());
                 yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
             }
             case UNKNOWN_EFFECT -> {
@@ -316,7 +316,7 @@ public final class WorldActionHandler {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
                 exec.recordPlaceUsed(1);
-                String opId = exec.recordOp("place_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                String opId = exec.recordBlockOp("place_block", "target", eff, res.detail(), currentTick, res.change());
                 yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
             }
             case UNKNOWN_EFFECT -> {
@@ -356,7 +356,7 @@ public final class WorldActionHandler {
                 if (companion != null) {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
-                String opId = exec.recordOp("use_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                String opId = exec.recordBlockOp("use_block", "target", eff, res.detail(), currentTick, res.change());
                 yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
             }
             case UNKNOWN_EFFECT -> {
@@ -390,7 +390,7 @@ public final class WorldActionHandler {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
                 exec.recordBreakUsed(1);
-                String recordedOpId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                String recordedOpId = exec.recordBlockOp("break_block", "harvest", eff, res.detail(), currentTick, res.change());
                 session.recordOpConfirmed(trackingOpId);
                 exec.lastHarvestSummary = session.summary();
                 yield new TickOutcome(StepExecutionStatus.IN_PROGRESS,
@@ -798,7 +798,8 @@ public final class WorldActionHandler {
             repeat = BlockRepeat.afterClick(level, companion, hand, pos, currentTick, remaining);
             exec.markWorldWrite(currentTick);
             companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
-            String op = exec.recordOp("use_block", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
+            String op = exec.recordBlockOp("use_block", "target", WorldInteractions.classifyActionEffect(res),
+                res.detail(), currentTick, res.change());
             exec.stepState.actionIssued = false;
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), op);
         }
