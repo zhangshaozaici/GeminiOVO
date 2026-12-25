@@ -94,6 +94,23 @@ export async function verifyRefs({ call: rpc, check, command }) {
   const protect = async point => call("protection", { action: point ? "set_zone" : "remove_zone",
     name: "refs", min: point, max: point });
   const offset = { ref, select: "targets", offset: [0, 0, 1] };
+  const hidden = request("hidden", [cells[0]], { ...place, expect_state: { axis: "z" } });
+  const failed = await call("plan_submit", hidden);
+  const initial = failed.brief_state.job;
+  check(initial.status === "failed" && initial.block_goals.differences[0].actual_state.axis === "y",
+    "an observable axis conflict is reported before revocation");
+  await protect(cells[0]);
+  const replayHidden = await call("plan_submit", hidden);
+  const waited = await call("get_events", { after: failed.cursor, wait_mode: "attention", wait_s: 0,
+    summary: true, brief_state: true, compact: true, job_id: failed.job_id });
+  for (const job of [await call("plan_query", { job_id: failed.job_id }),
+    await call("plan_query", { request_id: hidden.request_id, detail: "summary" }),
+    replayHidden.brief_state.job, waited.brief_state.job]) {
+    check(job.job_id === failed.job_id && job.status === "failed" && job.unreadable === true &&
+      !job.position_sets && !job.block_goals && !job.step_input && !JSON.stringify(job).includes(log),
+      "revoked task retains status but exposes no cell, properties or references");
+  }
+  await protect();
   await protect(cells[4]);
   await reject(request("private-source", offset), "POSITION_REF_FORBIDDEN");
   const repeated = await call("plan_submit", { ...request("offset", offset), wait_s: 0 });
@@ -120,6 +137,9 @@ export async function verifyRefs({ call: rpc, check, command }) {
   const edited = await call("plan_modify", { job_id: paused.job_id, expected_rev: paused.plan_rev,
     tail_steps: [{ type: "look_at", id: "replacement", pos: cells[2] }] });
   check(edited.plan_rev > paused.plan_rev, "source tail has a different plan revision");
+  const revised = await call("plan_query", { job_id: paused.job_id });
+  check(revised.plan_rev === edited.plan_rev && !revised.position_sets && !revised.block_goals && !revised.step_input,
+    "the new revision no longer advertises unattempted goals from the replaced tail");
   await reject(request("stale-version", prior, look), "POSITION_REF_EXPIRED");
   const replay = await call("plan_submit", { ...consume, wait_s: 0 });
   check(replay.deduplicated && replay.job_id === accepted.job_id, "old request replay survives source expiry");

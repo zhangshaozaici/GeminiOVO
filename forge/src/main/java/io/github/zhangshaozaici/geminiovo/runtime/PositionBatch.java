@@ -74,6 +74,7 @@ final class PositionBatch {
 
     static JsonArray expand(JsonArray input, List<Batch> batches, Function<String, Published> lookup) {
         JsonArray out = new JsonArray();
+        Set<String> generated = new HashSet<>();
         boolean batched = false;
         for (JsonElement el : input) {
             if (!el.isJsonObject()) throw new IllegalArgumentException("Each plan step must be an object");
@@ -129,7 +130,9 @@ final class PositionBatch {
                 for (JsonElement raw : body) {
                     JsonObject step = new JsonObject();
                     raw.getAsJsonObject().entrySet().forEach(e -> step.add(e.getKey(), e.getValue()));
-                    step.addProperty("id", batch.stepId(i, part++));
+                    String id = batch.stepId(i, part++);
+                    generated.add(id);
+                    step.addProperty("id", id);
                     step.add("pos", point);
                     out.add(step);
                 }
@@ -143,9 +146,26 @@ final class PositionBatch {
                 if (id == null || !id.isJsonPrimitive() || !ids.add(id.getAsString())) {
                     throw new IllegalArgumentException("Every step in a batch plan needs a unique id");
                 }
+                rejectNestedAliases(el.getAsJsonObject(), generated, 0);
             }
         }
         return out;
+    }
+
+    private static void rejectNestedAliases(JsonObject step, Set<String> generated, int depth) {
+        if (depth > ActionRegistry.MAX_NESTING_DEPTH) throw new IllegalArgumentException("Plan nesting too deep");
+        for (String key : List.of("then_steps", "else_steps", "body_steps")) {
+            if (!step.has(key) || !step.get(key).isJsonArray()) continue;
+            for (var el : step.getAsJsonArray(key)) {
+                if (!el.isJsonObject()) continue;
+                var child = el.getAsJsonObject();
+                var id = child.get("id");
+                if (id != null && id.isJsonPrimitive() && generated.contains(id.getAsString())) {
+                    throw new IllegalArgumentException("Nested step id conflicts with a position batch");
+                }
+                rejectNestedAliases(child, generated, depth + 1);
+            }
+        }
     }
 
     private static Selection selection(JsonObject layout, Function<String, Published> lookup) {

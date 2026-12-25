@@ -290,6 +290,7 @@ public final class ActionControl {
     public void invalidateRecipes() { objectives.invalidate(); }
 
     public static final class JobEntry {
+        @Nullable private JobScope scope;
         private final BlockGoals goals = new BlockGoals();
         @Nullable private BlockInput blockInput;
         @Nullable private BlockGoals.Report blockGoals;
@@ -397,6 +398,21 @@ public final class ActionControl {
     /** One occurrence, even when a loop reuses a step name. Navigation and hand swaps are separate operations. */
     public record BlockInput(int index, PlanStepDto step, String state, @Nullable String opId, @Nullable String actualBlock) {}
 
+    /** Immutable admission identity and cells. HTTP readers must not consult a live level. */
+    public record JobScope(BlockHistory.Scope identity, List<BlockPosDto> targets, List<BlockPosDto> sources) {
+        JobScope withSteps(List<PlanStepDto> steps) {
+            return new JobScope(identity, steps.stream().map(PlanStepDto::targetPos)
+                .filter(Objects::nonNull).distinct().toList(), sources);
+        }
+
+        boolean matches(String world, String dimension, @Nullable UUID owner, @Nullable CompanionPlayer player) {
+            return identity.world().equals(world) && identity.dimension().equals(dimension)
+                && Objects.equals(identity.owner(), owner)
+                && (player == null || identity.companion().equals(player.getUUID())
+                    && identity.dimension().equals(AccessPolicy.dimensionIdOf(player.serverLevel())));
+        }
+    }
+
     public record JobQuerySnapshot(
         String jobId,
         String requestId,
@@ -418,7 +434,8 @@ public final class ActionControl {
         long receiptVersion,
         @Nullable BlockGoals.Report blockGoals,
         Map<String, PositionSets.Published> positionSets,
-        @Nullable BlockInput blockInput
+        @Nullable BlockInput blockInput,
+        @Nullable JobScope scope
     ) {
         public JobQuerySnapshot(
             String jobId,
@@ -441,7 +458,7 @@ public final class ActionControl {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
                 completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, harvestSummary, stepId,
-                -1L, 0L, null, Map.of(), null
+                -1L, 0L, null, Map.of(), null, null
             );
         }
 
@@ -463,7 +480,7 @@ public final class ActionControl {
         ) {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
-                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of(), null
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of(), null, null
             );
         }
 
@@ -486,7 +503,7 @@ public final class ActionControl {
                 queueStatus == null ? null : queueStatus.queuedReason(),
                 queueStatus == null ? List.of() : queueStatus.blockingOps(),
                 queueStatus == null ? null : queueStatus.nextAction(),
-                null, null, -1L, 0L, null, Map.of(), null
+                null, null, -1L, 0L, null, Map.of(), null, null
             );
         }
     }
@@ -1029,9 +1046,11 @@ public final class ActionControl {
         }
     }
 
-    public synchronized void recordBatchWrite(BlockHistory.Scope scope, OperationJournal.BlockWrite write) {
+    public synchronized BlockHistory.Scope recordBatchWrite(BlockHistory.Scope current, OperationJournal.BlockWrite write) {
         JobEntry entry = jobsById.get(write.jobId());
+        var scope = entry != null && entry.scope != null ? entry.scope.identity() : current;
         if (entry != null && entry.batches != null) entry.batches.record(scope, write);
+        return scope;
     }
 
     private void publishJobSnapshot(@Nullable JobEntry entry) {
@@ -1066,7 +1085,7 @@ public final class ActionControl {
                 ? entry.state.getSteps().get(entry.state.getStepIndex()).id() : null,
             lastServerTick,
             receiptVersion,
-            entry.blockGoals, entry.positionSets, entry.blockInput
+            entry.blockGoals, entry.positionSets, entry.blockInput, entry.scope
         );
         publishedJobSnapshots.put(entry.jobId, snap);
         if (snap.receipt().pendingUnknownCount() > 0) {
@@ -1439,6 +1458,12 @@ public final class ActionControl {
             PlanState initial = PlanState.createInitial(jobId, requestId, plan.worldId, plan.goal, plan.budget, plan.steps);
             if (objective != null) initial = initial.withObjective(objective);
             JobEntry entry = new JobEntry(jobId, requestId, payloadHash, System.currentTimeMillis(), initial);
+            if (batches != null || companion != null) {
+                var identity = batches != null ? batches.scope() : new BlockHistory.Scope(plan.worldId,
+                    companion.getUUID(), ownerRegistry.getOwnerUuid(), AccessPolicy.dimensionIdOf(companion.serverLevel()));
+                entry.scope = new JobScope(identity, List.of(), batches == null ? List.of() : batches.sourcePoints())
+                    .withSteps(plan.steps);
+            }
             entry.batches = batches;
             if (objective != null) entry.objectiveMemory = new ObjectiveController.Memory();
             jobsById.put(jobId, entry);
@@ -1591,6 +1616,11 @@ public final class ActionControl {
                 return new ModifyOutcome(false, "JOB_NOT_FOUND", "Unknown job_id: " + jobId, jobId, 0, 0);
             }
             entry.mcpRoundtrips++;
+            if (companion != null && entry.scope != null && !entry.scope.matches(entry.state.getWorldId(),
+                AccessPolicy.dimensionIdOf(level), ownerRegistry.getOwnerUuid(), companion)) {
+                return new ModifyOutcome(false, "WORLD_NOT_READY", "Task scope changed", jobId,
+                    entry.state.getPlanRev(), entry.state.getCompletedSteps());
+            }
             if (entry.state.getPlanRev() != expectedRev) {
                 return new ModifyOutcome(false, "REV_CONFLICT", "Plan revision conflict",
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
@@ -1634,9 +1664,16 @@ public final class ActionControl {
                 e -> !prefixIds.contains(e.getKey()) || (e.getValue() != null && e.getValue().containsKey("menu_gen"))
             );
             entry.state = retainSafePrefixStepOutputs(res.getState(), prefixIds);
+            if (entry.scope != null) entry.scope = entry.scope.withSteps(entry.state.getSteps());
             // A changed tail cannot keep advertising the layout of the previous revision.
             entry.batches = null;
             entry.positionSets = Map.of();
+            entry.goals.retainPrefix(splitPoint);
+            if (entry.blockInput != null && entry.blockInput.index() >= splitPoint) entry.blockInput = null;
+            if (entry.blockGoals != null) {
+                entry.blockGoals = entry.goals.review(entry.state.getSteps(), level, accessPolicy,
+                    entry.blockGoals.remainingBreak(), entry.blockGoals.remainingPlace());
+            }
             invalidateStaleStepOutputs(entry, companion, level, entry.state.getWorldId());
             clearLocalWatch();
             executor.invalidatePreparedLookahead();
@@ -1907,6 +1944,16 @@ public final class ActionControl {
         }
     }
 
+    /** Invalidate before self-rescue can borrow permissions and before a new command joins an old queue. */
+    public synchronized boolean invalidateChangedScope(String world, ServerLevel level, long tick,
+                                                       @Nullable CompanionPlayer companion) {
+        JobEntry entry = activeJobId == null ? null : jobsById.get(activeJobId);
+        if (entry == null || entry.scope == null || entry.scope.matches(world, AccessPolicy.dimensionIdOf(level),
+            ownerRegistry.getOwnerUuid(), companion)) return false;
+        onWorldInterrupted(tick, companion);
+        return true;
+    }
+
     public void onServerTick(
         MinecraftServer server,
         ServerLevel level,
@@ -1938,6 +1985,7 @@ public final class ActionControl {
                 return;
             }
 
+            if (invalidateChangedScope(worldId, level, currentTick, companion)) return;
             if (!cancelling && executor.hasActiveStep() && ((companion != null && companion.isAlive()) || driverMode)) {
                 ActionExecutor.TickOutcome out = driverMode
                     ? stepDriverForTest.tick(entry.jobId, entry.state.getPlanRev(), activeStepOrNull(), currentTick)
@@ -1954,6 +2002,7 @@ public final class ActionControl {
             boolean writeCompletedThisTick = executor.shouldDeferWorldWrite(currentTick);
 
             for (int chainIter = 0; chainIter < maxChainIterations; chainIter++) {
+                if (invalidateChangedScope(worldId, level, currentTick, companion)) return;
                 PlanState curState = entry.state;
                 invalidateStaleStepOutputs(entry, companion, level, worldId);
                 // Objective actions have no from_step_ref. The journal alone owns their effects.

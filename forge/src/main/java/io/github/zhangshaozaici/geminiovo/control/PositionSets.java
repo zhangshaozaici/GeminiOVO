@@ -59,6 +59,13 @@ public final class PositionSets {
         this.batches = List.copyOf(batches);
     }
 
+    Scope scope() { return scope; }
+
+    List<BlockPosDto> sourcePoints() {
+        return batches.stream().filter(batch -> batch.source() != null)
+            .flatMap(batch -> batch.source().points().stream()).distinct().toList();
+    }
+
     /** Recheck the original cells as well as the translated actions, only after the duplicate lookup. */
     @Nullable String sourceError(Function<String, Published> lookup, AccessPolicy access, @Nullable ServerLevel level) {
         for (var batch : batches) {

@@ -42,6 +42,11 @@ public final class BlockGoals {
         attempted.put(index, step);
     }
 
+    void retainPrefix(int end) {
+        attempted.keySet().removeIf(index -> index >= end);
+        writes.keySet().removeIf(index -> index >= end);
+    }
+
     void record(int index, @Nullable OperationReceiptView op) {
         var step = attempted.get(index);
         if (step != null && op != null && step.id().equals(op.stepId()) && step.type().equals(op.kind())) {
