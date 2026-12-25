@@ -13,6 +13,7 @@ import io.github.zhangshaozaici.geminiovo.companion.CompanionConnection;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionSkinCodec;
 import io.github.zhangshaozaici.geminiovo.control.ActionControl;
+import io.github.zhangshaozaici.geminiovo.control.PositionSets;
 import io.github.zhangshaozaici.geminiovo.control.BlockGoals;
 import io.github.zhangshaozaici.geminiovo.control.SelfRescueController;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
@@ -250,19 +251,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.evidenceBus = new PacketEvidenceBus();
         this.operationJournal = new OperationJournal();
         this.blockHistory = companionStore.blockHistory();
-        this.operationJournal.setBlockListener(write -> {
-            var change = write.change();
-            var scope = historyScope(change.dimension());
-            blockHistory.record(scope, write);
-            var level = resolveLevel(change.dimension(), null);
-            if (scope.owner() != null && level != null) {
-                localFacts.activate(scope);
-                localFacts.notifyChange(change.dimension(), change.pos());
-                localFacts.read(change.pos(), write.tick(),
-                    pos -> LocalBlockFacts.inspect(level, accessPolicy, pos, change.after()));
-            }
-            companionStore.setDirty();
-        });
 
         this.observationStore = new ObservationStore();
         this.environmentMemory = new EnvironmentMemory(this.accessPolicy);
@@ -283,6 +271,20 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.lastPersistedStopGen = companionStore.getStopGeneration();
         this.actionControl.restoreHistory(lastPersistedStopGen, companionStore.listStoppedTodos());
         this.actionControl.setEvidenceBus(this.evidenceBus);
+        this.operationJournal.setBlockListener(write -> {
+            var change = write.change();
+            var scope = historyScope(change.dimension());
+            blockHistory.record(scope, write);
+            actionControl.recordBatchWrite(scope, write);
+            var level = resolveLevel(change.dimension(), null);
+            if (scope.owner() != null && level != null) {
+                localFacts.activate(scope);
+                localFacts.notifyChange(change.dimension(), change.pos());
+                localFacts.read(change.pos(), write.tick(),
+                    pos -> LocalBlockFacts.inspect(level, accessPolicy, pos, change.after()));
+            }
+            companionStore.setDirty();
+        });
         this.actionControl.setReceiptVersionSupplier(this.receiptVersionTracker::versionFor);
         this.actionControl.addStateChangeListener(this::persistDurableState);
 
@@ -1121,6 +1123,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 "for_each_pos", Map.of("description", "One of [{x,y,z},...], {start:{x,y,z},stride:{x,y,z},count:N}, "
                     + "or {origin:{x,y,z}, ...} with exactly one of offsets:[[dx,dy,dz],...] in given order, "
                     + "size:[nx,ny,nz] positive integers, layers:[[\"#.#\",\".##\"],...] equal rectangles (# act, . skip). "
+                    + "For plan_submit, reuse a settled job.position_sets[batch_id] with {ref,select,offset?:[dx,dy,dz]}. "
+                    + "Select targets (all), satisfied (verified ensure goals) or written (confirmed target changes). "
                     + "Integers only. Boxes and masks advance +X, then +Z, then +Y. Each selected cell runs the full body."),
                 "body_steps", Map.of("type", "array", "items", Map.of("type", "object")),
                 "type", Map.of("type", "string", "enum", stepTypes),
@@ -2390,8 +2394,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return id;
     }
 
-    private record Submission(ActionControl.PreparedPlan plan, long epoch, String dimension, String owner, String sceneId,
-                              boolean hasPositionBatch) {}
+    private record Submission(ActionControl.PreparedRequest request, long epoch, String dimension, String owner, String sceneId,
+                              List<PositionSets.Batch> batches) {}
 
     private Map<String, Object> prepareAndSubmit(JsonObject args) {
         long epoch = actionControl.submissionEpoch();
@@ -2401,7 +2405,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         try {
             Objective objective = parseObjective(args, dimension);
             var input = args.has("steps") && args.get("steps").isJsonArray() ? args.getAsJsonArray("steps") : null;
-            var steps = parseSteps(input);
+            var batches = new ArrayList<PositionSets.Batch>();
             boolean batched = PositionBatch.present(input);
             if (batched && args.has("budget") && !args.get("budget").isJsonObject()) {
                 throw new IllegalArgumentException("Expected a budget object");
@@ -2412,12 +2416,19 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 if (invalid != null) throw new IllegalArgumentException(invalid);
                 if (budget.maxLoops() < 0) throw new IllegalArgumentException("Expected max_loops >= 0");
             }
-            var plan = ActionControl.preparePlan(worldId, optString(args, "request_id"), optString(args, "goal"),
-                budget, steps, optString(args, "priority"), objective);
+            String requestId = optString(args, "request_id"), goal = optString(args, "goal"), priority = optString(args, "priority");
+            String signature = PositionBatch.referenceSignature(input, worldId, owner, priority, goal, budget);
+            var request = actionControl.prepareRequest(requestId, signature, () -> {
+                List<PlanStepDto> steps = input == null ? List.of() :
+                    parseSteps(PositionBatch.expand(input, batches, actionControl::findPositionSet), 0);
+                return ActionControl.preparePlan(worldId, requestId, goal, budget, steps, priority, objective);
+            });
             String scene = optString(args, "scene_id");
             if (args.has("scene_id") && (scene == null || scene.isBlank() || !args.getAsJsonPrimitive("scene_id").isString()))
                 throw new IllegalArgumentException("scene_id must be a non-empty string");
-            submission = new Submission(plan, epoch, dimension, owner, scene, batched);
+            submission = new Submission(request, epoch, dimension, owner, scene, batches);
+        } catch (PositionSets.Unavailable expired) {
+            return error("POSITION_REF_EXPIRED", expired.getMessage());
         } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException invalid) {
             return error("INVALID_PARAMS", invalid.getMessage());
         }
@@ -2438,8 +2449,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         boolean current = submission.sceneId() == null || (canChooseGoal(companion)
             && idleScene.current(submission.sceneId(), ownerRegistry.getOwnerUuid(), submission.epoch(),
                 IdleScene.inspect(companion, findBoundOwner(), actionControl.inventorySnapshot(companion))));
-        ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.plan(), companionLifecycle.isAlive(),
-            companion, current, submission.hasPositionBatch());
+        var batches = submission.batches().isEmpty() ? null :
+            new PositionSets(historyScope(submission.dimension()), submission.batches());
+        ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.request(), companionLifecycle.isAlive(),
+            companion, current, batches != null, batches);
         if (!res.ok()) {
             return error(res.errorCode(), res.message());
         }
@@ -2680,6 +2693,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private static void addTaskProgress(Map<String, Object> out, ActionControl.JobQuerySnapshot snap) {
+        if (!snap.positionSets().isEmpty()) {
+            var refs = new LinkedHashMap<String, Object>();
+            snap.positionSets().forEach((id, positions) -> refs.put(id, positions.summary()));
+            out.put("position_sets", refs);
+        }
         out.put("completed_steps", snap.completedSteps());
         out.put("total_steps", snap.totalSteps());
         if (snap.harvestSummary() != null) {
