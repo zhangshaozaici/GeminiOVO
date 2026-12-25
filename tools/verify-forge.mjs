@@ -482,6 +482,15 @@ async function drive() {
   // The objective journey listens from cursor zero. Run fixtures that publish global
   // stop or protection events afterwards so their history cannot wake its wait.
   if (mode === "all" || mode === "feedback") {
+    if (mode === "all") {
+      // Earlier mining can leave dirt in the inventory. Feedback uses dirt as its absent-item control.
+      const dirt = async () => (await call("observe", { scope: "inventory", item_filter: "minecraft:dirt" }))
+        .inventory.reduce((sum, stack) => sum + stack.count, 0);
+      const carried = await dirt();
+      if (carried) child.stdin.write("clear @a minecraft:dirt\n");
+      for (let i = 0; i < 40 && await dirt(); i++) await sleep(50);
+      check(await dirt() === 0, "no dirt carried into the feedback fixture", { carried });
+    }
     const { verifyFeedback } = await import("./verify-feedback.mjs");
     await verifyFeedback({ call, check, command: line => child.stdin.write(line + "\n"), home, switchSession });
   }
