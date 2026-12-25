@@ -56,6 +56,21 @@ export async function verifyRouteCost({ call, check, command }) {
     reserved.sample.ops.join() === "path_scaffold,place_block",
     "move reserves the next step's block and borrows the spare material", reserved.sample);
 
+  // The bridge and the one unfinished goal share a stack. The other goal is already correct.
+  command(`setblock ${at(2, -1)} air`);
+  command(`setblock ${at(3, -1, 1)} stone`);
+  command(start);
+  command("item replace entity @a weapon.mainhand with cobblestone 2");
+  await ready(async () => await count("cobblestone") === 2 && !await block("dirt", p(2, -1)) &&
+    await block("cobblestone", p(3)) && await block("stone", p(3, -1, 1)));
+  const shared = await run("shared-stock", [{ ...walk(2), allow_place: true },
+    { ...place, ensure: true }, { ...place, id: "missing", pos: p(3, 0, 1), ensure: true }], 0, 3);
+  check(shared.sample.status === "completed" && same(shared.position, p(2)) &&
+    await block("cobblestone", p(2, -1)) && await block("cobblestone", p(3)) &&
+    await block("cobblestone", p(3, 0, 1)) && await count("cobblestone") === 0 &&
+    shared.sample.ops.join() === "path_scaffold,place_block",
+    "a verified match frees one scaffold from an otherwise reserved stack", shared.sample);
+
   async function reset(depth = 0, obstacle = null, tool = null, blocks = 0, slot = "inventory.0") {
     command("kill @e[type=item]");
     command("clear @a");

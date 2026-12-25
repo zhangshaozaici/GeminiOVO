@@ -2,6 +2,7 @@ package io.github.zhangshaozaici.geminiovo.action;
 
 import io.github.zhangshaozaici.geminiovo.model.BlockChange;
 import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
+import io.github.zhangshaozaici.geminiovo.interaction.BlockGoal;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
@@ -171,6 +172,7 @@ public final class ActionExecutor {
         final List<UUID> deliveryEntityUuids = new ArrayList<>();
         final List<String> deliveryBatchOpIds = new ArrayList<>();
         boolean traversalMutatedThisStep = false;
+        List<PlanStepDto> reservedPlacements = List.of();
         int sleepMaxWaitTicks = 0;
         int atomicRelocateAttempts = 0;
         @Nullable UUID combatTargetUuid = null;
@@ -204,6 +206,7 @@ public final class ActionExecutor {
             this.dropAimWaitTicks = 0;
             this.dropAimTarget = null;
             this.traversalMutatedThisStep = false;
+            this.reservedPlacements = List.of();
             resetAllocation();
             this.sleepMaxWaitTicks = 0;
             resetComposite();
@@ -257,7 +260,7 @@ public final class ActionExecutor {
 
     PacketEvidenceBus evidenceBus;
     BooleanSupplier isStoppedSupplier = () -> false;
-    Supplier<List<PlanStepDto>> pendingSteps = List::of;
+    private Supplier<List<PlanStepDto>> pendingSteps = List::of;
     IntSupplier remainingBreakBudgetSupplier = () -> 0;
     IntSupplier remainingPlaceBudgetSupplier = () -> 0;
 
@@ -1160,6 +1163,13 @@ public final class ActionExecutor {
         if (step == null) {
             return new TickOutcome(StepExecutionStatus.IDLE, "");
         }
+        if (Boolean.TRUE.equals(step.allowPlace())) {
+            // Budget and stock use the same current observations. Each goal is still checked at dispatch.
+            stepState.reservedPlacements = pendingSteps.get().stream()
+                .filter(pending -> ActionRegistry.get(pending.type()).requiresPlaceBudget())
+                .filter(pending -> needsReservation(level, pending))
+                .toList();
+        }
         if (shouldHoldSneakForStep(step) && !companion.isHeldSneak()) {
             companion.setHeldSneak(true);
         }
@@ -1246,11 +1256,17 @@ public final class ActionExecutor {
         }
     }
 
+    private boolean needsReservation(ServerLevel level, PlanStepDto pending) {
+        if (!pending.ensureBlock()) return true;
+        return switch (BlockGoal.inspect(level, accessPolicy, pending).result()) {
+            case MATCH, CONFLICT -> false;
+            case NEEDS_WRITE, UNKNOWN, PROTECTED -> true;
+        };
+    }
+
     int scaffoldBudget(@Nullable PlanStepDto step) {
-        int reserved = step != null && "place_block".equals(step.type()) ? 1 : 0;
-        for (var pending : pendingSteps.get()) {
-            if (ActionRegistry.get(pending.type()).requiresPlaceBudget()) reserved++;
-        }
+        int reserved = stepState.reservedPlacements.size();
+        if (step != null && "place_block".equals(step.type())) reserved++;
         return Math.max(0, remainingPlaceBudgetSupplier.getAsInt() - reserved);
     }
 

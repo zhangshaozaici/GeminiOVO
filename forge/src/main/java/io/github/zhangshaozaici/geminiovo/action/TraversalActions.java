@@ -145,7 +145,7 @@ public final class TraversalActions implements PathFollower.Output {
         int[] reserved = new int[36];
         if (reserveHeld) reserved[inventory.selected]++;
         var required = new HashMap<String, Integer>();
-        for (var pending : owner.pendingSteps.get()) {
+        for (var pending : owner.stepState.reservedPlacements) {
             if (!"place_block".equals(pending.type()) || ActionExecutor.parseHand(pending.hand()) == InteractionHand.OFF_HAND) continue;
             String item = pending.itemId() == null || pending.itemId().isBlank()
                 ? PacketEvidenceBus.itemIdOf(player.getMainHandItem()) : pending.itemId();
