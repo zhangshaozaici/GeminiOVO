@@ -76,5 +76,19 @@ export async function verifyReroute({ call, check, child }) {
   check(blocked?.replans > before?.replans && after.searches > blocked.searches && after.replans === blocked.replans,
     "only the unsafe route needs a new search, a paved floor and distant edit preserve the route",
     { missing: blocked.replans - before.replans, paved: after.replans - blocked.replans });
+
+  // The obstruction is outside the walkable prefix, on the final sight line.
+  const finishHidden = await start("hidden");
+  await until(async () => await read() === "air bedrock air glass");
+  const planned = await metrics();
+  const screen = at(14, 1);
+  edit(`setblock ${xyz(screen)} bedrock`);
+  const hidden = await finishHidden();
+  check(hidden.status === "blocked" && await read() === "air bedrock air glass" && await stock() === 1 &&
+    hidden.receipt.operations.map(op => op.kind).join() === "path_clear" &&
+    hidden.block_goals.remaining_break_budget === 1 && hidden.block_goals.remaining_place_budget === 1 &&
+    hidden.block_goals.written === 0 && hidden.detail.includes([screen.x, screen.y, screen.z].join(",")) &&
+    planned.estimate?.places === 1 && planned.estimate.breaks === 1 && (await here()).x < gap.x,
+    "the planned bridge stays unspent if the interaction face is covered after clearing");
   return here();
 }

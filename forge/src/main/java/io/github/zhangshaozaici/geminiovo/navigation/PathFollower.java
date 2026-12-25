@@ -167,6 +167,8 @@ public final class PathFollower {
     private ClipContext.Fluid interactionFluidMode = ClipContext.Fluid.NONE;
     @Nullable private List<BlockPosDto> interactionBonusTargets = null;
     @Nullable private TargetReachPolicy.HitCandidate activeHitCandidate = null;
+    @Nullable private Vec3 plannedEye;
+    @Nullable private TargetReachPolicy.RayHit lastSight;
     @Nullable private TargetReachPolicy.HitCandidate lastArrivedHitCandidate = null;
     @Nullable private Vec3 activeInteractionAimVec = null;
     @Nullable private BlockPosDto lastStandPos = null;
@@ -208,7 +210,7 @@ public final class PathFollower {
     private volatile int fullReplanCount = 0;
     private volatile int replacementSearches = 0;
     private static final int SEARCH_NODE_LIMIT = 4000;
-    private Map<String, Object> lastEstimate = Map.of();
+    private volatile Map<String, Object> lastEstimate = Map.of();
 
     public Map<String, Object> lastEstimate() {
         return lastEstimate;
@@ -238,6 +240,8 @@ public final class PathFollower {
         Map<String, Object> metrics = new LinkedHashMap<>();
         metrics.put("searches", fullReplanCount);
         metrics.put("replans", replacementSearches);
+        var estimate = lastEstimate();
+        if (!estimate.isEmpty()) metrics.put("estimate", estimate);
         return metrics;
     }
 
@@ -559,6 +563,8 @@ public final class PathFollower {
         interactionFluidMode = ClipContext.Fluid.NONE;
         interactionBonusTargets = null;
         activeHitCandidate = null;
+        plannedEye = null;
+        lastSight = null;
         waypoints = List.of();
         actions = List.of();
         waypointIndex = 0;
@@ -1136,6 +1142,10 @@ public final class PathFollower {
         String invalidReason = validateRemainingWaypointsInLevel(level, companion, effectivePolicy);
         if (invalidReason != null) {
             companion.releaseAutonomousMovement();
+            if ("raycast_budget_exhausted".equals(invalidReason)) {
+                lastReason = invalidReason;
+                return FollowStatus.MOVING;
+            }
             abortClearIfActive(companion);
             activePlacePos = null;
             activePlaceWaitTicks = 0;
@@ -2011,7 +2021,33 @@ public final class PathFollower {
         @Nullable AccessPolicy policy
     ) {
         int end = Math.min(waypoints.size(), waypointIndex + VALIDATE_LOOKAHEAD_WAYPOINTS);
-        return validateWaypointRangeInLevel(level, companion, policy, waypointIndex, end);
+        String reason = validateWaypointRangeInLevel(level, companion, policy, waypointIndex, end);
+        if (reason != null || goalMode != GoalMode.INTERACTION || activeHitCandidate == null
+            || activeHitCandidate.hitVec() == null || lastStandPos == null) return reason;
+
+        // A route can aim through a future opening or at a support still to be placed.
+        // Compare live first hits from the same planned eye. Only the current eye can authorize a click.
+        BlockPos expected = activeHitCandidate.hitBlockPos();
+        if (policy != null && activeHitCandidate.supportPos() != null
+            && policy.isBlockProtectedForModify(level, activeHitCandidate.supportPos())) {
+            return "protected_support_at_" + activeHitCandidate.supportPos().key();
+        }
+        if (!tickBudget.tryConsumeRaycast()) return "raycast_budget_exhausted";
+        if (plannedEye == null) {
+            plannedEye = Vec3.atBottomCenterOf(lastStandPos.toBlockPos()).add(0, companion.getEyeHeight(), 0);
+        }
+        Vec3 aim = activeHitCandidate.hitVec();
+        var hit = TargetReachPolicy.clipFirstHit(level, companion, plannedEye,
+            aim.add(aim.subtract(plannedEye).normalize().scale(0.001)), interactionFluidMode);
+        if (hit.kind() == TargetReachPolicy.RayHitKind.UNLOADED) {
+            return "unloaded_at_" + BlockPosDto.from(hit.blockPos()).key();
+        }
+        if (lastSight != null && !lastSight.equals(hit)
+            && (!expected.equals(hit.blockPos()) || activeHitCandidate.face() != hit.face())) {
+            return "sight_lost_at_" + BlockPosDto.from(hit.blockPos() != null ? hit.blockPos() : expected).key();
+        }
+        lastSight = hit;
+        return null;
     }
 
     @Nullable
@@ -2529,6 +2565,8 @@ public final class PathFollower {
         this.fullReplanCount++;
         if (replanCount > 0 && target.equals(goalTarget) && !waypoints.isEmpty()) replacementSearches++;
         this.lastEstimate = Map.of();
+        this.lastSight = null;
+        this.plannedEye = null;
         this.goalTarget = target;
         this.acceptRange = range;
         this.sprint = sprinting;
@@ -2601,6 +2639,11 @@ public final class PathFollower {
             }
             this.activeHitCandidate = iRes.hitCandidate();
             this.lastStandPos = iRes.standPos();
+            if (lastStandPos != null) {
+                double eyeY = snap.standFootY(lastStandPos.x(), lastStandPos.y(), lastStandPos.z())
+                    + (goal.crouching() ? TargetReachPolicy.CROUCHING_EYE_HEIGHT : TargetReachPolicy.STANDING_EYE_HEIGHT);
+                plannedEye = new Vec3(lastStandPos.x() + 0.5, eyeY, lastStandPos.z() + 0.5);
+            }
             if (iRes.hitCandidate() != null && iRes.hitCandidate().hitVec() != null) {
                 this.activeInteractionAimVec = iRes.hitCandidate().hitVec();
             }
