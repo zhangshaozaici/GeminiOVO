@@ -315,6 +315,10 @@ public final class ActionExecutor {
         return this.sharedTickBudget;
     }
 
+    public Map<String, Object> navigationMetrics() {
+        return pathFollower.navigationMetrics();
+    }
+
     public Map<String, Long> getLookaheadMetricsSnapshot() {
         return Map.of(
             "attempts", lookaheadAttempts,
@@ -1471,6 +1475,10 @@ public final class ActionExecutor {
                 String reason = pathFollower.getLastReason();
                 if (pathFollower.hasUnconfirmedScaffold()) {
                     return finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, reason));
+                }
+                // A replacement search already ran at the current position. Keep the failed dependency.
+                if (pathFollower.failedRouteRepair()) {
+                    return finishStep(companion, new TickOutcome(StepExecutionStatus.PATH_BLOCKED, reason));
                 }
                 // Retrying the same occluded stand search can spend the full ray allowance every tick.
                 // Use the normal bounded relocation retry and keep the precise exhaustion reason.

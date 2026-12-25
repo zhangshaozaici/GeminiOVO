@@ -57,8 +57,10 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 import net.minecraftforge.registries.ForgeRegistries;
 
 import javax.annotation.Nullable;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
@@ -192,6 +194,7 @@ public final class PathFollower {
     private int waypointIndex = 0;
     private int stallTicks = 0;
     private int replanCount = 0;
+    private boolean failedRouteRepair;
     private int frontierSegmentCount = 0;
     private boolean isFrontierSegment = false;
     @Nullable private BlockPosDto segmentTarget = null;
@@ -202,7 +205,8 @@ public final class PathFollower {
     private double lastZ = Double.NaN;
     private int tailRepairAttempts = 0;
     private int tailRepairHits = 0;
-    private int fullReplanCount = 0;
+    private volatile int fullReplanCount = 0;
+    private volatile int replacementSearches = 0;
     private long externalTick = Long.MIN_VALUE;
     private String lastReason = "";
 
@@ -220,6 +224,14 @@ public final class PathFollower {
 
     public int getFullReplanCount() {
         return fullReplanCount;
+    }
+
+    /** Instance totals for active navigation. The first search and fresh frontier segments aren't repairs. */
+    public Map<String, Object> navigationMetrics() {
+        Map<String, Object> metrics = new LinkedHashMap<>();
+        metrics.put("searches", fullReplanCount);
+        metrics.put("replans", replacementSearches);
+        return metrics;
     }
 
     public void setAccessPolicy(@Nullable AccessPolicy policy) {
@@ -539,6 +551,7 @@ public final class PathFollower {
         waypointIndex = 0;
         stallTicks = 0;
         replanCount = 0;
+        failedRouteRepair = false;
         frontierSegmentCount = 0;
         isFrontierSegment = false;
         segmentTarget = null;
@@ -636,6 +649,10 @@ public final class PathFollower {
 
     public String getLastReason() {
         return lastReason;
+    }
+
+    public boolean failedRouteRepair() {
+        return failedRouteRepair;
     }
 
     public GoalMode getGoalMode() {
@@ -1030,12 +1047,10 @@ public final class PathFollower {
                 && (actionAt(waypointIndex + 1) == WaypointAction.JUMP
                     || waypoints.get(waypointIndex + 1).y() > wp.y());
             boolean isFinalWp = (waypointIndex == waypoints.size() - 1);
-            double horizThresh = isFinalWp
-                ? (goalMode == GoalMode.INTERACTION ? 0.16 : 0.25)
-                : (nextIsJump ? 0.42 : 0.45);
+            double horizThresh = isFinalWp ? 0.25 : (nextIsJump ? 0.42 : 0.45);
             // A final cell centre can be just inside the allowed radius while the player
             // is still outside. Keep steering instead of consuming a replan every tick.
-            if (isFinalWp && goalMode == GoalMode.MOVE_TO && !isFrontierSegment) {
+            if (isFinalWp && !isFrontierSegment) {
                 horizThresh = Math.min(0.02, effectiveRange * 0.5);
             }
             if (Math.hypot(dx, dz) < horizThresh && dy < dyTol) {
@@ -1107,6 +1122,7 @@ public final class PathFollower {
         // Incremental sub-route revalidation over next ~6 waypoints only (never refreshes breakBudget or placeBudget)
         String invalidReason = validateRemainingWaypointsInLevel(level, companion, effectivePolicy);
         if (invalidReason != null) {
+            companion.releaseAutonomousMovement();
             abortClearIfActive(companion);
             activePlacePos = null;
             activePlaceWaitTicks = 0;
@@ -1118,10 +1134,10 @@ public final class PathFollower {
             replanCount++;
             stallTicks = 0;
             if (replanCount > MAX_REPLANS || !computePath(level, companion, target, effectiveRange, sprinting, effectivePolicy)) {
+                failedRouteRepair = true;
                 lastReason = replanCount > MAX_REPLANS
                     ? "Route invalidated repeatedly (" + invalidReason + ") toward " + target.key()
-                    : lastReason;
-                companion.releaseAutonomousMovement();
+                    : invalidReason + " toward " + target.key() + " (" + lastReason + ")";
                 return FollowStatus.BLOCKED;
             }
         }
@@ -2030,6 +2046,9 @@ public final class PathFollower {
                 }
             }
             if (act == WaypointAction.CLEAR_BLOCK) {
+                if (below.getCollisionShape(level, bp.below()).isEmpty()) {
+                    return "floor_missing_at_" + BlockPosDto.from(bp.below()).key();
+                }
                 for (BlockPos candidate : new BlockPos[]{bp, bp.above()}) {
                     if (!isBlockingSolidOrDoor(level, candidate)) {
                         continue;
@@ -2495,6 +2514,7 @@ public final class PathFollower {
         @Nullable AccessPolicy policy
     ) {
         this.fullReplanCount++;
+        if (replanCount > 0 && target.equals(goalTarget) && !waypoints.isEmpty()) replacementSearches++;
         this.goalTarget = target;
         this.acceptRange = range;
         this.sprint = sprinting;

@@ -3322,6 +3322,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         );
         result.put("timing", timings.snapshot());
         result.put("spatial", localFacts.metrics());
+        result.put("navigation", actionExecutor.navigationMetrics());
         result.put("last_join_us", companionLifecycle.lastJoinMicros());
         return result;
     }
