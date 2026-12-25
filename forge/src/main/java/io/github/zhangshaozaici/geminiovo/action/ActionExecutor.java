@@ -889,6 +889,12 @@ public final class ActionExecutor {
             default -> null;
         };
         boolean isMove = "move_to".equals(type);
+        // Plain previews cannot compare edits with the inventory, heading and
+        // remaining budget at dispatch. Leave those routes to the active search.
+        if (isMove && (Boolean.TRUE.equals(nextStep.allowClear()) || Boolean.TRUE.equals(nextStep.allowPlace()))) {
+            invalidatePreparedLookahead();
+            return;
+        }
         if (moving && isMove) return;
         if (kind == null && !isMove) {
             invalidatePreparedLookahead();

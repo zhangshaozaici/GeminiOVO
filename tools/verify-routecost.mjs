@@ -21,6 +21,7 @@ export async function verifyRouteCost({ call, check, command }) {
   };
   const start = `tp @a ${x + 0.5} ${y} ${z + 0.5} -90 0`;
   const walk = dx => ({ id: "go", type: "move_to", pos: p(dx), range: 0.5 });
+  const completedRuns = [];
   async function run(id, steps, breaks = 0, places = 0) {
     const before = (await status()).metrics;
     const result = await call("plan_submit", { request_id: "route-" + id, steps, wait_s: 18,
@@ -28,10 +29,14 @@ export async function verifyRouteCost({ call, check, command }) {
     const { metrics, position } = await status();
     const job = await call("plan_query", { job_id: result.job_id });
     const ops = job.receipt.operations.filter(op => op.effects === "confirmed").map(op => op.kind);
+    const searches = metrics.navigation?.searches - before.navigation?.searches;
     const sample = { ticks: metrics.physics_advance_count - before.physics_advance_count,
-      tickP95Ms: metrics.tick_p95_ms, status: job.status, ops };
-    console.log("route", id, sample, position.x - x, position.y - y, position.z - z,
-      job.status === "blocked" ? (job.detail ?? "").replace(/[^A-Za-z _]/g, "").slice(0, 80) : "");
+      tickP95Ms: metrics.tick_p95_ms, status: job.status, ops,
+      breaks: ops.filter(kind => kind === "path_clear").length,
+      places: ops.filter(kind => kind === "path_scaffold").length, searchLimit: 4000,
+      ...(searches > 0 && { searches, lastSegment: metrics.navigation.estimate }) };
+    if (!["reserve-mining", "reserved-budget"].includes(id)) completedRuns.push(sample);
+    console.log("route", id, sample);
     return { sample, position };
   }
 
@@ -84,6 +89,12 @@ export async function verifyRouteCost({ call, check, command }) {
       sample.ops.join() === (expected ? bridge ? "path_scaffold" : "path_clear" : ""),
       "same destination via " + id, { ...sample, used, depth });
   }
+  await reset(6, "stone", "diamond_pickaxe");
+  const previewed = await run("after-look", [{ id: "look", type: "look_at", pos: p(0, 1, 4) },
+    { ...walk(8), allow_clear: true }], 1);
+  check(previewed.sample.status === "completed" && same(previewed.position, p(8)) &&
+    !await block("stone", p(4, 1)) && previewed.sample.ops.join() === "path_clear",
+    "a preview during the preceding step still considers clearing", previewed.sample);
   await passage("short-bypass", 1, "stone", "diamond_pickaxe", 0, false);
   await passage("long-bypass", 6, "stone", "diamond_pickaxe", 0, false, false);
   await passage("long-pick", 6, "stone", "diamond_pickaxe", 0, true);
@@ -128,5 +139,8 @@ export async function verifyRouteCost({ call, check, command }) {
     await block("stone", p(4, 1)) && await block("stone", p(9, -1)),
     "move cannot spend the break reserved by a later target", mining.sample);
 
+  const failures = completedRuns.filter(r => r.status !== "completed").length;
+  check(failures === 0, "calibration and feasible journeys all completed",
+    { attempts: completedRuns.length, failures, failureRate: failures / completedRuns.length });
   return (await status()).position;
 }
