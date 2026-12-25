@@ -198,10 +198,11 @@ public final class CompanionStore extends SavedData {
             }
         }
         BlockHistoryTag.load(store.blockHistory, tag.getList("blockHistory", Tag.TAG_COMPOUND));
+        BlockHistoryTag.loadGaps(store.blockHistory, tag.getList("blockHistoryGaps", Tag.TAG_COMPOUND));
         // Preserve extension fields and old v5 records verbatim. Known fields are always rebuilt from live state.
         var owned = Set.of("schemaVersion", "worldId", "companionUuid", "companionName",
             "companionEverSpawned", "companionWasPresentOnShutdown", "stopped", "stopGeneration",
-            "stopReason", "privateChests", "zones", "stoppedTodos", "environmentMemories", "blockHistory");
+            "stopReason", "privateChests", "zones", "stoppedTodos", "environmentMemories", "blockHistory", "blockHistoryGaps");
         for (String key : tag.getAllKeys()) {
             if (!owned.contains(key)) store.retainedFields.put(key, tag.get(key).copy());
         }
@@ -345,6 +346,7 @@ public final class CompanionStore extends SavedData {
         }
         tag.put("environmentMemories", memList);
         tag.put("blockHistory", BlockHistoryTag.save(blockHistory));
+        if (!blockHistory.incompleteScopes().isEmpty()) tag.put("blockHistoryGaps", BlockHistoryTag.gaps(blockHistory));
         return tag;
     }
 

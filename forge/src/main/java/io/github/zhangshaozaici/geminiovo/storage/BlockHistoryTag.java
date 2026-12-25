@@ -14,17 +14,39 @@ import java.util.HashMap;
 final class BlockHistoryTag {
     private BlockHistoryTag() {}
 
+    private static CompoundTag scopeTag(BlockHistory.Scope scope) {
+        var row = new CompoundTag();
+        row.putString("world", scope.world());
+        row.putUUID("owner", scope.owner());
+        row.putUUID("companion", scope.companion());
+        row.putString("dimension", scope.dimension());
+        return row;
+    }
+
+    private static BlockHistory.Scope scopeOf(CompoundTag row) {
+        return new BlockHistory.Scope(row.getString("world"), row.getUUID("companion"),
+            row.getUUID("owner"), row.getString("dimension"));
+    }
+
+    static ListTag gaps(BlockHistory history) {
+        var scopes = new ListTag();
+        for (var scope : history.incompleteScopes()) scopes.add(scopeTag(scope));
+        return scopes;
+    }
+
+    static void loadGaps(BlockHistory history, ListTag scopes) {
+        for (int i = 0; i < scopes.size(); ++i) {
+            var row = scopes.getCompound(i);
+            if (row.hasUUID("owner") && row.hasUUID("companion")) history.markIncomplete(scopeOf(row));
+        }
+    }
+
     static ListTag save(BlockHistory history) {
         var rows = new ListTag();
         for (var entry : history.exportRecords()) {
-            var row = new CompoundTag();
-            var scope = entry.scope();
+            var row = scopeTag(entry.scope());
             var write = entry.write();
             var change = write.change();
-            row.putString("world", scope.world());
-            row.putUUID("owner", scope.owner());
-            row.putUUID("companion", scope.companion());
-            row.putString("dimension", scope.dimension());
             row.putString("job", write.jobId());
             row.putString("step", write.stepId());
             row.putString("op", write.opId());
@@ -47,8 +69,7 @@ final class BlockHistoryTag {
             if (pos.length != 3 || !row.hasUUID("owner") || !row.hasUUID("companion")
                 || row.getString("job").isBlank() || row.getString("op").isBlank()
                 || row.getString("source").isBlank() || !row.contains("tick", Tag.TAG_LONG)) continue;
-            var scope = new BlockHistory.Scope(row.getString("world"), row.getUUID("companion"),
-                row.getUUID("owner"), row.getString("dimension"));
+            var scope = scopeOf(row);
             var before = decode(row.getCompound("before"));
             var after = decode(row.getCompound("after"));
             if (before.blockId().isBlank() || after.blockId().isBlank() || before.equals(after)) continue;

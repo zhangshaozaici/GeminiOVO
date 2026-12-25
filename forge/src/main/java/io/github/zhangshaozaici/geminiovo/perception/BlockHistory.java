@@ -23,6 +23,7 @@ public final class BlockHistory {
         Key key() { return new Key(scope, write.jobId(), write.opId()); }
     }
     private final HashSet<Key> recorded = new HashSet<>();
+    private final HashSet<Scope> incomplete = new HashSet<>();
     private final ArrayDeque<Entry> writes = new ArrayDeque<>();
 
     public static final int MAX_WRITES = 2048;
@@ -31,11 +32,21 @@ public final class BlockHistory {
         return List.copyOf(writes);
     }
 
+    public List<Scope> incompleteScopes() { return List.copyOf(incomplete); }
+
+    public void markIncomplete(Scope scope) {
+        if (scope.owner() != null) incomplete.add(scope);
+    }
+
     public void record(Scope scope, BlockWrite write) {
         if (scope.owner() == null || !scope.dimension().equals(write.change().dimension())) return;
         var entry = new Entry(scope, write);
         if (!recorded.add(entry.key())) return;
-        if (writes.size() >= MAX_WRITES) recorded.remove(writes.removeLast().key());
+        if (writes.size() >= MAX_WRITES) {
+            var expired = writes.removeLast();
+            recorded.remove(expired.key());
+            markIncomplete(expired.scope());
+        }
         writes.addFirst(entry);
     }
 
@@ -122,6 +133,9 @@ public final class BlockHistory {
                 : change.after().equals(reading.state()) ? "unchanged" : "changed");
             entries.add(row);
         }
+        // A page limit and eviction are different. Even a targeted empty result can be incomplete.
+        if (incomplete.contains(scope)) return Map.of("entries", entries, "truncated", truncated,
+            "unreadable", unreadable, "history_incomplete", true);
         return Map.of("entries", entries, "truncated", truncated, "unreadable", unreadable);
     }
 }
