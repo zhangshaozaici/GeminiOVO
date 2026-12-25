@@ -51,6 +51,7 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Dispatcher and shared execution state/helpers for executing a single active PlanStepDto
@@ -246,6 +247,7 @@ public final class ActionExecutor {
 
     PacketEvidenceBus evidenceBus;
     BooleanSupplier isStoppedSupplier = () -> false;
+    Supplier<List<PlanStepDto>> pendingSteps = List::of;
     IntSupplier remainingBreakBudgetSupplier = () -> 0;
     IntSupplier remainingPlaceBudgetSupplier = () -> 0;
 
@@ -424,6 +426,10 @@ public final class ActionExecutor {
     ) {
         this.evidenceBus = evidenceBus;
         this.isStoppedSupplier = isStoppedSupplier != null ? isStoppedSupplier : () -> false;
+    }
+
+    public void setPendingSteps(Supplier<List<PlanStepDto>> pendingSteps) {
+        this.pendingSteps = pendingSteps;
     }
 
     public void setBudgetSupplier(
@@ -1226,6 +1232,9 @@ public final class ActionExecutor {
 
     int scaffoldBudget(@Nullable PlanStepDto step) {
         int reserved = step != null && "place_block".equals(step.type()) ? 1 : 0;
+        for (var pending : pendingSteps.get()) {
+            if (ActionRegistry.get(pending.type()).requiresPlaceBudget()) reserved++;
+        }
         return Math.max(0, remainingPlaceBudgetSupplier.getAsInt() - reserved);
     }
 
@@ -1236,7 +1245,10 @@ public final class ActionExecutor {
 
     int clearingBudget(@Nullable PlanStepDto step) {
         if (step == null || !Boolean.TRUE.equals(step.allowClear())) return 0;
-        int reserved = "break_block".equals(step.type()) || "harvest_blocks".equals(step.type()) ? 1 : 0;
+        int reserved = ActionRegistry.get(step.type()).requiresBreakBudget() ? 1 : 0;
+        for (var pending : pendingSteps.get()) {
+            if (ActionRegistry.get(pending.type()).requiresBreakBudget()) reserved++;
+        }
         return Math.max(0, remainingBreakBudgetSupplier.getAsInt() - reserved);
     }
 

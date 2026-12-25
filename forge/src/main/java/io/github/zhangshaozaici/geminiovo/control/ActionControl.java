@@ -758,6 +758,7 @@ public final class ActionControl {
         this.dedupIndex = new RequestDedupIndex(maxDedupEntries);
         this.journal.setDeliveryListener(this::onDeliveryChanged);
         this.executor.setBudgetSupplier(this::remainingBreakBudgetForActive, this::remainingPlaceBudgetForActive);
+        this.executor.setPendingSteps(this::pendingStepsForActive);
         this.accessPolicy.addChangeListener(this::onLocalWatchPolicyChanged);
     }
 
@@ -945,6 +946,14 @@ public final class ActionControl {
             eventPublisher.publish("delivery_updated", fields);
         }
         if (durable) notifyStateChanged();
+    }
+
+    private synchronized List<PlanStepDto> pendingStepsForActive() {
+        JobEntry entry = activeJobId == null ? null : jobsById.get(activeJobId);
+        if (entry == null) return List.of();
+        var steps = entry.state.getSteps();
+        int next = entry.state.getStepIndex() + 1;
+        return next >= steps.size() ? List.of() : steps.subList(next, steps.size());
     }
 
     private synchronized int remainingBreakBudgetForActive() {

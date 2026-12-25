@@ -9,6 +9,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.BaseFireBlock;
@@ -103,6 +104,7 @@ public final class TerrainSnapshot {
     private final byte[] surfaceHeightSixteenths;
     private final byte[] flags;
     private final long[] replaceableBits;
+    @Nullable private float[] destroyProgress;
     @Nullable private Long2ObjectOpenHashMap<List<AABB>> outlineBoxOverrides;
 
     // Sorted local edits share the capture. The low bit distinguishes a support (1) from air (0).
@@ -119,6 +121,7 @@ public final class TerrainSnapshot {
         this.sizeZ = base.sizeZ;
         this.cells = base.cells;
         this.flags = base.flags;
+        this.destroyProgress = base.destroyProgress;
         this.surfaceHeightSixteenths = base.surfaceHeightSixteenths;
         this.replaceableBits = base.replaceableBits;
         this.outlineBoxOverrides = base.outlineBoxOverrides;
@@ -328,6 +331,18 @@ public final class TerrainSnapshot {
         return this;
     }
 
+    // Captured with the same Forge player, block and position as breakBlockTick.
+    // Ordinary walking never allocates this array or calls the mining hooks.
+    TerrainSnapshot setDestroyProgress(int x, int y, int z, float progress) {
+        if (destroyProgress == null) destroyProgress = new float[cells.length];
+        destroyProgress[index(x, y, z)] = progress;
+        return this;
+    }
+
+    float destroyProgress(int x, int y, int z) {
+        return destroyProgress == null ? 0 : destroyProgress[index(x, y, z)];
+    }
+
     public TerrainSnapshot setClearable(int x, int y, int z, boolean clearable) {
         if (!inBounds(x, y, z)) {
             return this;
@@ -466,12 +481,17 @@ public final class TerrainSnapshot {
         int margin,
         @Nullable AccessPolicy accessPolicy
     ) {
+        return capture(level, start, target, margin, accessPolicy, null);
+    }
+
+    static TerrainSnapshot capture(ServerLevel level, BlockPosDto start, BlockPosDto target,
+                                   int margin, @Nullable AccessPolicy accessPolicy, @Nullable Player miner) {
         int[] bounds = computeCaptureBounds(
             start.x(), start.y(), start.z(),
             target.x(), target.y(), target.z(),
             margin, level.getMinBuildHeight(), level.getMaxBuildHeight() - 1
         );
-        return captureBounds(level, bounds, accessPolicy);
+        return captureBounds(level, bounds, accessPolicy, miner);
     }
 
     static boolean impossibleExactWalk(ServerLevel level, BlockPosDto start, BlockPosDto target, int margin) {
@@ -481,10 +501,11 @@ public final class TerrainSnapshot {
         // Outside the current segment the frontier, rather than the final cell, is the immediate goal.
         if (x < b[0] || x > b[1] || y < b[2] || y > b[3] || z < b[4] || z > b[5]) return false;
         int[] column = {x, x, Math.max(y - 2, b[2]), Math.min(y + 2, b[3]), z, z};
-        return !PathSearch.canEndWalk(captureBounds(level, column, null), x, y, z);
+        return !PathSearch.canEndWalk(captureBounds(level, column, null, null), x, y, z);
     }
 
-    private static TerrainSnapshot captureBounds(ServerLevel level, int[] bounds, @Nullable AccessPolicy accessPolicy) {
+    private static TerrainSnapshot captureBounds(ServerLevel level, int[] bounds, @Nullable AccessPolicy accessPolicy,
+                                                 @Nullable Player miner) {
         int minX = bounds[0], maxX = bounds[1];
         int minY = bounds[2], maxY = bounds[3];
         int minZ = bounds[4], maxZ = bounds[5];
@@ -553,7 +574,11 @@ public final class TerrainSnapshot {
                                 } else if (chunk.getBlockEntity(cursor) == null
                                     && !(st.getBlock() instanceof DoorBlock)
                                     && !(st.getBlock() instanceof FenceGateBlock)) {
-                                    f |= FLAG_CLEARABLE;
+                                    float speed = miner == null ? 1.0F : st.getDestroyProgress(miner, level, cursor);
+                                    if (speed > 0) {
+                                        f |= FLAG_CLEARABLE;
+                                        if (miner != null) snap.setDestroyProgress(x, y, z, speed);
+                                    }
                                 }
                             }
                             if (!st.isAir() && !isWaterKind(kind)) {

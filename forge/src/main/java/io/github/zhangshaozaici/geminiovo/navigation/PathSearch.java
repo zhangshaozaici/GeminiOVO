@@ -44,8 +44,18 @@ public final class PathSearch {
         double mountWidth,
         double mountHeight,
         boolean allowPlace,
-        int placeBudget
+        int placeBudget,
+        RouteCost costs
     ) {
+        public SearchOptions {
+            placeBudget = Math.min(placeBudget, costs.availableBlocks());
+        }
+
+        public SearchOptions(boolean allowClear, int remainingBreakBudget, boolean mounted, double mountWidth,
+                             double mountHeight, boolean allowPlace, int placeBudget) {
+            this(allowClear, remainingBreakBudget, mounted, mountWidth, mountHeight, allowPlace, placeBudget, RouteCost.DEFAULT);
+        }
+
         public SearchOptions(
             boolean allowClear,
             int remainingBreakBudget,
@@ -92,8 +102,13 @@ public final class PathSearch {
         List<BlockPosDto> waypoints,
         List<WaypointAction> actions,
         int expandedNodes,
-        String reason
+        String reason,
+        @Nullable RouteCost.Estimate estimate
     ) {
+        public PathResult(boolean found, List<BlockPosDto> waypoints, List<WaypointAction> actions, int expanded, String reason) {
+            this(found, waypoints, actions, expanded, reason, null);
+        }
+
         public PathResult(boolean found, List<BlockPosDto> waypoints, int expandedNodes, String reason) {
             this(found, waypoints, defaultActions(waypoints.size()), expandedNodes, reason);
         }
@@ -145,17 +160,24 @@ public final class PathSearch {
         private TerrainSnapshot[] routes;
         private final Object2IntOpenCustomHashMap<int[]> variants = new Object2IntOpenCustomHashMap<>(IntArrays.HASH_STRATEGY);
 
-        // Scores and dominance are comparable only within the same predicted terrain.
-        long visitKey(TerrainSnapshot terrain, long pos) {
+        private final boolean trackHeading;
+
+        int heading(long key, int parentId) {
+            return !trackHeading || parentId == NO_PARENT ? RouteCost.START : RouteCost.direction(pos[parentId], key);
+        }
+
+        // The same position and edits can require different turns before the next click.
+        long visitKey(TerrainSnapshot terrain, long pos, int parentId) {
             int[] edits = terrain.predictedEdits();
             int variant = edits.length == 0 ? 0
                 : variants.computeIntIfAbsent(edits, ignored -> variants.size() + 1);
-            return ((long) variant << 32) | Integer.toUnsignedLong(terrain.localIndex(pos));
+            return ((long) variant << 32) | ((long) terrain.localIndex(pos) << 4) | heading(pos, parentId);
         }
         private int size;
         @Nullable private BlockPosDto interactionTarget;
 
-        NodeArena(int initialCapacity) {
+        NodeArena(int initialCapacity, RouteCost costs) {
+            trackHeading = Float.isFinite(costs.yaw());
             int cap = Math.max(64, initialCapacity);
             this.pos = new long[cap];
             this.parent = new int[cap];
@@ -365,8 +387,6 @@ public final class PathSearch {
     private static final double COST_WATER_EXIT = 1.8;
     private static final double COST_WATER_EXIT_UP = 2.4;
     private static final double COST_OPEN_DOOR = 2.5;
-    private static final double COST_CLEAR_BLOCK = 6.0;
-    private static final double COST_PLACE_BLOCK = 6.0;
     private static final double COST_DIAG = 1.414;
 
     private PathSearch() {}
@@ -445,7 +465,7 @@ public final class PathSearch {
             return PathResult.blocked(0, "No safe footing at " + target.key());
         }
 
-        NodeArena arena = new NodeArena(256);
+        NodeArena arena = new NodeArena(256, options.costs());
         IntMinHeap open = new IntMinHeap(128);
         Long2DoubleOpenHashMap[] gScoreByBudget = new Long2DoubleOpenHashMap[(maxBreaks + 1) * placeStride];
         Long2IntOpenHashMap[] minPlacesClosedByBreaks = new Long2IntOpenHashMap[maxBreaks + 1];
@@ -453,7 +473,7 @@ public final class PathSearch {
         long startKey = BlockPos.asLong(sx, sy, sz);
         WaypointAction startAction = initialActionFor(terrain, sx, sy, sz);
         int startNode = arena.add(startKey, NO_PARENT, startAction, 0, 0, terrain);
-        gScoreMap(gScoreByBudget, 0, 0, placeStride).put(arena.visitKey(terrain, startKey), 0.0);
+        gScoreMap(gScoreByBudget, 0, 0, placeStride).put(arena.visitKey(terrain, startKey, NO_PARENT), 0.0);
         GoalBound bound = new GoalBound(tx, tz, range);
         open.push(startNode, 0.0, bound.estimate(sx, sz));
 
@@ -467,7 +487,7 @@ public final class PathSearch {
             long curKey = arena.pos[curId];
             int curBreaks = arena.breaksUsed[curId];
             int curPlaces = arena.placesUsed[curId];
-            long visit = arena.visitKey(terrain, curKey);
+            long visit = arena.visitKey(terrain, curKey, arena.parent[curId]);
             if (isClosedDominated(minPlacesClosedByBreaks, visit, curBreaks, curPlaces)) {
                 continue;
             }
@@ -479,7 +499,7 @@ public final class PathSearch {
             int cz = BlockPos.getZ(curKey);
 
             if (curId != startNode && isGoal(cx, cy, cz, tx, ty, tz, range, terrain)) {
-                return reconstruct(arena, curId, expanded);
+                return reconstruct(arena, curId, expanded, options.costs(), curG);
             }
 
             expandNeighbors(curId, curG, curBreaks, curPlaces, cx, cy, cz, bound,
@@ -594,7 +614,7 @@ public final class PathSearch {
         }
 
         // 2. Bounded A* search for safe, loaded stand positions within eye-to-hit reach.
-        NodeArena arena = new NodeArena(256);
+        NodeArena arena = new NodeArena(256, options.costs());
         arena.interactionTarget = target;
         IntMinHeap open = new IntMinHeap(128);
         Long2DoubleOpenHashMap[] gScoreByBudget = new Long2DoubleOpenHashMap[(maxBreaks + 1) * placeStride];
@@ -603,7 +623,7 @@ public final class PathSearch {
         long startKey = BlockPos.asLong(sx, sy, sz);
         WaypointAction startAction = initialActionFor(terrain, sx, sy, sz);
         int startNode = arena.add(startKey, NO_PARENT, startAction, 0, 0, terrain);
-        gScoreMap(gScoreByBudget, 0, 0, placeStride).put(arena.visitKey(terrain, startKey), 0.0);
+        gScoreMap(gScoreByBudget, 0, 0, placeStride).put(arena.visitKey(terrain, startKey, NO_PARENT), 0.0);
         double boxExpand = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE ? 1.0 : 0.0;
         // The hit may be on a corner or on an adjacent support face.
         GoalBound bound = new GoalBound(tx, tz, effectiveReach + 0.05 + Math.sqrt(2.0) * (0.5 + boxExpand));
@@ -639,7 +659,7 @@ public final class PathSearch {
             long curKey = arena.pos[curId];
             int curBreaks = arena.breaksUsed[curId];
             int curPlaces = arena.placesUsed[curId];
-            long visit = arena.visitKey(terrain, curKey);
+            long visit = arena.visitKey(terrain, curKey, arena.parent[curId]);
             if (isClosedDominated(minPlacesClosedByBreaks, visit, curBreaks, curPlaces)) {
                 continue;
             }
@@ -705,7 +725,7 @@ public final class PathSearch {
 
         if (bestNodeId != NO_PARENT && bestHit != null && bestPos != null) {
             return new InteractionPathResult(
-                reconstruct(arena, bestNodeId, expanded),
+                reconstruct(arena, bestNodeId, expanded, options.costs(), bestG),
                 bestPos,
                 bestHit,
                 bestReachCount,
@@ -907,7 +927,7 @@ public final class PathSearch {
                 && terrain.get(cx, cy + 1, cz) != TerrainSnapshot.CellKind.HAZARD
                 && terrain.get(cx, cy + 2, cz) != TerrainSnapshot.CellKind.HAZARD) {
                 relax(curId, curG, curBreaks, curPlaces + 1, cx, cy + 1, cz,
-                    COST_PLACE_BLOCK + COST_JUMP, WaypointAction.PLACE_BLOCK,
+                    COST_JUMP + options.costs().place(curPlaces), WaypointAction.PLACE_BLOCK,
                     bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
             }
 
@@ -1065,7 +1085,7 @@ public final class PathSearch {
                         && terrain.get(nx, cy + 1, nz) != TerrainSnapshot.CellKind.HAZARD
                         && terrain.isReplaceableForPlace(nx, cy - 1, nz)) {
                         relax(curId, curG, curBreaks, curPlaces + 1, nx, cy, nz,
-                            COST_PLACE_BLOCK, WaypointAction.PLACE_BLOCK,
+                            COST_WALK + options.costs().place(curPlaces), WaypointAction.PLACE_BLOCK,
                             bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     }
                     continue;
@@ -1076,7 +1096,7 @@ public final class PathSearch {
                     int neededBreaks = countClearableBlocks(terrain, nx, cy, nz);
                     if (neededBreaks > 0 && curBreaks + neededBreaks <= maxBreaks) {
                         relax(curId, curG, curBreaks + neededBreaks, curPlaces, nx, cy, nz,
-                            COST_CLEAR_BLOCK * neededBreaks, WaypointAction.CLEAR_BLOCK,
+                            COST_WALK + RouteCost.clear(terrain, nx, cy, nz), WaypointAction.CLEAR_BLOCK,
                             bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                     }
                     // Staircase up clearing onto (nx, cy + 1, nz)
@@ -1085,7 +1105,7 @@ public final class PathSearch {
                         int upBreaks = countClearableBlocks(terrain, nx, cy + 1, nz);
                         if (upBreaks > 0 && curBreaks + upBreaks <= maxBreaks) {
                             relax(curId, curG, curBreaks + upBreaks, curPlaces, nx, cy + 1, nz,
-                                COST_CLEAR_BLOCK * upBreaks + COST_JUMP, WaypointAction.CLEAR_BLOCK,
+                                COST_JUMP + RouteCost.clear(terrain, nx, cy + 1, nz), WaypointAction.CLEAR_BLOCK,
                                 bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                         }
                     }
@@ -1095,7 +1115,7 @@ public final class PathSearch {
                         int downBreaks = countClearableBlocks(terrain, nx, cy - 1, nz);
                         if (downBreaks > 0 && curBreaks + downBreaks <= maxBreaks) {
                             relax(curId, curG, curBreaks + downBreaks, curPlaces, nx, cy - 1, nz,
-                                COST_CLEAR_BLOCK * downBreaks + 0.5, WaypointAction.CLEAR_BLOCK,
+                                COST_WALK + 0.5 + RouteCost.clear(terrain, nx, cy - 1, nz), WaypointAction.CLEAR_BLOCK,
                                 bound, terrain, options, arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
                         }
                     }
@@ -1342,13 +1362,17 @@ public final class PathSearch {
             case CLEAR_BLOCK -> terrain.withClearedColumn(nx, ny, nz, nextBreaks - arena.breaksUsed[curId]);
             default -> terrain;
         };
-        long visit = arena.visitKey(route, nextKey);
+        long visit = arena.visitKey(route, nextKey, curId);
         if (isClosedDominated(minPlacesClosedByBreaks, visit, nextBreaks, nextPlaces)) {
             return;
         }
         double slowPenalty = (terrain.isSlow(nx, ny, nz) || terrain.isSlow(nx, ny - 1, nz))
             ? COST_SLOW_PENALTY
             : 0.0;
+        if (action == WaypointAction.CLEAR_BLOCK || action == WaypointAction.PLACE_BLOCK) {
+            stepCost += options.costs().turn(arena.heading(arena.pos[curId], arena.parent[curId]),
+                arena.heading(nextKey, curId), action == WaypointAction.PLACE_BLOCK);
+        }
         double tentativeG = curG + stepCost + slowPenalty;
         Long2DoubleOpenHashMap gMap = gScoreMap(gScoreByBudget, nextBreaks, nextPlaces, placeStride);
         if (tentativeG < gMap.get(visit)) {
@@ -1358,7 +1382,7 @@ public final class PathSearch {
         }
     }
 
-    private static PathResult reconstruct(NodeArena arena, int goalNodeId, int expanded) {
+    private static PathResult reconstruct(NodeArena arena, int goalNodeId, int expanded, RouteCost costs, double g) {
         List<BlockPosDto> path = new ArrayList<>();
         List<WaypointAction> acts = new ArrayList<>();
         int cur = goalNodeId;
@@ -1370,6 +1394,7 @@ public final class PathSearch {
         }
         Collections.reverse(path);
         Collections.reverse(acts);
-        return PathResult.success(path, acts, expanded);
+        return new PathResult(true, List.copyOf(path), List.copyOf(acts), expanded, "ok",
+            costs.estimate(g, arena.breaksUsed[goalNodeId], arena.placesUsed[goalNodeId]));
     }
 }
