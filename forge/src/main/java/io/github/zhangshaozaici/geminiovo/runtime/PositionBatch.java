@@ -23,6 +23,14 @@ final class PositionBatch {
 
     private PositionBatch() {}
 
+    static boolean present(JsonArray steps) {
+        if (steps == null) return false;
+        for (JsonElement step : steps) {
+            if (step.isJsonObject() && step.getAsJsonObject().has("for_each_pos")) return true;
+        }
+        return false;
+    }
+
     static JsonArray expand(JsonArray input) {
         JsonArray out = new JsonArray();
         boolean batched = false;

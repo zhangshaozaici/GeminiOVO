@@ -1319,6 +1319,11 @@ public final class ActionControl {
 
     public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion,
                                         boolean currentContext) {
+        return submitPrepared(plan, companionPresent, companion, currentContext, false);
+    }
+
+    public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion,
+                                        boolean currentContext, boolean hasPositionBatch) {
         synchronized (this) {
             String requestId = plan.requestId, payloadHash = plan.signature, normPriority = plan.priority;
             Objective objective = plan.objective;
@@ -1348,6 +1353,10 @@ public final class ActionControl {
                 return new SubmitOutcome(false, "WORLD_NOT_READY",
                     "Companion must be present and alive",
                     null, requestId, false, 0, null);
+            }
+            if (hasPositionBatch && companion != null) {
+                String invalid = validatePositionBatch(plan.steps, companion.serverLevel());
+                if (invalid != null) return new SubmitOutcome(false, "INVALID_PARAMS", invalid, null, requestId, false, 0, null);
             }
             if (!dedupIndex.canAcceptNew(requestId)) {
                 return new SubmitOutcome(false, "DEDUP_CAPACITY_EXCEEDED",
@@ -1395,6 +1404,28 @@ public final class ActionControl {
             return new SubmitOutcome(true, null, outcomeMessage,
                 jobId, requestId, false, initial.getPlanRev(), initial.getStatus(), entry.queueStatusSummary());
         }
+    }
+
+    /** After duplicate lookup, before admission. The executor still checks the live target before each input. */
+    @Nullable
+    public String validatePositionBatch(List<PlanStepDto> steps, ServerLevel level) {
+        for (PlanStepDto step : steps) {
+            BlockPosDto target = step.targetPos();
+            if (target == null || !ActionRegistry.requiresPosition(step.type())) continue;
+            var pos = target.toBlockPos();
+            if (!level.isInWorldBounds(pos) || !level.getWorldBorder().isWithinBounds(pos)
+                || step.dimensionId() != null && !AccessPolicy.dimensionIdOf(level).equals(step.dimensionId())) {
+                return "Step " + step.id() + " outside current world bounds at " + target.key();
+            }
+            // A zone restricts direct modifications, not walking, looking, or ordinary container use.
+            boolean modifying = "place_block".equals(step.type()) || "break_block".equals(step.type());
+            boolean interacting = modifying || "open_container".equals(step.type()) || "use_block".equals(step.type());
+            if (modifying && accessPolicy.isBlockProtectedForModify(level, target)
+                || interacting && accessPolicy.checkContainerAccess(level, target) == AccessPolicy.ContainerAccess.PRIVATE_DENIED) {
+                return "Step " + step.id() + " denied by protection at " + target.key();
+            }
+        }
+        return null;
     }
 
     private void activateJob(String jobId, @Nullable CompanionPlayer clearCompanion) {
