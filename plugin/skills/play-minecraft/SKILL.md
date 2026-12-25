@@ -86,6 +86,12 @@ description: 用本机 MCP 陪玩 GeminiOVO Forge，主动从现场选择目标�
 {"request_id":"layers-1","goal":"两侧各放两格，保留中间空隙","wait_s":15,"compact":true,"budget":{"max_steps":4,"max_ticks":600,"break_budget":0,"place_budget":4},"steps":[{"id":"ends","for_each_pos":{"origin":{"x":-2,"y":66,"z":-4},"layers":[["#.#"],["#.#"]]},"body_steps":[{"type":"place_block","item_id":"minecraft:oak_log","face":"up","auto_equip":true,"expect_state":{"axis":"y"}}]}]}
 ```
 
+批次结算后，从 `brief_state.job.position_sets.ends` 或 `plan_query` 的 `position_sets.ends` 取版本引用 `ref` 和三项计数。后续 `plan_submit` 用 `select` 指定原顺序的 `targets`（全部目标，含未尝试）、`satisfied`（收尾时已核实匹配的 `ensure` 目标，含他人补好）或 `written`（伙伴在目标格的已确认写入，排除导航垫块）。省略 `offset` 即复用原坐标。仅用非空集合，下一批仍须明确操作和预算。引用失效或无权时核对当前任务版本、维度与授权。重试原请求保持原参数和请求号。
+
+把下例的 `<ends.ref>` 替换成上批的 `ref`，按原布局向上两格依次查看。
+
+`{"request_id":"layers-2","goal":"查看上一批上方两格","wait_s":15,"compact":true,"budget":{"max_steps":4,"max_ticks":200,"break_budget":0,"place_budget":0},"steps":[{"id":"above","for_each_pos":{"ref":"<ends.ref>","select":"targets","offset":[0,2,0]},"body_steps":[{"type":"look_at"}]}]}`
+
 按指定顺序右键两个目标，随后依次看向连续三格。
 
 ```json

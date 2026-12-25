@@ -7,6 +7,17 @@ import org.junit.jupiter.api.Test
 
 class ApproachAuthorizationTest {
     @Test
+    fun `plan submission exposes the two independent navigation grants to MCP callers`() {
+        val submit = ServerRuntime.buildToolDefinitions().single { it["name"] == "plan_submit" }
+        val schema = com.google.gson.Gson().toJsonTree(submit["inputSchema"]).asJsonObject
+        val step = schema["properties"].asJsonObject["steps"].asJsonObject["items"].asJsonObject["properties"].asJsonObject
+        for (flag in listOf("allow_clear", "allow_place")) {
+            assertTrue(step.has(flag), flag)
+            assertEquals("boolean", step[flag].asJsonObject["type"].asString)
+        }
+    }
+
+    @Test
     fun `movement and interaction catalogs advertise the independent permissions accepted by the parser`() {
         val actions = ActionRegistry.describeActions(null)["actions"] as List<*>
         for (entry in actions.filterIsInstance<Map<*, *>>()) {

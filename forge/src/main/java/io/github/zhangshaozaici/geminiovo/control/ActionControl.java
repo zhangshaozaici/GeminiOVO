@@ -17,6 +17,7 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PauseReason;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.TaskMetricsView;
+import io.github.zhangshaozaici.geminiovo.perception.BlockHistory;
 import io.github.zhangshaozaici.geminiovo.perception.ObservationStore;
 import io.github.zhangshaozaici.geminiovo.perception.WorldObservation;
 import io.github.zhangshaozaici.geminiovo.planning.PlanDecision;
@@ -290,6 +291,8 @@ public final class ActionControl {
     public static final class JobEntry {
         private final BlockGoals goals = new BlockGoals();
         @Nullable private BlockGoals.Report blockGoals;
+        @Nullable private PositionSets batches;
+        private Map<String, PositionSets.Published> positionSets = Map.of();
         private ObjectiveController.Memory objectiveMemory;
         public final String jobId;
         public final String requestId;
@@ -408,7 +411,8 @@ public final class ActionControl {
         @Nullable String stepId,
         long capturedAtTick,
         long receiptVersion,
-        @Nullable BlockGoals.Report blockGoals
+        @Nullable BlockGoals.Report blockGoals,
+        Map<String, PositionSets.Published> positionSets
     ) {
         public JobQuerySnapshot(
             String jobId,
@@ -431,7 +435,7 @@ public final class ActionControl {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
                 completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, harvestSummary, stepId,
-                -1L, 0L, null
+                -1L, 0L, null, Map.of()
             );
         }
 
@@ -453,7 +457,7 @@ public final class ActionControl {
         ) {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
-                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of()
             );
         }
 
@@ -476,7 +480,7 @@ public final class ActionControl {
                 queueStatus == null ? null : queueStatus.queuedReason(),
                 queueStatus == null ? List.of() : queueStatus.blockingOps(),
                 queueStatus == null ? null : queueStatus.nextAction(),
-                null, null, -1L, 0L, null
+                null, null, -1L, 0L, null, Map.of()
             );
         }
     }
@@ -1005,6 +1009,11 @@ public final class ActionControl {
         }
     }
 
+    public synchronized void recordBatchWrite(BlockHistory.Scope scope, OperationJournal.BlockWrite write) {
+        JobEntry entry = jobsById.get(write.jobId());
+        if (entry != null && entry.batches != null) entry.batches.record(scope, write);
+    }
+
     private void publishJobSnapshot(@Nullable JobEntry entry) {
         if (entry == null) return;
         long durationMs = (entry.settledAtMs > 0 ? entry.settledAtMs : System.currentTimeMillis()) - entry.submittedAtMs;
@@ -1013,6 +1022,10 @@ public final class ActionControl {
         );
         JobReceiptView receipt = entry.state.taskReceipt(journal.buildJobReceipt(entry.jobId));
         long receiptVersion = computeReceiptVersion(entry.jobId, receipt);
+        if (entry.batches != null && entry.state.getStatus().isSettled() && entry.positionSets.isEmpty()) {
+            entry.positionSets = entry.batches.publish(entry.jobId, entry.state.getPlanRev(), entry.blockGoals);
+            entry.batches = null;
+        }
         JobQuerySnapshot snap = new JobQuerySnapshot(
             entry.jobId,
             entry.requestId,
@@ -1033,7 +1046,7 @@ public final class ActionControl {
                 ? entry.state.getSteps().get(entry.state.getStepIndex()).id() : null,
             lastServerTick,
             receiptVersion,
-            entry.blockGoals
+            entry.blockGoals, entry.positionSets
         );
         publishedJobSnapshots.put(entry.jobId, snap);
         if (snap.receipt().pendingUnknownCount() > 0) {
@@ -1333,9 +1346,27 @@ public final class ActionControl {
 
     public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion,
                                         boolean currentContext, boolean hasPositionBatch) {
+        return submitPrepared(new PreparedRequest(plan.requestId, plan.signature, plan),
+            companionPresent, companion, currentContext, hasPositionBatch, null);
+    }
+
+    /** A duplicate may outlive its source snapshot. Only a fresh request needs to expand the reference. */
+    public record PreparedRequest(String requestId, String signature, @Nullable PreparedPlan plan) {}
+
+    public PreparedRequest prepareRequest(String requestId, @Nullable String referenceSignature,
+                                          java.util.function.Supplier<PreparedPlan> prepare) {
+        if (requestId == null || requestId.isBlank()) throw new IllegalArgumentException("request_id is required");
+        if (referenceSignature != null && dedupIndex.lookup(requestId, referenceSignature).found()) {
+            return new PreparedRequest(requestId, referenceSignature, null);
+        }
+        var plan = prepare.get();
+        return new PreparedRequest(requestId, referenceSignature == null ? plan.signature : referenceSignature, plan);
+    }
+
+    public SubmitOutcome submitPrepared(PreparedRequest request, boolean companionPresent, @Nullable CompanionPlayer companion,
+                                        boolean currentContext, boolean hasPositionBatch, @Nullable PositionSets batches) {
         synchronized (this) {
-            String requestId = plan.requestId, payloadHash = plan.signature, normPriority = plan.priority;
-            Objective objective = plan.objective;
+            String requestId = request.requestId(), payloadHash = request.signature();
             RequestDedupIndex.LookupResult dup = dedupIndex.lookup(requestId, payloadHash);
             if (dup.conflict()) {
                 return new SubmitOutcome(false, "REQUEST_CONFLICT",
@@ -1353,6 +1384,11 @@ public final class ActionControl {
                     dup.jobId(), requestId, true, dup.lastPlanRev(), dup.lastStatus());
             }
 
+            PreparedPlan plan = request.plan();
+            if (plan == null) return new SubmitOutcome(false, "POSITION_REF_EXPIRED",
+                "Request is no longer retained. Check the job before submitting new work", null, requestId, false, 0, null);
+            String normPriority = plan.priority;
+            Objective objective = plan.objective;
             if (!currentContext) {
                 return new SubmitOutcome(false, "STALE_SCENE",
                     "Idle context changed. Read new events and choose from current facts.",
@@ -1363,7 +1399,13 @@ public final class ActionControl {
                     "Companion must be present and alive",
                     null, requestId, false, 0, null);
             }
-            if (hasPositionBatch && companion != null) {
+            if (batches != null) {
+                String error = batches.sourceError(this::findPositionSet, accessPolicy, companion == null ? null : companion.serverLevel());
+                if (error != null) return new SubmitOutcome(false, error,
+                    "Use an accessible position set in the current world and dimension, or explicit authorized positions",
+                    null, requestId, false, 0, null);
+            }
+            if ((hasPositionBatch || batches != null) && companion != null) {
                 String invalid = validatePositionBatch(plan.steps, companion.serverLevel());
                 if (invalid != null) return new SubmitOutcome(false, "INVALID_PARAMS", invalid, null, requestId, false, 0, null);
             }
@@ -1377,6 +1419,7 @@ public final class ActionControl {
             PlanState initial = PlanState.createInitial(jobId, requestId, plan.worldId, plan.goal, plan.budget, plan.steps);
             if (objective != null) initial = initial.withObjective(objective);
             JobEntry entry = new JobEntry(jobId, requestId, payloadHash, System.currentTimeMillis(), initial);
+            entry.batches = batches;
             if (objective != null) entry.objectiveMemory = new ObjectiveController.Memory();
             jobsById.put(jobId, entry);
             jobsByRequestId.put(requestId, entry);
@@ -1571,6 +1614,9 @@ public final class ActionControl {
                 e -> !prefixIds.contains(e.getKey()) || (e.getValue() != null && e.getValue().containsKey("menu_gen"))
             );
             entry.state = retainSafePrefixStepOutputs(res.getState(), prefixIds);
+            // A changed tail cannot keep advertising the layout of the previous revision.
+            entry.batches = null;
+            entry.positionSets = Map.of();
             invalidateStaleStepOutputs(entry, companion, level, entry.state.getWorldId());
             clearLocalWatch();
             executor.invalidatePreparedLookahead();
@@ -2841,6 +2887,16 @@ public final class ActionControl {
             if (opId.equals(op.opId())) return op;
         }
         return null;
+    }
+
+    @Nullable
+    public PositionSets.Published findPositionSet(String ref) {
+        String[] parts = ref.split("/", 3);
+        if (parts.length != 3) return null;
+        var snapshot = publishedJobSnapshots.get(parts[0]);
+        if (snapshot == null) return null;
+        var published = snapshot.positionSets().get(parts[2]);
+        return published != null && ref.equals(published.ref()) ? published : null;
     }
 
     @Nullable
