@@ -51,6 +51,7 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Dispatcher and shared execution state/helpers for executing a single active PlanStepDto
@@ -246,6 +247,7 @@ public final class ActionExecutor {
 
     PacketEvidenceBus evidenceBus;
     BooleanSupplier isStoppedSupplier = () -> false;
+    Supplier<List<PlanStepDto>> pendingSteps = List::of;
     IntSupplier remainingBreakBudgetSupplier = () -> 0;
     IntSupplier remainingPlaceBudgetSupplier = () -> 0;
 
@@ -418,6 +420,10 @@ public final class ActionExecutor {
     ) {
         this.evidenceBus = evidenceBus;
         this.isStoppedSupplier = isStoppedSupplier != null ? isStoppedSupplier : () -> false;
+    }
+
+    public void setPendingSteps(Supplier<List<PlanStepDto>> pendingSteps) {
+        this.pendingSteps = pendingSteps;
     }
 
     public void setBudgetSupplier(

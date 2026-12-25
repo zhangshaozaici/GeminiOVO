@@ -480,6 +480,12 @@ public final class PathFollower {
     public record ScaffoldSupply(int slot, int count) {}
 
     public static ScaffoldSupply scaffoldSupply(CompanionPlayer companion, int reservedSlot) {
+        int[] reserved = new int[36];
+        if (reservedSlot >= 0 && reservedSlot < reserved.length) reserved[reservedSlot]++;
+        return scaffoldSupply(companion, reserved);
+    }
+
+    public static ScaffoldSupply scaffoldSupply(CompanionPlayer companion, int[] reserved) {
         if (companion == null) return new ScaffoldSupply(-1, 0);
         Inventory inv = companion.getInventory();
         int available = 0;
@@ -498,7 +504,7 @@ public final class PathFollower {
             }
             int priority = scaffoldPriority(block);
             boolean inHotbar = slot < 9;
-            int count = stack.getCount() - (slot == reservedSlot ? 1 : 0);
+            int count = stack.getCount() - reserved[slot];
             if (count <= 0) continue;
             available += count;
             boolean better = (bestSlot < 0)

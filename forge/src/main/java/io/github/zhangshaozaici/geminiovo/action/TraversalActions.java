@@ -139,7 +139,30 @@ public final class TraversalActions implements PathFollower.Output {
         boolean reserveHeld = step != null && ActionExecutor.parseHand(step.hand()) == InteractionHand.MAIN_HAND
             && ("place_block".equals(step.type())
                 || ("use_block".equals(step.type()) && !ActionRegistry.requiresEmptyHand(step)));
-        return PathFollower.scaffoldSupply(player, reserveHeld ? player.getInventory().selected : -1);
+        // Protect the selected stack first. Later placements may still need a different
+        // stack of that item after the current hand has been consumed.
+        Inventory inventory = player.getInventory();
+        int[] reserved = new int[36];
+        if (reserveHeld) reserved[inventory.selected]++;
+        var required = new HashMap<String, Integer>();
+        for (var pending : owner.pendingSteps.get()) {
+            if (!"place_block".equals(pending.type()) || ActionExecutor.parseHand(pending.hand()) == InteractionHand.OFF_HAND) continue;
+            String item = pending.itemId() == null || pending.itemId().isBlank()
+                ? PacketEvidenceBus.itemIdOf(player.getMainHandItem()) : pending.itemId();
+            required.merge(item, 1, Integer::sum);
+        }
+        for (int i = 0; i < 36 && !required.isEmpty(); i++) {
+            int slot = i == 0 ? inventory.selected : i == inventory.selected ? 0 : i;
+            ItemStack stack = inventory.getItem(slot);
+            String item = PacketEvidenceBus.itemIdOf(stack);
+            int needed = required.getOrDefault(item, 0);
+            if (needed == 0) continue;
+            int keep = Math.min(needed, Math.max(0, stack.getCount() - reserved[slot]));
+            reserved[slot] += keep;
+            if (needed == keep) required.remove(item);
+            else required.put(item, needed - keep);
+        }
+        return PathFollower.scaffoldSupply(player, reserved);
     }
 
     @Override public WorldInteractions.ActionResult perform(CompanionPlayer player, PathFollower.BlockRequest request) {
