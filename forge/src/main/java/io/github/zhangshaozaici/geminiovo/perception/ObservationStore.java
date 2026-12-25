@@ -617,7 +617,7 @@ public final class ObservationStore {
     }
 
     private static boolean isStructuredSection(String key) {
-        return "menu".equals(key) || "inventory_menu".equals(key)
+        return "job".equals(key) || "menu".equals(key) || "inventory_menu".equals(key)
             || "world".equals(key) || "blocks".equals(key);
     }
 

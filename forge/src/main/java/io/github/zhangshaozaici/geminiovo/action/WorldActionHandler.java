@@ -294,11 +294,11 @@ public final class WorldActionHandler {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
                 String opId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
-                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId));
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId, eff.outcome()));
             }
             default -> {
                 String opId = exec.recordOp("break_block", eff.effectsState(), 1, 0, res.detail(), currentTick);
-                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId));
+                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId, eff.outcome()));
             }
         };
     }
@@ -335,11 +335,11 @@ public final class WorldActionHandler {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
                 String opId = exec.recordOp("place_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
-                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId));
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId, eff.outcome()));
             }
             default -> {
                 String opId = exec.recordOp("place_block", eff.effectsState(), 1, 0, res.detail(), currentTick);
-                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId));
+                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId, eff.outcome()));
             }
         };
     }
@@ -358,7 +358,7 @@ public final class WorldActionHandler {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
                 String opId = exec.recordBlockOp("use_block", "target", eff, res.detail(), currentTick, res.change());
-                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId, eff.outcome()));
             }
             case UNKNOWN_EFFECT -> {
                 exec.markWorldWrite(currentTick);
@@ -370,7 +370,7 @@ public final class WorldActionHandler {
             }
             default -> {
                 String opId = exec.recordOp("use_block", eff.effectsState(), 1, 0, res.detail(), currentTick);
-                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId));
+                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId, eff.outcome()));
             }
         };
     }
@@ -592,7 +592,8 @@ public final class WorldActionHandler {
                         "Unable to align crosshair on " + pos.key()));
                 }
             }
-            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail());
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), null,
+                WorldInteractions.classifyActionEffect(res).outcome());
         }
         aimWaitTicks = 0;
         return settleBreakResult(exec, companion, res, currentTick);
@@ -652,7 +653,8 @@ public final class WorldActionHandler {
         int remainingBudget = exec.remainingPlaceBudgetSupplier.getAsInt();
         WorldInteractions.PrecheckResult denial = WorldInteractions.placementDenial(level, exec.accessPolicy, pos, remainingBudget);
         if (denial != null) {
-            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(denial.status()), denial.detail()));
+            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(denial.status()), denial.detail(),
+                null, WorldInteractions.EffectOutcome.NOT_ISSUED, denial.beforeBlockId()));
         }
         if (Boolean.TRUE.equals(step.autoEquip()) && step.itemId() != null && !step.itemId().isBlank()) {
             String requestedItem = step.itemId().trim();
