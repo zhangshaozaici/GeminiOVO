@@ -491,3 +491,51 @@ test("a new instruction cannot race ahead of a slow stop even when no unlock is 
     assert.equal(mock.count("resume"), 0);
   });
 });
+
+test("one split submission asks for one scoped job baseline even after busy, without a follow-up query", async () => {
+  let polls = 0;
+  const hooks = {
+    get_events: args => {
+      if (++polls === 1) return { ok: true, cursor: 10, long_poll_busy: true, retry_after_ms: 10 };
+      return { ok: true, cursor: 12, events: [{ type: "owner_chat", seq: 12 }],
+        brief_state: { ...(args.want_delta && { mode: "full", snapshot_id: "s1" }),
+          job: { job_id: args.job_id, status: "failed", plan_rev: 2, receipt_version: 7,
+            step_input: { state: "unknown", step_id: "clicked" }, delivery: { received: 1, target: 2 } },
+          inventory_counts: { "minecraft:stone": 3 } } };
+    },
+  };
+  await withBridge({ hooks }, {}, async (bridge, mock) => {
+    const { rpc } = await bridge.tool("first", "plan_submit", submit({
+      compact: true, wait_s: 1, after: 10, want_delta: true, watch_items: ["minecraft:stone"],
+    }));
+    assert.deepEqual(mock.calls.map(c => c.name), ["plan_submit", "get_events", "get_events"]);
+    assert.equal(mock.count("get_events", a => a.after === 10 && a.want_delta && a.job_id === "job-1"), 2);
+    assert.equal(rpc.result.structuredContent, undefined);
+    const result = JSON.parse(rpc.result.content[0].text);
+    assert.equal(result.brief_state.snapshot_id, "s1");
+    assert.equal(result.brief_state.job.step_input.state, "unknown");
+    assert.equal(result.brief_state.job.delivery.received, 1);
+    assert.equal(result.brief_state.job.plan_rev, 2);
+    assert.equal(result.events[0].type, "owner_chat");
+    assert.equal(result.cursor, 12);
+    for (const key of ["job_id", "status", "plan_rev"]) assert.ok(!(key in result));
+  });
+});
+
+test("an unrelated settlement cannot replace an accepted job, its cursor, or new messages", async () => {
+  const hooks = { get_events: () => ({ ok: true, cursor: 9, events: [
+    { type: "plan_completed", seq: 8, job_id: "other" }, { type: "owner_chat", seq: 9 },
+  ], brief_state: { job: { job_id: "other", status: "completed", plan_rev: 8 } } }) };
+  await withBridge({ hooks }, {}, async (bridge, mock) => {
+    const { rpc } = await bridge.tool("first", "plan_submit", submit({ after: 7, wait_s: 1, compact: true }));
+    const result = JSON.parse(rpc.result.content[0].text);
+    assert.equal(result.job_id, "job-1");
+    assert.equal(result.status, "queued");
+    assert.equal(result.plan_rev, 1);
+    assert.equal(result.wait_interrupted, true);
+    assert.equal(result.brief_state?.job, undefined);
+    assert.equal(result.cursor, 9);
+    assert.deepEqual(result.events.map(e => e.seq), [8, 9]);
+    assert.deepEqual(mock.calls.map(c => c.name), ["plan_submit", "get_events"]);
+  });
+});

@@ -7,6 +7,7 @@ import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting;
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
+import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions.EffectOutcome;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.DecisionTraceView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
@@ -290,6 +291,7 @@ public final class ActionControl {
 
     public static final class JobEntry {
         private final BlockGoals goals = new BlockGoals();
+        @Nullable private BlockInput blockInput;
         @Nullable private BlockGoals.Report blockGoals;
         @Nullable private PositionSets batches;
         private Map<String, PositionSets.Published> positionSets = Map.of();
@@ -392,6 +394,9 @@ public final class ActionControl {
         int preservedCompletedSteps
     ) {}
 
+    /** One occurrence, even when a loop reuses a step name. Navigation and hand swaps are separate operations. */
+    public record BlockInput(int index, PlanStepDto step, String state, @Nullable String opId, @Nullable String actualBlock) {}
+
     public record JobQuerySnapshot(
         String jobId,
         String requestId,
@@ -412,7 +417,8 @@ public final class ActionControl {
         long capturedAtTick,
         long receiptVersion,
         @Nullable BlockGoals.Report blockGoals,
-        Map<String, PositionSets.Published> positionSets
+        Map<String, PositionSets.Published> positionSets,
+        @Nullable BlockInput blockInput
     ) {
         public JobQuerySnapshot(
             String jobId,
@@ -435,7 +441,7 @@ public final class ActionControl {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
                 completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, harvestSummary, stepId,
-                -1L, 0L, null, Map.of()
+                -1L, 0L, null, Map.of(), null
             );
         }
 
@@ -457,7 +463,7 @@ public final class ActionControl {
         ) {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
-                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of()
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of(), null
             );
         }
 
@@ -480,7 +486,7 @@ public final class ActionControl {
                 queueStatus == null ? null : queueStatus.queuedReason(),
                 queueStatus == null ? List.of() : queueStatus.blockingOps(),
                 queueStatus == null ? null : queueStatus.nextAction(),
-                null, null, -1L, 0L, null, Map.of()
+                null, null, -1L, 0L, null, Map.of(), null
             );
         }
     }
@@ -720,8 +726,22 @@ public final class ActionControl {
         this.lastExecOpId = outcome.opId();
         this.lastExecStatusTick = currentTick;
         int index = entry.state.getStepIndex();
-        if (lastExecOpId != null && index < entry.state.getSteps().size() && entry.state.getSteps().get(index).ensureBlock()) {
-            entry.goals.record(index, findReceiptOp(journal.buildJobReceipt(entry.jobId), lastExecOpId));
+        var input = entry.blockInput;
+        if (input == null || input.index() != index) return;
+        if (outcome.blockEffect() == EffectOutcome.DELAYED_IN_PROGRESS) {
+            entry.blockInput = new BlockInput(index, input.step(), "in_progress", null, null);
+        } else if (outcome.observedBlock() != null) {
+            entry.blockInput = new BlockInput(index, input.step(), "not_issued", null, outcome.observedBlock());
+        }
+        if (lastExecOpId != null) {
+            var op = findReceiptOp(journal.buildJobReceipt(entry.jobId), lastExecOpId);
+            if (op != null && input.step().id().equals(op.stepId()) && input.step().type().equals(op.kind())) {
+                String state = op.effects().wire();
+                if (outcome.blockEffect() == EffectOutcome.ACCEPTED_ONLY) state = "accepted";
+                if (outcome.blockEffect() == EffectOutcome.NOT_ISSUED) state = "not_issued";
+                entry.blockInput = new BlockInput(index, input.step(), state, op.opId(), null);
+                if (input.step().ensureBlock()) entry.goals.record(index, op);
+            }
         }
     }
 
@@ -1037,7 +1057,7 @@ public final class ActionControl {
                 ? entry.state.getSteps().get(entry.state.getStepIndex()).id() : null,
             lastServerTick,
             receiptVersion,
-            entry.blockGoals, entry.positionSets
+            entry.blockGoals, entry.positionSets, entry.blockInput
         );
         publishedJobSnapshots.put(entry.jobId, snap);
         if (snap.receipt().pendingUnknownCount() > 0) {
@@ -2051,6 +2071,11 @@ public final class ActionControl {
                 if (decision instanceof PlanDecision.IssueAction issue) {
                     if ((companion != null || driverMode) && !cancelling) {
                         PlanStepDto nextStep = issue.getStep();
+                        entry.blockInput = switch (nextStep.type()) {
+                            case "place_block", "break_block", "use_block" ->
+                                new BlockInput(issue.getStepIndex(), nextStep, "not_issued", null, null);
+                            default -> null;
+                        };
                         if (nextStep.ensureBlock()) entry.goals.begin(issue.getStepIndex(), nextStep);
                         executor.startStep(entry.jobId, entry.state.getPlanRev(), nextStep, level, companion, currentTick);
                         ActionExecutor.TickOutcome firstTick = driverMode

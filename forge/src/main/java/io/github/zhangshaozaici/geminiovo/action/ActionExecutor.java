@@ -65,7 +65,17 @@ public final class ActionExecutor {
         );
     }
 
-    public record TickOutcome(StepExecutionStatus status, String detail, @Nullable String opId) {
+    public record TickOutcome(StepExecutionStatus status, String detail, @Nullable String opId,
+                              @Nullable WorldInteractions.EffectOutcome blockEffect, @Nullable String observedBlock) {
+        public TickOutcome(StepExecutionStatus status, String detail, @Nullable String opId,
+                           @Nullable WorldInteractions.EffectOutcome blockEffect) {
+            this(status, detail, opId, blockEffect, null);
+        }
+
+        public TickOutcome(StepExecutionStatus status, String detail, @Nullable String opId) {
+            this(status, detail, opId, null);
+        }
+
         public TickOutcome(StepExecutionStatus status, String detail) {
             this(status, detail, null);
         }

@@ -20,8 +20,21 @@ description: 用本机 MCP 陪玩 GeminiOVO Forge，主动从现场选择目标�
 1. 把能确定的步骤一次提交。移动和换位交给游戏。清障、搭桥分别需要许可和预算，导航搭桥还要 `allow_place=true`。
 2. `branch` 用 `then_steps` 和 `else_steps` 选动作，`loop` 用 `body_steps` 和 `max_iterations` 限定次数。两者的 `condition` 可用 `has_item:模组:物品:数量`、`block_present`（pos、block_ids）、`drop_present`（可选 item_id 或 item_tag）、`entity_present`（entity_type 或 entity_uuid）。前缀 `!` 取反。现场不明时暂停。不要在宿主反复查背包、轮询和手写重复点击。
 3. `plan_submit` 用新 `request_id`、预算、`wait_s=30`、`compact=true` 和已处理的 `after`。需要数量时带 `watch_items`（1 到 16 个完整物品 ID），读 `brief_state.inventory_counts` 和 `free_slots`。主背包含快捷栏，不计副手。读事件再推进游标。看 `brief_state.job` 的状态、进度、阻碍与 `delivery`，只按实收数汇报。
-4. 运行中用 `get_events(after=cursor,job_id=当前任务号,wait_mode="attention",wait_s=30,summary=true,brief_state=true,compact=true)`，沿用需要的 `watch_items`。超时不重发，忙时保留游标并遵守 retry_after_ms。失联用原请求号 `plan_query(detail="summary",request_id=原号)`。
-5. 已确认效果沿用，未知效果先查原任务和现场。用 `plan_modify(expected_rev,tail_steps,job_id)` 只改未起手部分。同一原因受阻先换站位或核对目标，别原样重试。缺少目标时用有限 `wait` 配 `wake_on`，有条件分支用 `branch`，重复操作用设上限的 `loop`。达到目标、预算耗尽或需要选择时才汇报。在游戏内用 `say` 的 `text` 和可选的 `reply_to` 回复消息。
+4. 同任务已有有效摘要就直接判断。核实完成后立即接续或回复，不追加固定等待、`plan_query` 或全量观察。只缺一个事实就只查该范围，例如 `observe(scope="spatial",block_pos=目标格,after=已读游标,compact=true)`。效果未知时保留原任务，禁止重放。
+5. 运行中按原任务号续等。普通超时不改任务，忙时保留游标并遵守 `retry_after_ms`。收到 `wait_interrupted` 仍按已受理的任务号续等。连任务号也没收到才按原请求号 `plan_query(detail="summary",request_id=原号)`。需要核对整份账本或截断差异时用 `detail="full"`。
+6. 用 `plan_modify(expected_rev,tail_steps,job_id)` 只改未起手部分。同一原因受阻先换站位或核对目标，别原样重试。需要等现场变化时用有限 `wait` 配 `wake_on`。达到目标、预算耗尽或需要选择时才汇报。在游戏内用 `say` 的 `text` 和可选的 `reply_to` 回复消息。
+
+## 按同一任务续等
+
+下例按终态检查三格。等待时加 `want_delta=true`，首份 `brief_state` 含 `snapshot_id` 和 `job`，任务号、状态与修订号从 `job` 读一次。未启用增量的旧调用仍可照常使用。
+
+```json
+{"request_id":"feedback-1","goal":"确认三格都是竖直原木，空位补齐","wait_s":10,"compact":true,"want_delta":true,"watch_items":["minecraft:oak_log"],"budget":{"max_steps":3,"max_ticks":180,"place_budget":3,"break_budget":0},"steps":[{"id":"row","for_each_pos":{"start":{"x":1,"y":64,"z":0},"stride":{"x":1,"y":0,"z":0},"count":3},"body_steps":[{"type":"place_block","item_id":"minecraft:oak_log","ensure":true,"expect_state":{"axis":"y"},"auto_equip":true,"face":"up"}]}]}
+```
+
+`job.step_input` 对应本步方块输入。`not_issued` 未发出，`in_progress` 仍在进行，`accepted` 只表示受理，`confirmed` 已核实变化，`unknown` 效果未知。`recent_op` 必须核对 `step_id`。例如第一格放成、第二格被占用时，看 `block_goals.differences` 的实际方块和属性，第三格计入 `unattempted`。用 `position_sets.row` 选择下一批位置，交付只认 `delivery.received`。
+
+仍在执行时用 `get_events(after=已读游标,job_id=job.job_id,wait_mode="attention",wait_s=30,summary=true,brief_state=true,compact=true,watch_items=["minecraft:oak_log"],base_id=brief_state.snapshot_id)`。每次先处理本次 `events` 和 `resync_required`。仅基线匹配才合并 `brief_state`，`unchanged` 沿用，`delta` 应用 `patch`、`unset` 和 `deltas.job`，`full` 整份替换。保存新 `snapshot_id`。回包乱序、丢失基线或需要重同步时，按原任务和库存范围去掉 `base_id`、用 `want_delta=true,wait_s=0` 补齐，已收到匹配的完整结果就直接用。观察使用独立基线。
 
 ## 用最终状态交代任务
 

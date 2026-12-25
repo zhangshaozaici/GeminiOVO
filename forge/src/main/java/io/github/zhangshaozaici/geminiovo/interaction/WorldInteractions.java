@@ -659,9 +659,11 @@ public final class WorldInteractions {
             || policy.isBlockProtectedForModify(level, pos)) {
             return new PrecheckResult(Status.PROTECTION_DENIED, "Placement position " + pos.key() + " is protected", null, null);
         }
-        if (!level.getBlockState(mcPos).canBeReplaced()) {
+        var target = level.getBlockState(mcPos);
+        if (!target.canBeReplaced()) {
             return new PrecheckResult(Status.FAILED, "Placement target occupied at " + pos.key()
-                + ". Use a replaceable cell, or use_block to interact with the existing block", null, null);
+                + ". Use a replaceable cell, or use_block to interact with the existing block",
+                PacketEvidenceBus.blockIdOf(target), null);
         }
         return null;
     }

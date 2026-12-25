@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "feedback"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
   throw Error("Observer opens Minecraft and may capture the mouse. Run only on an available desktop with --open-game-window.");
@@ -52,6 +52,13 @@ async function call(name, args = {}) {
   const body = result.structuredContent ?? JSON.parse(result.content[0].text);
   if (!body.ok) throw Error(name + " rejected " + String(body.error_code).replace(/[^A-Z_]/g, ""));
   return body;
+}
+async function switchSession(name) {
+  const response = await fetch(endpoint.url, { method: "DELETE", signal: AbortSignal.timeout(3000),
+    headers: { Authorization: "Bearer " + endpoint.token, "MCP-Session-Id": session } });
+  if (!response.ok) throw Error("Unable to release isolated MCP controller");
+  session = undefined;
+  await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name, version: "1" } });
 }
 async function seed() {
   await mkdir(home);
@@ -118,6 +125,10 @@ async function drive() {
   const status = await call("companion_status");
   check(status.companion_present && status.alive && status.position, "join visible in companion_status");
   let origin = status.position;
+  if (mode === "all" || mode === "feedback") {
+    const { verifyFeedback } = await import("./verify-feedback.mjs");
+    await verifyFeedback({ call, check, command: line => child.stdin.write(line + "\n"), home, switchSession });
+  }
   if (mode === "profile") {
     await measure("idle", () => sleep(3000));
     await measure("warm_idle", () => sleep(5000));
