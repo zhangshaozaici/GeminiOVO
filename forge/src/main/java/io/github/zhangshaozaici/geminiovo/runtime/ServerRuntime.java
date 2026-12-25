@@ -2591,7 +2591,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (readable) out.put("detail", snap.detail());
         out.put("captured_at_tick", snap.capturedAtTick());
         out.put("receipt_version", snap.receiptVersion());
-        out.put("receipt", receiptToMap(snap.receipt(), readable));
+        out.put("receipt", readable ? receiptToMap(snap.receipt()) : receiptToMap(snap.receipt(), false));
         addTaskProgress(out, snap, readable, true);
         if (readable) out.put("decision_trace", decisionTraceToMap(snap.decisionTrace()));
         out.put("metrics", Map.of(
@@ -3752,6 +3752,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             list.add(itemToMap(it));
         }
         return list;
+    }
+
+    private static Map<String, Object> receiptToMap(JobReceiptView r) {
+        return receiptToMap(r, true);
     }
 
     private static Map<String, Object> receiptToMap(JobReceiptView r, boolean readable) {
