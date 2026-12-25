@@ -125,10 +125,6 @@ async function drive() {
   const status = await call("companion_status");
   check(status.companion_present && status.alive && status.position, "join visible in companion_status");
   let origin = status.position;
-  if (mode === "all" || mode === "feedback") {
-    const { verifyFeedback } = await import("./verify-feedback.mjs");
-    await verifyFeedback({ call, check, command: line => child.stdin.write(line + "\n"), home, switchSession });
-  }
   if (mode === "profile") {
     await measure("idle", () => sleep(3000));
     await measure("warm_idle", () => sleep(5000));
@@ -263,14 +259,6 @@ async function drive() {
     console.log("Placement status", query.status, "displacement", now.position.x - start.x);
     check(query.status === "failed" && /occupied/.test(query.detail) && now.position.x === start.x &&
       now.position.z === start.z && await ground(), "occupied placement fails before movement and preserves block");
-  }
-  if (mode === "all" || mode === "positions") {
-    const { verifyPositions } = await import("./verify-positions.mjs");
-    await verifyPositions({ call, check, command: line => child.stdin.write(line + "\n") });
-  }
-  if (mode === "all" || mode === "refs") {
-    const { verifyRefs } = await import("./verify-refs.mjs");
-    await verifyRefs({ call, check, command: line => child.stdin.write(line + "\n") });
   }
   if (mode === "all" || mode === "goals") {
     const { verifyGoals } = await import("./verify-goals.mjs");
@@ -490,6 +478,20 @@ async function drive() {
       (await call("plan_query", { job_id: interrupted.job_id, detail: "summary" })).status === "stopped",
       "stop cancels unfinished objective and accepts a new one");
     origin = (await call("companion_status")).position;
+  }
+  // The objective journey listens from cursor zero. Run fixtures that publish global
+  // stop or protection events afterwards so their history cannot wake its wait.
+  if (mode === "all" || mode === "feedback") {
+    const { verifyFeedback } = await import("./verify-feedback.mjs");
+    await verifyFeedback({ call, check, command: line => child.stdin.write(line + "\n"), home, switchSession });
+  }
+  if (mode === "all" || mode === "positions") {
+    const { verifyPositions } = await import("./verify-positions.mjs");
+    await verifyPositions({ call, check, command: line => child.stdin.write(line + "\n") });
+  }
+  if (mode === "all" || mode === "refs") {
+    const { verifyRefs } = await import("./verify-refs.mjs");
+    await verifyRefs({ call, check, command: line => child.stdin.write(line + "\n") });
   }
   if (mode === "all" || mode === "initiative") {
     const { x, y: base, z } = (await call("companion_status")).position;
