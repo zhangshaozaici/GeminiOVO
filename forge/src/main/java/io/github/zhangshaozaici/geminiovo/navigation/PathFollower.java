@@ -59,6 +59,7 @@ import net.minecraftforge.registries.ForgeRegistries;
 import javax.annotation.Nullable;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
@@ -203,6 +204,13 @@ public final class PathFollower {
     private int tailRepairAttempts = 0;
     private int tailRepairHits = 0;
     private int fullReplanCount = 0;
+    private static final int SEARCH_NODE_LIMIT = 4000;
+    private Map<String, Object> lastEstimate = Map.of();
+
+    public Map<String, Object> lastEstimate() {
+        return lastEstimate;
+    }
+
     private long externalTick = Long.MIN_VALUE;
     private String lastReason = "";
 
@@ -2501,6 +2509,7 @@ public final class PathFollower {
         @Nullable AccessPolicy policy
     ) {
         this.fullReplanCount++;
+        this.lastEstimate = Map.of();
         this.goalTarget = target;
         this.acceptRange = range;
         this.sprint = sprinting;
@@ -2512,10 +2521,11 @@ public final class PathFollower {
             options = SearchOptions.mounted(vehicle.getBbWidth(), vehicle.getBbHeight() + 1.2);
         } else {
             int clearBudget = (allowClear && policy != null) ? effectiveRemainingBreakBudget() : 0;
-            int placeBudget = (allowPlace && policy != null)
-                ? Math.min(effectiveRemainingPlaceBudget(), output.scaffolds(companion).count()) : 0;
-            options = (clearBudget > 0 || placeBudget > 0)
-                ? SearchOptions.withBudgets(clearBudget, placeBudget)
+            int placeBudget = (allowPlace && policy != null) ? effectiveRemainingPlaceBudget() : 0;
+            int blocks = placeBudget > 0 ? output.scaffolds(companion).count() : 0;
+            options = (clearBudget > 0 || blocks > 0)
+                ? new SearchOptions(clearBudget > 0, clearBudget, false, 0.6, 1.8, blocks > 0, placeBudget,
+                    new RouteCost(blocks, companion.getYRot()))
                 : SearchOptions.DEFAULT;
         }
         if (goalMode == GoalMode.MOVE_TO && range < 1.0 && !start.equals(target)
@@ -2529,7 +2539,7 @@ public final class PathFollower {
             this.lastReason = "No safe footing at " + target.key();
             return false;
         }
-        TerrainSnapshot snap = TerrainSnapshot.capture(level, start, target, 10, policy);
+        TerrainSnapshot snap = TerrainSnapshot.capture(level, start, target, 10, policy, options.canClear() ? companion : null);
         PathSearch.PathResult res;
         if (goalMode == GoalMode.INTERACTION) {
             TargetReachPolicy.ActionKind kind = interactionKind != null ? interactionKind : TargetReachPolicy.ActionKind.BREAK;
@@ -2560,7 +2570,7 @@ public final class PathFollower {
                     : null,
                 interactionFluidMode
             );
-            PathSearch.InteractionPathResult iRes = PathSearch.findInteractionPath(snap, start, target, 4000, options, goal, interactionAim);
+            PathSearch.InteractionPathResult iRes = PathSearch.findInteractionPath(snap, start, target, SEARCH_NODE_LIMIT, options, goal, interactionAim);
             if (!iRes.found()) {
                 this.waypoints = List.of();
                 this.actions = List.of();
@@ -2589,7 +2599,7 @@ public final class PathFollower {
                 this.segmentStartDistToGoal = target.distanceTo(companion.getX(), companion.getY() + 0.5, companion.getZ());
                 pathGoalRange = 2.0;
             }
-            res = PathSearch.findPath(snap, start, searchTarget, pathGoalRange, 4000, options);
+            res = PathSearch.findPath(snap, start, searchTarget, pathGoalRange, SEARCH_NODE_LIMIT, options);
         }
         if (!res.found() || res.waypoints().isEmpty()) {
             this.waypoints = List.of();
@@ -2598,6 +2608,12 @@ public final class PathFollower {
             this.doorOpenAttempts = 0;
             this.lastReason = res.reason();
             return false;
+        }
+        var estimate = res.estimate();
+        if (estimate != null) {
+            lastEstimate = Map.of("ticks", estimate.ticks(), "score", estimate.score(),
+                "breaks", estimate.breaks(), "places", estimate.places(),
+                "expanded", res.expandedNodes(), "limit", SEARCH_NODE_LIMIT);
         }
         this.waypoints = res.waypoints();
         this.actions = res.actions();
@@ -2623,7 +2639,7 @@ public final class PathFollower {
             if (cand.y() != baseY) {
                 break;
             }
-            if (!isFlatCorridorClear(level, companion.getX(), baseY, companion.getZ(), cand.x() + 0.5, cand.z() + 0.5)) {
+            if (!isFlatCorridorClear(level, companion, baseY, cand.x() + 0.5, cand.z() + 0.5)) {
                 break;
             }
             best = look;
@@ -2631,7 +2647,12 @@ public final class PathFollower {
         return best;
     }
 
-    private static boolean isFlatCorridorClear(ServerLevel level, double sx, int y, double sz, double ex, double ez) {
+    private static boolean isFlatCorridorClear(ServerLevel level, CompanionPlayer companion, int y, double ex, double ez) {
+        double sx = companion.getX(), sz = companion.getZ();
+        // Cutting a corner can miss the wall along the centre line but trap a
+        // shoulder. Keep the original waypoint if the shortcut sweeps a block.
+        var sweep = companion.getBoundingBox().deflate(1e-5).expandTowards(ex - sx, 0, ez - sz);
+        if (level.getBlockCollisions(companion, sweep).iterator().hasNext()) return false;
         double dist = Math.hypot(ex - sx, ez - sz);
         int steps = Math.max(2, (int) Math.ceil(dist / 0.4));
         for (int i = 1; i <= steps; i++) {

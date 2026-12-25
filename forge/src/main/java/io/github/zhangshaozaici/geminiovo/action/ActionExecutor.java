@@ -1228,6 +1228,9 @@ public final class ActionExecutor {
 
     int scaffoldBudget(@Nullable PlanStepDto step) {
         int reserved = step != null && "place_block".equals(step.type()) ? 1 : 0;
+        for (var pending : pendingSteps.get()) {
+            if (ActionRegistry.get(pending.type()).requiresPlaceBudget()) reserved++;
+        }
         return Math.max(0, remainingPlaceBudgetSupplier.getAsInt() - reserved);
     }
 
@@ -1238,7 +1241,10 @@ public final class ActionExecutor {
 
     int clearingBudget(@Nullable PlanStepDto step) {
         if (step == null || !Boolean.TRUE.equals(step.allowClear())) return 0;
-        int reserved = "break_block".equals(step.type()) || "harvest_blocks".equals(step.type()) ? 1 : 0;
+        int reserved = ActionRegistry.get(step.type()).requiresBreakBudget() ? 1 : 0;
+        for (var pending : pendingSteps.get()) {
+            if (ActionRegistry.get(pending.type()).requiresBreakBudget()) reserved++;
+        }
         return Math.max(0, remainingBreakBudgetSupplier.getAsInt() - reserved);
     }
 
