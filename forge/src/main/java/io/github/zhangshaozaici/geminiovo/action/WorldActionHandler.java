@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.action;
 
 import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
+import io.github.zhangshaozaici.geminiovo.interaction.BlockGoal;
 import io.github.zhangshaozaici.geminiovo.action.ActionExecutor.StepExecutionState;
 import io.github.zhangshaozaici.geminiovo.action.ActionExecutor.TickOutcome;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
@@ -456,6 +457,19 @@ public final class WorldActionHandler {
         };
     }
 
+    @Nullable
+    private TickOutcome checkGoal(ServerLevel level, CompanionPlayer companion, PlanStepDto step) {
+        if (!step.ensureBlock()) return null;
+        var result = BlockGoal.inspect(level, exec.accessPolicy, step).result();
+        if (result == BlockGoal.Result.NEEDS_WRITE) return null;
+        var status = switch (result) {
+            case MATCH -> StepExecutionStatus.SUCCEEDED;
+            case PROTECTED -> StepExecutionStatus.PROTECTION_DENIED;
+            default -> StepExecutionStatus.FAILED;
+        };
+        return exec.finishStep(companion, new TickOutcome(status, "Block goal " + result + " at " + step.targetPos().key()));
+    }
+
     TickOutcome executeBreakBlock(
         ServerLevel level,
         CompanionPlayer companion,
@@ -475,6 +489,12 @@ public final class WorldActionHandler {
             }
         }
 
+        TickOutcome goal = checkGoal(level, companion, step);
+        if (goal != null) return goal;
+        if (step.ensureBlock() && exec.remainingBreakBudgetSupplier.getAsInt() <= 0) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.BUDGET_EXHAUSTED,
+                "break_budget exhausted at " + pos.key()));
+        }
         if (!st.actionIssued) {
             boolean skipIfAir = Boolean.TRUE.equals(step.skipIfAir());
             boolean autoApproach = ActionExecutor.shouldAutoApproach(step);
@@ -558,6 +578,8 @@ public final class WorldActionHandler {
         }
 
         int remainingBudget = exec.remainingBreakBudgetSupplier.getAsInt();
+        goal = checkGoal(level, companion, step);
+        if (goal != null) return goal;
         WorldInteractions.BreakTickResult res = exec.tickActiveBreak(level, companion, pos, face, remainingBudget, null, null, BlockAim.of(step));
         if (res.status() == WorldInteractions.Status.IN_PROGRESS) {
             if (res.session() != null) {
@@ -622,6 +644,8 @@ public final class WorldActionHandler {
         if (exec.isStoppedSupplier.getAsBoolean()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stopped before place_block"));
         }
+        TickOutcome goal = checkGoal(level, companion, step);
+        if (goal != null) return goal;
         BlockPosDto explicitSupport = face != null
             ? BlockPosDto.from(pos.toBlockPos().relative(face.getOpposite()))
             : null;
@@ -678,6 +702,8 @@ public final class WorldActionHandler {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Aligned for place_block at " + pos.key());
         }
         aimWaitTicks = 0;
+        goal = checkGoal(level, companion, step);
+        if (goal != null) return goal;
         exec.stepState.actionIssued = true;
         WorldInteractions.ActionResult res = WorldInteractions.placeBlockWithHit(
             level, companion, exec.accessPolicy, pos, face, hand, remainingBudget, step.itemId(), liveLook, BlockAim.expected(step), step.rawExtras().get("sneak") == null

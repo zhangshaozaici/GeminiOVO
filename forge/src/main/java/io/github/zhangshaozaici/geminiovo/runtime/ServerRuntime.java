@@ -13,6 +13,7 @@ import io.github.zhangshaozaici.geminiovo.companion.CompanionConnection;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionSkinCodec;
 import io.github.zhangshaozaici.geminiovo.control.ActionControl;
+import io.github.zhangshaozaici.geminiovo.control.BlockGoals;
 import io.github.zhangshaozaici.geminiovo.control.SelfRescueController;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
@@ -1100,6 +1101,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "use_item duration or use_block repeat window (one verified click per 4 ticks, stop on hand/target/menu change)"),
                 "on_fail", Map.of("type", "string", "enum", ActionRegistry.VALID_ON_FAIL)
             ));
+        props.put("ensure", Map.of("type", "boolean", "description",
+            "Optional final goal. place_block requires item_id and matches its block plus expect_state, break_block requires air. Skip matches and recheck at settlement. Omit for strict input."));
         props.put("empty_hand", Map.of("type", "boolean", "description",
             "use_block only. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
         props.put("condition", Map.of("type", "string", "description",
@@ -2423,6 +2426,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("receipt_version", snap.receiptVersion());
         out.put("receipt", receiptToMap(snap.receipt()));
         addTaskProgress(out, snap);
+        if (snap.blockGoals() != null) out.put("block_goals", blockGoalFields(snap.blockGoals(), true));
         out.put("decision_trace", decisionTraceToMap(snap.decisionTrace()));
         out.put("metrics", Map.of(
             "model_wakeups", snap.metrics().modelWakeups(),
@@ -2536,11 +2540,45 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("receipt_version", receiptVersion);
         out.put("progress", Map.of("confirmed", confirmed, "total", ops.size()));
         addTaskProgress(out, snap);
+        if (snap.blockGoals() != null) out.put("block_goals", blockGoalFields(snap.blockGoals(), false));
         out.put("unresolved_count", unresolved.size());
         out.put("blocking_ops", blockingOps);
         out.put("more_blocking", unresolved.size() > MAX_SUMMARY_BLOCKING_OPS);
         out.put("recent_op", recentOp);
         out.put("next_action", deriveSummaryNextAction(snap, !unresolved.isEmpty()));
+        return out;
+    }
+
+    private static Map<String, Object> blockGoalFields(BlockGoals.Report report, boolean full) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("total", report.targets().size());
+        out.put("satisfied", report.satisfied());
+        out.put("written", report.written());
+        out.put("conflicts", report.conflicts());
+        out.put("unknown", report.unknown());
+        out.put("unattempted", report.unattempted());
+        out.put("remaining_break_budget", report.remainingBreak());
+        out.put("remaining_place_budget", report.remainingPlace());
+        var targets = new ArrayList<Map<String, Object>>();
+        for (var target : report.targets()) {
+            if (!full && "satisfied".equals(target.status())) continue;
+            if (!full && targets.size() == MAX_SUMMARY_BLOCKING_OPS) {
+                out.put("more_differences", true);
+                break;
+            }
+            Map<String, Object> value = new LinkedHashMap<>();
+            value.put("step_id", target.stepId());
+            if (target.pos() != null) value.put("pos", posToMap(target.pos()));
+            value.put("expected_item", target.expectedItem());
+            if (!target.expectedState().isEmpty()) value.put("expect_state", target.expectedState());
+            value.put("status", target.status());
+            value.put("written", target.written());
+            if (target.opId() != null) value.put("op_id", target.opId());
+            if (target.actualBlock() != null) value.put("actual_block", target.actualBlock());
+            if (!target.actualState().isEmpty()) value.put("actual_state", target.actualState());
+            targets.add(value);
+        }
+        if (!targets.isEmpty()) out.put(full ? "targets" : "differences", targets);
         return out;
     }
 
@@ -3301,6 +3339,19 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Boolean allowPlace = optBoolPair(o, "allow_place", "allowPlace");
             Map<String, Object> rawExtras = new LinkedHashMap<>();
             BlockAim.parse(o, type, face, rawExtras);
+            if (o.has("ensure")) {
+                JsonElement ensure = o.get("ensure");
+                if (!ensure.isJsonPrimitive() || !ensure.getAsJsonPrimitive().isBoolean()
+                    || !("place_block".equals(type) || "break_block".equals(type))) {
+                    throw new IllegalArgumentException("ensure requires a boolean on place_block or break_block");
+                }
+                if (ensure.getAsBoolean()) {
+                    if ("place_block".equals(type) && (itemId == null || !itemId.matches("[a-z0-9_.-]+:[a-z0-9_./-]+"))) {
+                        throw new IllegalArgumentException("ensure on place_block requires an exact item_id");
+                    }
+                    rawExtras.put("ensure", true);
+                }
+            }
             String slot = optString(o, "slot");
             if (slot != null && !slot.isBlank()) {
                 rawExtras.put("slot", slot.trim().toLowerCase(Locale.ROOT));

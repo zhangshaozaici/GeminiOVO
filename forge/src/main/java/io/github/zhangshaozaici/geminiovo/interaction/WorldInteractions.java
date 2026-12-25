@@ -709,7 +709,7 @@ public final class WorldInteractions {
     }
 
     @Nullable
-    private static String stateMismatch(@Nullable BlockState state, Map<String,String> expected) {
+    static String stateMismatch(@Nullable BlockState state, Map<String,String> expected) {
         if (state == null) return "no native placement state";
         for (var entry : expected.entrySet()) {
             var property = state.getBlock().getStateDefinition().getProperty(entry.getKey());
