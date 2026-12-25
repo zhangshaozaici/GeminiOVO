@@ -32,8 +32,8 @@ import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
 import net.minecraft.world.phys.Vec3;
 import io.github.zhangshaozaici.geminiovo.network.GeminiNetwork;
-import io.github.zhangshaozaici.geminiovo.model.BlockChange;
 import io.github.zhangshaozaici.geminiovo.perception.BlockHistory;
+import io.github.zhangshaozaici.geminiovo.perception.LocalBlockFacts;
 import io.github.zhangshaozaici.geminiovo.perception.EnvironmentMemory;
 import io.github.zhangshaozaici.geminiovo.perception.ObservationStore;
 import io.github.zhangshaozaici.geminiovo.perception.WorldObservation;
@@ -137,6 +137,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final ObservationStore observationStore;
     private final EnvironmentMemory environmentMemory;
     private final BlockHistory blockHistory;
+    private final LocalBlockFacts localFacts = new LocalBlockFacts(refreshStrategy());
     private final SelfRescueController selfRescueController;
     private final WorldObservation worldObservation;
     private final CompanionLifecycle companionLifecycle;
@@ -244,12 +245,22 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.ownerRegistry = new OwnerRegistry(homePaths);
         this.accessPolicy = new AccessPolicy();
         this.companionStore.applyProtectionsTo(accessPolicy);
+        this.accessPolicy.addChangeListener(() -> localFacts.activate(null));
 
         this.evidenceBus = new PacketEvidenceBus();
         this.operationJournal = new OperationJournal();
         this.blockHistory = companionStore.blockHistory();
         this.operationJournal.setBlockListener(write -> {
-            blockHistory.record(historyScope(write.change().dimension()), write);
+            var change = write.change();
+            var scope = historyScope(change.dimension());
+            blockHistory.record(scope, write);
+            var level = resolveLevel(change.dimension(), null);
+            if (scope.owner() != null && level != null) {
+                localFacts.activate(scope);
+                localFacts.notifyChange(change.dimension(), change.pos());
+                localFacts.read(change.pos(), write.tick(),
+                    pos -> LocalBlockFacts.inspect(level, accessPolicy, pos, change.after()));
+            }
             companionStore.setDirty();
         });
 
@@ -468,6 +479,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             actionExecutor.reconcileClosedExternalMenu(companion);
         }
         ServerLevel compLevel = companionPresent ? companion.serverLevel() : overworld;
+        long spatialStart = System.nanoTime();
+        localFacts.activate(companionPresent && ownerRegistry.isBound() ? historyScope(AccessPolicy.dimensionIdOf(compLevel)) : null);
+        localFacts.tick(serverTickCount, pos -> LocalBlockFacts.inspect(compLevel, accessPolicy, pos, null));
+        timings.spatial.record(spatialStart, serverTickCount);
         ServerPlayer owner = findBoundOwner();
         boolean inFlightMenuOrWrite = actionExecutor.hasAtomicMenuOrCursorWrite(companionPresent ? companion : null);
 
@@ -866,10 +881,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public void onLocalBlockChanged(@Nullable ServerLevel level, @Nullable BlockPos pos) {
-        if (level == null || pos == null || !actionControl.hasActiveLocalWatch()) {
-            return;
-        }
-        actionControl.notifyLocalBlockChanged(AccessPolicy.dimensionIdOf(level), BlockPosDto.from(pos));
+        if (level == null || pos == null) return;
+        String dimension = AccessPolicy.dimensionIdOf(level);
+        var at = BlockPosDto.from(pos);
+        if (server.isSameThread()) localFacts.notifyChange(dimension, at);
+        if (actionControl.hasActiveLocalWatch()) actionControl.notifyLocalBlockChanged(dimension, at);
     }
 
     public void onLocalChunkDirty(@Nullable ServerLevel level, int cx, int cz) {
@@ -880,10 +896,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public void onLocalChunkUnloaded(@Nullable ServerLevel level, int cx, int cz) {
-        if (level == null || !actionControl.hasActiveLocalWatch()) {
-            return;
-        }
-        actionControl.notifyLocalChunkUnloaded(AccessPolicy.dimensionIdOf(level), cx, cz);
+        if (level == null) return;
+        String dimension = AccessPolicy.dimensionIdOf(level);
+        if (server.isSameThread()) localFacts.unload(dimension, cx, cz);
+        else server.execute(() -> localFacts.unload(dimension, cx, cz));
+        observationStore.invalidateLocalWatchChunk(dimension, cx, cz);
+        if (actionControl.hasActiveLocalWatch()) actionControl.notifyLocalChunkUnloaded(dimension, cx, cz);
     }
 
     public void onLocalEntityChanged(@Nullable ServerLevel level, @Nullable BlockPos pos) {
@@ -1139,7 +1157,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("request_id", Map.of("type", "string")), List.of()),
             toolDef("companion_status", "Read current companion survival state, binding, active jobs, Kotlin engine, and optional runtime metrics.",
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
-            toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, block_pos exact or radius box, item_filter before/after, source, job_id, limit <=64. Check stale, unreadable and truncated.",
+            toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, exact block_pos also returns current cell and detection tick, radius box or item_filter before/after, source, job_id, limit <=64. Check stale, unreadable and truncated.",
                 observeProps, List.of("scope")),
             toolDef("plan_submit", "Batch authorized steps with request_id and budgets. wait_s=15, after and compact=true return events, cursor and brief_state.job without repeated inventory. Use for_each_pos for rows, offsets, boxes or masks. Check status and delivery. Never replay on timeout.",
                 Map.of(
@@ -1489,6 +1507,18 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             out.put("metrics", getOrBuildMetricsMap());
         }
         return out;
+    }
+
+    private static LocalBlockFacts.Strategy refreshStrategy() {
+        // Comparison controls exist only for the disposable Forge development server.
+        if (net.minecraftforge.fml.loading.FMLEnvironment.production || System.getenv("GEMINI_OVO_VERIFY_DIR") == null) {
+            return LocalBlockFacts.Strategy.HYBRID;
+        }
+        return switch (System.getenv().getOrDefault("GEMINI_OVO_VERIFY_REFRESH", "")) {
+            case "events" -> LocalBlockFacts.Strategy.EVENTS;
+            case "recheck" -> LocalBlockFacts.Strategy.RECHECK;
+            default -> LocalBlockFacts.Strategy.HYBRID;
+        };
     }
 
     private static BlockHistory.Query spatialQuery(JsonObject args, BlockPosDto center) {
@@ -2105,12 +2135,19 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             if (comp == null || comp.isRemoved() || comp.serverLevel() != targetLevel || !ownerRegistry.isBound()) {
                 return error("WORLD_NOT_READY", "Spatial history requires the bound companion in this dimension");
             }
-            out.put("spatial", blockHistory.query(historyScope(targetDimId), accessPolicy, spatialQuery(args, center), pos -> {
-                var access = accessPolicy.checkContainerAccess(targetLevel, pos);
-                if (access == AccessPolicy.ContainerAccess.UNLOADED) return new BlockHistory.Reading(true, null);
-                if (access != AccessPolicy.ContainerAccess.ALLOWED) return new BlockHistory.Reading(false, null);
-                return new BlockHistory.Reading(true, BlockChange.State.capture(targetLevel.getBlockState(pos.toBlockPos())));
-            }));
+            var identity = historyScope(targetDimId);
+            localFacts.activate(identity);
+            var query = spatialQuery(args, center);
+            java.util.function.Function<BlockPosDto, LocalBlockFacts.Fact> read = pos -> localFacts.read(
+                pos, serverTickCount, at -> LocalBlockFacts.inspect(targetLevel, accessPolicy, at, null));
+            var exact = blockPos != null && query.radius() == 0 && query.verticalRadius() == 0 ? read.apply(blockPos) : null;
+            var spatial = new LinkedHashMap<>(blockHistory.query(identity, accessPolicy, query,
+                pos -> (exact != null && pos.equals(blockPos) ? exact : read.apply(pos)).sample().reading()));
+            if (exact != null) {
+                spatial.put("cell", exact.view());
+                if (!exact.sample().reading().readable()) spatial.put("unreadable", true);
+            }
+            out.put("spatial", spatial);
         }
         if ("memory".equals(scope)) {
             String ownerUuidStr = ownerRegistry.getOwnerUuid() != null ? ownerRegistry.getOwnerUuid().toString() : null;
@@ -3262,6 +3299,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             actionExecutor.getLookaheadMetricsSnapshot()
         );
         result.put("timing", timings.snapshot());
+        result.put("spatial", localFacts.metrics());
         result.put("last_join_us", companionLifecycle.lastJoinMicros());
         return result;
     }

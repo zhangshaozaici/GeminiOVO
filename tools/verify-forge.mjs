@@ -13,10 +13,13 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "mixed"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "mixed"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
   throw Error("Observer opens Minecraft and may capture the mouse. Run only on an available desktop with --open-game-window.");
+const refresh = process.argv.find(arg => arg.startsWith("--refresh="))?.slice(10);
+if (refresh !== undefined && (mode !== "dynamic" || !["events", "recheck", "hybrid"].includes(refresh)))
+  throw Error("Use --refresh=events|recheck|hybrid only with dynamic");
 const gamePort = mode === "observer" ? await loopbackPort() : 0;
 let witness;
 const dir = await mkdtemp(path.join(tmpdir(), "geminiovo-verify-"));
@@ -67,6 +70,7 @@ async function launch() {
   const flags = ["--console=plain", "--no-daemon", "-x", "downloadAssets", ...(process.argv.includes("--offline") ? ["--offline"] : []), "runServer"];
   child = spawn(win ? "cmd.exe" : "./gradlew", win ? ["/d", "/c", "gradlew.bat", ...flags] : flags, {
     cwd: root, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_VERIFY_DIR: dir, GEMINI_OVO_FORGE_HOME: home,
+      GEMINI_OVO_VERIFY_REFRESH: refresh ?? "hybrid",
       GEMINI_OVO_VERIFY_JFR: String(mode === "profile" && !process.argv.includes("--no-jfr")) },
   });
   child.stdin.on("error", () => {});
@@ -738,6 +742,11 @@ async function drive() {
     origin = await verifyMixed({ call, check, child });
   }
   let supportAfterRestart;
+  if (mode === "all" || mode === "dynamic") {
+    const { verifyDynamic } = await import("./verify-dynamic.mjs");
+    await verifyDynamic({ call, check, strategy: refresh ?? "hybrid", command: line => child.stdin.write(line + "\n") });
+    origin = (await call("companion_status")).position;
+  }
   if (mode === "all" || mode === "memory") {
     const { x, y: base, z } = (await call("companion_status")).position;
     const y = base + 10;
