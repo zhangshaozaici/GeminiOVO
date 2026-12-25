@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.evidence;
 
 import io.github.zhangshaozaici.geminiovo.model.BlockChange;
+import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EvidenceSource;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobReceiptView;
@@ -89,7 +90,10 @@ public final class OperationJournal {
     public String recordBlockOp(String jobId, String stepId, String kind, String purpose,
                                 EffectsState effects, int confirmed, String detail, long tick,
                                 @Nullable BlockChange change) {
-        String opId = recordCompletedOp(jobId, stepId, kind, effects, 1, confirmed, detail, tick);
+        // Keep the actual cell with the operation for permission checks even after
+        // the independent, world-wide history has rolled over.
+        String opId = recordCompletedOp(jobId, stepId, kind, effects, 1, confirmed, detail, tick, "",
+            change == null ? null : change.pos());
         if (effects == EffectsState.CONFIRMED && confirmed == 1 && change != null
             && !change.before().blockId().isBlank() && !change.after().blockId().isBlank()
             && !change.before().equals(change.after()) && jobId != null && !jobId.isBlank()) {
@@ -128,6 +132,11 @@ public final class OperationJournal {
 
     public synchronized String recordCompletedOp(String jobId, String stepId, String kind, EffectsState effects,
         int requested, int confirmed, String detail, long tick, String itemId) {
+        return recordCompletedOp(jobId, stepId, kind, effects, requested, confirmed, detail, tick, itemId, null);
+    }
+
+    private synchronized String recordCompletedOp(String jobId, String stepId, String kind, EffectsState effects,
+        int requested, int confirmed, String detail, long tick, String itemId, @Nullable BlockPosDto changedCell) {
         String opId = nextOpId();
         String effJobId = jobId == null ? "" : jobId;
         String effStepId = stepId == null ? "" : stepId;
@@ -179,7 +188,8 @@ public final class OperationJournal {
             false,
             tick,
             tick,
-            detail == null ? "" : detail
+            detail == null ? "" : detail,
+            changedCell
         );
 
         JobState state = stateFor(effJobId);

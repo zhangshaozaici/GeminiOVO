@@ -108,6 +108,29 @@ export async function verifyMixed({ call, check, child }) {
     "placement uses the requested block and charges the bridge separately");
   await history(built);
 
+  // Revoke one past route edit at a time. The destination is still authorized.
+  for (const [index, cell] of [obstruction, bridge].entries()) {
+    const original = built.receipt.operations[index];
+    check(original.detail && original.effects === "confirmed", "readable route operation before revocation " + original.kind);
+    await call("protection", { action: "set_zone", name: "mixed", min: cell, max: cell });
+    const current = await call("plan_query", { job_id: built.job_id, detail: "full" });
+    const hidden = current.receipt.operations[index];
+    check(hidden.op_id === original.op_id && hidden.effects === "confirmed" && !("detail" in hidden) &&
+      !("item_id" in hidden) && !JSON.stringify(current).includes([cell.x, cell.y, cell.z].join(",")),
+      "revoked route cell leaves no block description or coordinates in the job " + original.kind);
+    const summary = await call("plan_query", { job_id: built.job_id, detail: "summary" });
+    check(current.status === "completed" && current.receipt_version === built.receipt_version &&
+      current.receipt.operations[2].detail === built.receipt.operations[2].detail &&
+      current.block_goals.targets[0].actual_block === "minecraft:cobblestone" &&
+      coords(current.block_goals.targets[0].pos) === coords(target) && summary.block_goals.satisfied === 1 &&
+      current.remaining_break_budget === 0 && current.remaining_place_budget === 0 &&
+      summary.navigation.path_clear === 1 && summary.navigation.path_scaffold === 1,
+      "revoking a route cell retains destination evidence and both charges " + original.kind);
+    await call("protection", { action: "remove_zone", name: "mixed" });
+    check((await query(built)).receipt.operations[index].detail === original.detail,
+      "reauthorized route cell reads the original evidence " + original.kind);
+  }
+
   await reset();
   const walk = { type: "move_to", pos: at(8, 0), range: 0.45 };
   const unchanged = await submit(args("walk", walk, 1, 1));

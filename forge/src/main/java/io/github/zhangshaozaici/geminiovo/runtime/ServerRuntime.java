@@ -2531,21 +2531,36 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return formatPlanQuerySnapshot(snap, args);
     }
 
+    /** Unstructured task text can describe several operations. Keep it only when all are visible. */
+    private record JobVisibility(boolean targets, Set<String> hiddenOps) {
+        static final JobVisibility FULL = new JobVisibility(true, Set.of());
+        static final JobVisibility DENIED = new JobVisibility(false, Set.of());
+
+        boolean details() { return targets && hiddenOps.isEmpty(); }
+        boolean operation(String opId) { return targets && !hiddenOps.contains(opId); }
+    }
+
     /** Re-evaluate visibility when delivering a snapshot, including settled and deduplicated jobs. */
-    private boolean readable(ActionControl.JobQuerySnapshot snap) {
+    private JobVisibility visibility(ActionControl.JobQuerySnapshot snap) {
         var scope = snap.scope();
-        if (scope == null) return true;
+        if (scope == null) return JobVisibility.FULL;
         var id = scope.identity();
         if (!id.world().equals(worldId) || !id.companion().equals(companionStore.getCompanionUuid())
             || !ownerRegistry.isBoundOwner(id.owner()) || !id.dimension().equals(cachedBriefStateSnapshot.get("dimension")))
-            return false;
+            return JobVisibility.DENIED;
         var policy = accessPolicy.snapshotModifyForDimension(id.dimension());
-        if (policy.isEmpty()) return true;
+        if (policy.isEmpty()) return JobVisibility.FULL;
         java.util.function.Predicate<BlockPosDto> protectedCell =
             pos -> pos != null && policy.isProtected(pos.x(), pos.y(), pos.z());
-        return scope.targets().stream().noneMatch(protectedCell) && scope.sources().stream().noneMatch(protectedCell)
-            && (snap.blockInput() == null || !protectedCell.test(snap.blockInput().step().targetPos()))
-            && (snap.blockGoals() == null || snap.blockGoals().targets().stream().noneMatch(t -> protectedCell.test(t.pos())));
+        if (scope.targets().stream().anyMatch(protectedCell) || scope.sources().stream().anyMatch(protectedCell)
+            || (snap.blockInput() != null && protectedCell.test(snap.blockInput().step().targetPos()))
+            || (snap.blockGoals() != null && snap.blockGoals().targets().stream().anyMatch(t -> protectedCell.test(t.pos()))))
+            return JobVisibility.DENIED;
+        var hidden = new HashSet<String>();
+        for (var op : snap.receipt().operations()) {
+            if (protectedCell.test(op.changedCell())) hidden.add(op.opId());
+        }
+        return hidden.isEmpty() ? JobVisibility.FULL : new JobVisibility(true, hidden);
     }
 
     private void filterTaskEvents(Map<String, Object> result) {
@@ -2554,18 +2569,18 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             if (!(event instanceof Map<?, ?> fields) || !fields.containsKey("detail")
                 || !(fields.get("job_id") instanceof String jobId)) continue;
             var snap = actionControl.queryJobOffThread(jobId, null);
-            if (snap == null || !readable(snap)) fields.remove("detail");
+            if (snap == null || !visibility(snap).details()) fields.remove("detail");
         }
     }
 
     private Map<String, Object> formatPlanQuerySnapshot(ActionControl.JobQuerySnapshot snap, @Nullable JsonObject args) {
-        boolean readable = readable(snap);
+        var visible = visibility(snap);
         String detail = optString(args, "detail");
         if (detail != null && !detail.isBlank()) {
             String mode = detail.trim().toLowerCase(Locale.ROOT);
             if ("summary".equals(mode)) {
                 long receiptVersion = receiptVersionTracker.versionFor(snap.jobId(), snap.receipt());
-                return buildPlanQuerySummary(snap, receiptVersion, readable);
+                return buildPlanQuerySummary(snap, receiptVersion, visible);
             }
             if (!"full".equals(mode)) {
                 return error("INVALID_PARAMS", "Invalid plan_query detail '" + detail + "'; expected 'summary' or 'full'");
@@ -2588,12 +2603,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 out.put("next_action", snap.nextAction());
             }
         }
-        if (readable) out.put("detail", snap.detail());
+        if (visible.details()) out.put("detail", snap.detail());
         out.put("captured_at_tick", snap.capturedAtTick());
         out.put("receipt_version", snap.receiptVersion());
-        out.put("receipt", readable ? receiptToMap(snap.receipt()) : receiptToMap(snap.receipt(), false));
-        addTaskProgress(out, snap, readable, true);
-        if (readable) out.put("decision_trace", decisionTraceToMap(snap.decisionTrace()));
+        out.put("receipt", visible.details() ? receiptToMap(snap.receipt()) : receiptToMap(snap.receipt(), visible));
+        addTaskProgress(out, snap, visible.targets(), true);
+        if (visible.details()) out.put("decision_trace", decisionTraceToMap(snap.decisionTrace()));
         out.put("metrics", Map.of(
             "model_wakeups", snap.metrics().modelWakeups(),
             "mcp_roundtrips", snap.metrics().mcpRoundtrips(),
@@ -2645,10 +2660,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public static Map<String, Object> buildPlanQuerySummary(ActionControl.JobQuerySnapshot snap, long receiptVersion) {
-        return buildPlanQuerySummary(snap, receiptVersion, true);
+        return buildPlanQuerySummary(snap, receiptVersion, JobVisibility.FULL);
     }
 
-    private static Map<String, Object> buildPlanQuerySummary(ActionControl.JobQuerySnapshot snap, long receiptVersion, boolean readable) {
+    private static Map<String, Object> buildPlanQuerySummary(ActionControl.JobQuerySnapshot snap, long receiptVersion, JobVisibility visible) {
         JobReceiptView r = snap.receipt() == null ? JobReceiptView.empty() : snap.receipt();
         List<OperationReceiptView> ops = r.operations();
         int confirmed = 0;
@@ -2671,7 +2686,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             bm.put("step_id", op.stepId());
             bm.put("kind", op.kind());
             bm.put("effects", op.effects().wire());
-            String reason = (readable && op.detail() != null && !op.detail().isBlank())
+            String reason = (visible.operation(op.opId()) && op.detail() != null && !op.detail().isBlank())
                 ? (op.detail().length() > 64 ? op.detail().substring(0, 64) : op.detail())
                 : op.evidenceSource().wire();
             bm.put("reason", reason);
@@ -2695,7 +2710,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("ok", true);
         out.put("detail_mode", "summary");
         if (snap.stepId() != null) out.put("step_id", snap.stepId());
-        if (readable && snap.detail() != null && !snap.detail().isBlank()) {
+        if (visible.details() && snap.detail() != null && !snap.detail().isBlank()) {
             out.put("detail", snap.detail().length() <= 240 ? snap.detail() : snap.detail().substring(0, 240) + "…");
         }
         out.put("job_id", snap.jobId());
@@ -2711,7 +2726,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("captured_at_tick", snap.capturedAtTick());
         out.put("receipt_version", receiptVersion);
         out.put("progress", Map.of("confirmed", confirmed, "total", ops.size()));
-        addTaskProgress(out, snap, readable, false);
+        addTaskProgress(out, snap, visible.targets(), false);
         out.put("unresolved_count", unresolved.size());
         out.put("blocking_ops", blockingOps);
         out.put("more_blocking", unresolved.size() > MAX_SUMMARY_BLOCKING_OPS);
@@ -2932,7 +2947,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private Map<String, Object> publishedJobSummary(String jobId) {
         ActionControl.JobQuerySnapshot snap = actionControl.queryJobOffThread(jobId, null);
         if (snap == null) return null;
-        return buildPlanQuerySummary(snap, receiptVersionTracker.versionFor(snap.jobId(), snap.receipt()), readable(snap));
+        return buildPlanQuerySummary(snap, receiptVersionTracker.versionFor(snap.jobId(), snap.receipt()), visibility(snap));
     }
 
     static boolean isValidSplitWaitContinuation(@Nullable JsonObject args) {
@@ -3755,12 +3770,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private static Map<String, Object> receiptToMap(JobReceiptView r) {
-        return receiptToMap(r, true);
+        return receiptToMap(r, JobVisibility.FULL);
     }
 
-    private static Map<String, Object> receiptToMap(JobReceiptView r, boolean readable) {
+    private static Map<String, Object> receiptToMap(JobReceiptView r, JobVisibility visible) {
         List<Map<String, Object>> ops = new ArrayList<>(r.operations().size());
         for (OperationReceiptView op : r.operations()) {
+            boolean readable = visible.operation(op.opId());
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("op_id", op.opId());
             m.put("step_id", op.stepId());
@@ -3779,6 +3795,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             m.put("issued_at_tick", op.issuedAtTick());
             m.put("settled_at_tick", op.settledAtTick());
             if (readable) m.put("detail", op.detail());
+            else m.put("unreadable", true);
             ops.add(m);
         }
         Map<String, Object> out = new LinkedHashMap<>();
