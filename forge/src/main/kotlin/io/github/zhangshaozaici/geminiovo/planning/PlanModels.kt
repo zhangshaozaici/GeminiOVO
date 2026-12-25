@@ -248,7 +248,15 @@ data class PlanState @JvmOverloads constructor(
 data class PlanTickOutput(
     val state: PlanState,
     val decision: PlanDecision
-)
+) {
+    /** A completed sequence is provisional until the requested final cells have been checked. */
+    fun reviewBlockGoals(problem: String?): PlanTickOutput {
+        if (problem == null || decision !is PlanDecision.Complete) return this
+        val rule = "block_goal_mismatch"
+        return PlanTickOutput(state.recordDecision(newStatus = JobStatus.FAILED, newDetail = problem, rule = rule),
+            PlanDecision.Fail(problem, rule))
+    }
+}
 
 data class PlanModifyResult(
     val ok: Boolean,

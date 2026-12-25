@@ -65,8 +65,23 @@ description: 用本机 MCP 陪玩 GeminiOVO Forge，主动从现场选择目标�
 {"request_id":"gather-1","goal":"收集附近至多四块原木","wait_s":15,"compact":true,"budget":{"max_steps":4,"max_ticks":600,"break_budget":4,"place_budget":0},"steps":[{"id":"gather","type":"harvest_blocks","pos":{"x":12,"y":66,"z":-4},"radius":3,"block_ids":["minecraft:oak_log"],"max_blocks":4,"order":"bottom_up"}]}
 ```
 
-顶层 `for_each_pos` 接坐标对象数组或起点、步长和次数。依次给每个坐标执行 body_steps。体内只放必需 pos 的动作，省略 id 和 pos。展开后整个计划最多 256 个顶层步骤，每一步照常消耗预算。下面的拆换只用于主人已指定要替换的三格。
+顶层 `for_each_pos` 按顺序给每格执行全部 `body_steps`。体内只放必需 pos 的动作，省略 id 和 pos。展开后整个计划最多 256 个顶层步骤，每步照常消耗预算。任选一种写法，先核对目标与授权。
+
+- 少量稀疏目标直接给坐标数组 `[{x,y,z},…]`，直线用 `{start,stride,count}`。下面的拆换只用于主人已指定要替换的三格。
+- 以 `origin:{x,y,z}` 为固定原点，另选一个字段。散点用 `offsets:[[dx,dy,dz],…]`，允许负数，按给定顺序执行，重复坐标重复操作。长方体用正整数 `size:[宽,高,深]`。分层图案用等长等宽的 `layers`，`#` 操作，`.` 留空。长方体和图案都先沿 +X 逐格，再沿 +Z 换行，最后沿 +Y 升层。
 
 ```json
 {"request_id":"row-1","goal":"替换已确认的三格","wait_s":15,"compact":true,"budget":{"max_steps":6,"max_ticks":600,"break_budget":3,"place_budget":3},"steps":[{"id":"row","for_each_pos":{"start":{"x":12,"y":66,"z":-4},"stride":{"x":1,"y":0,"z":0},"count":3},"body_steps":[{"type":"break_block"},{"type":"place_block","item_id":"minecraft:cobblestone","auto_equip":true}]}]}
+```
+
+从原点起，在三格宽的左右两列各放两格，正中上下都留空。支撑面与材料需事先核实。
+
+```json
+{"request_id":"layers-1","goal":"两侧各放两格，保留中间空隙","wait_s":15,"compact":true,"budget":{"max_steps":4,"max_ticks":600,"break_budget":0,"place_budget":4},"steps":[{"id":"ends","for_each_pos":{"origin":{"x":-2,"y":66,"z":-4},"layers":[["#.#"],["#.#"]]},"body_steps":[{"type":"place_block","item_id":"minecraft:oak_log","face":"up","auto_equip":true,"expect_state":{"axis":"y"}}]}]}
+```
+
+按指定顺序右键两个目标，随后依次看向连续三格。
+
+```json
+{"request_id":"offsets-1","goal":"按顺序点击左右两处再逐格查看","wait_s":15,"compact":true,"budget":{"max_steps":5,"max_ticks":600,"break_budget":0,"place_budget":0},"steps":[{"id":"click","for_each_pos":{"origin":{"x":-1,"y":66,"z":-4},"offsets":[[-1,0,0],[1,0,0]]},"body_steps":[{"type":"use_block","empty_hand":true}]},{"id":"look","for_each_pos":{"origin":{"x":-2,"y":66,"z":-4},"size":[3,1,1]},"body_steps":[{"type":"look_at"}]}]}
 ```

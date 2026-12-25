@@ -86,6 +86,9 @@ public final class PathFollower {
         void steer(CompanionPlayer player, float forward, boolean left, boolean right, boolean jump, float yaw);
         WorldInteractions.ActionResult perform(CompanionPlayer player, BlockRequest request);
         default void abortPending(CompanionPlayer player) {}
+        default ScaffoldSupply scaffolds(CompanionPlayer player) {
+            return scaffoldSupply(player, -1);
+        }
     }
 
     public enum ClearOutcomeKind {
@@ -182,6 +185,7 @@ public final class PathFollower {
     private int activeClearAimTicks = 0;
     private int activeDoorAimTicks = 0;
     @Nullable private BlockPosDto activePlacePos = null;
+    private boolean unconfirmedScaffold;
     private int activePlaceWaitTicks = 0;
     private List<BlockPosDto> waypoints = List.of();
     private List<WaypointAction> actions = List.of();
@@ -470,10 +474,15 @@ public final class PathFollower {
      * Returns -1 when no safe scaffold block is available.
      */
     public static int findScaffoldHotbarOrInventorySlot(CompanionPlayer companion) {
-        if (companion == null) {
-            return -1;
-        }
+        return scaffoldSupply(companion, -1).slot();
+    }
+
+    public record ScaffoldSupply(int slot, int count) {}
+
+    public static ScaffoldSupply scaffoldSupply(CompanionPlayer companion, int reservedSlot) {
+        if (companion == null) return new ScaffoldSupply(-1, 0);
         Inventory inv = companion.getInventory();
+        int available = 0;
         int bestSlot = -1;
         int bestPriority = Integer.MAX_VALUE;
         boolean bestInHotbar = false;
@@ -489,7 +498,9 @@ public final class PathFollower {
             }
             int priority = scaffoldPriority(block);
             boolean inHotbar = slot < 9;
-            int count = stack.getCount();
+            int count = stack.getCount() - (slot == reservedSlot ? 1 : 0);
+            if (count <= 0) continue;
+            available += count;
             boolean better = (bestSlot < 0)
                 || (priority < bestPriority)
                 || (priority == bestPriority && inHotbar && !bestInHotbar)
@@ -501,7 +512,7 @@ public final class PathFollower {
                 bestCount = count;
             }
         }
-        return bestSlot;
+        return new ScaffoldSupply(bestSlot, available);
     }
 
     public void reset() {
@@ -513,6 +524,7 @@ public final class PathFollower {
     }
 
     private void resetRouteState() {
+        unconfirmedScaffold = false;
         goalTarget = null;
         goalMode = GoalMode.MOVE_TO;
         interactionKind = null;
@@ -987,8 +999,13 @@ public final class PathFollower {
             if (wpAction == WaypointAction.CLEAR_BLOCK && findSolidClearBlock(level, wp) != null) {
                 break;
             }
-            if (wpAction == WaypointAction.PLACE_BLOCK && !hasSolidSupportBelow(level, wp)) {
-                break;
+            if (wpAction == WaypointAction.PLACE_BLOCK) {
+                if (!hasSolidSupportBelow(level, wp)) break;
+                // A jump can pass through the destination before its first supported tick.
+                if (!hasArrivalSupport(level, companion)) {
+                    companion.releaseAutonomousMovement();
+                    return FollowStatus.MOVING;
+                }
             }
             double dx = (wp.x() + 0.5) - companion.getX();
             double dz = (wp.z() + 0.5) - companion.getZ();
@@ -1433,6 +1450,33 @@ public final class PathFollower {
         };
     }
 
+    public boolean hasUnconfirmedScaffold() {
+        return unconfirmedScaffold;
+    }
+
+    private FollowStatus placeSupport(ServerLevel level, CompanionPlayer companion, BlockPosDto wp, BlockRequest request) {
+        WorldInteractions.ActionResult result = output.perform(companion, request);
+        var effect = WorldInteractions.classifyActionEffect(result);
+        stallTicks = 0;
+        if (effect.outcome() == WorldInteractions.EffectOutcome.CONFIRMED_CHANGE) {
+            recordBlockPlaced();
+            if (hasSolidSupportBelow(level, wp)) {
+                activePlacePos = null;
+                activePlaceWaitTicks = 0;
+                return FollowStatus.MOVING;
+            }
+            lastReason = "No solid landing after scaffold at " + request.pos().key();
+        } else {
+            lastReason = result.detail();
+            if (!effect.worldWriteIssued() && result.status() == WorldInteractions.Status.FAILED) return FollowStatus.MOVING;
+            unconfirmedScaffold = effect.worldWriteIssued();
+        }
+        activePlacePos = null;
+        activePlaceWaitTicks = 0;
+        companion.releaseAutonomousMovement();
+        return FollowStatus.BLOCKED;
+    }
+
     /**
      * Returns null once wp has solid support below it.
      * Handles synchronous scaffold bridging (sneak to edge, aim at adjacent side face) and vertical pillaring
@@ -1503,7 +1547,7 @@ public final class PathFollower {
             companion.releaseAutonomousMovement();
             return FollowStatus.BLOCKED;
         }
-        if (findScaffoldHotbarOrInventorySlot(companion) < 0) {
+        if (output.scaffolds(companion).slot() < 0) {
             activePlacePos = null;
             activePlaceWaitTicks = 0;
             lastReason = "No safe scaffold block available for PLACE_BLOCK at " + placeDto.key();
@@ -1556,7 +1600,8 @@ public final class PathFollower {
             AimAngles pillarAim = computeAimAngles(companion.getEyePosition(), aimVec);
 
             if (!isPillarHeightCleared(companion.getY(), wp.y())) {
-                boolean readyJump = companion.isGrounded() && canStartPillarJump(companion.getXRot());
+                boolean readyJump = cDist <= 0.20 && hasArrivalSupport(level, companion)
+                    && canStartPillarJump(companion.getXRot());
                 boolean pillarHeadClear = level.hasChunkAt(wp.toBlockPos())
                     && level.hasChunkAt(wp.toBlockPos().above())
                     && !TerrainSnapshot.isHazardBlock(level.getBlockState(wp.toBlockPos()))
@@ -1579,31 +1624,15 @@ public final class PathFollower {
                 lastReason = livePillarLook.failureReason();
                 return FollowStatus.MOVING;
             }
-            WorldInteractions.ActionResult res = output.perform(companion, new BlockRequest(Change.SCAFFOLD, placeDto, Direction.UP, budgetNow, true));
-            if (!res.ok()) {
-                if (res.status() == WorldInteractions.Status.PROTECTION_DENIED
-                    || res.status() == WorldInteractions.Status.BUDGET_EXHAUSTED) {
-                    activePlacePos = null;
-                    activePlaceWaitTicks = 0;
-                    lastReason = res.detail();
-                    companion.releaseAutonomousMovement();
-                    return FollowStatus.BLOCKED;
-                }
-                stallTicks = 0;
-                lastReason = res.detail();
-                return FollowStatus.MOVING;
-            }
-            recordBlockPlaced();
-            stallTicks = 0;
-            if (!hasSolidSupportBelow(level, wp)) {
-                lastReason = "Scaffold placement pending solid support at " + placeDto.key();
-                return FollowStatus.MOVING;
-            }
-            activePlacePos = null;
-            activePlaceWaitTicks = 0;
-            return FollowStatus.MOVING;
+            return placeSupport(level, companion, wp, new BlockRequest(Change.SCAFFOLD, placeDto, Direction.UP, budgetNow, true));
         }
 
+        // Loss of live footing cancels the lean. An unsupported eye position cannot authorize a click.
+        if (!hasArrivalSupport(level, companion)) {
+            companion.releaseAutonomousMovement();
+            lastReason = "No bridge footing at " + placeDto.key();
+            return FollowStatus.BLOCKED;
+        }
         // Bridge branch: place against any reachable solid adjacent support face; otherwise sneak to edge.
         TargetReachPolicy.HitCandidate hit = evaluateLiveInteractionHit(
             level, companion, policy, placeDto, TargetReachPolicy.ActionKind.PLACE, null, null, ClipContext.Fluid.NONE, null
@@ -1631,29 +1660,7 @@ public final class PathFollower {
                 lastReason = liveBridgeLook.failureReason();
                 return FollowStatus.MOVING;
             }
-            WorldInteractions.ActionResult res = output.perform(companion, new BlockRequest(Change.SCAFFOLD, placeDto, liveBridgeLook.face(), budgetNow));
-            if (!res.ok()) {
-                if (res.status() == WorldInteractions.Status.PROTECTION_DENIED
-                    || res.status() == WorldInteractions.Status.BUDGET_EXHAUSTED) {
-                    activePlacePos = null;
-                    activePlaceWaitTicks = 0;
-                    lastReason = res.detail();
-                    companion.releaseAutonomousMovement();
-                    return FollowStatus.BLOCKED;
-                }
-                stallTicks = 0;
-                lastReason = res.detail();
-                return FollowStatus.MOVING;
-            }
-            recordBlockPlaced();
-            stallTicks = 0;
-            if (!hasSolidSupportBelow(level, wp)) {
-                lastReason = "Scaffold placement pending solid support at " + placeDto.key();
-                return FollowStatus.MOVING;
-            }
-            activePlacePos = null;
-            activePlaceWaitTicks = 0;
-            return FollowStatus.MOVING;
+            return placeSupport(level, companion, wp, new BlockRequest(Change.SCAFFOLD, placeDto, liveBridgeLook.face(), budgetNow));
         }
 
         if ("raycast_budget_exhausted".equals(hit.failureReason())) {
@@ -1714,7 +1721,7 @@ public final class PathFollower {
         double edz = edgeZ - companion.getZ();
         double eDist = Math.hypot(edx, edz);
         double vx = eDist > 0.03 ? (edx / eDist) * Math.min(0.08, eDist) : 0.0;
-        double vz = eDist > 0.03 ? (edz / eDist) * Math.min(0.08, edz) : 0.0;
+        double vz = eDist > 0.03 ? (edz / eDist) * Math.min(0.08, eDist) : 0.0;
         AimAngles bridgeAim = computeAimAngles(companion.getEyePosition(), faceAim);
         output.move(companion, new Motion(vx, vz, false, false, true, false, false, false, bridgeAim.yaw(), bridgeAim.pitch()));
         stallTicks = 0;
@@ -2494,7 +2501,8 @@ public final class PathFollower {
             options = SearchOptions.mounted(vehicle.getBbWidth(), vehicle.getBbHeight() + 1.2);
         } else {
             int clearBudget = (allowClear && policy != null) ? effectiveRemainingBreakBudget() : 0;
-            int placeBudget = (allowPlace && policy != null) ? effectiveRemainingPlaceBudget() : 0;
+            int placeBudget = (allowPlace && policy != null)
+                ? Math.min(effectiveRemainingPlaceBudget(), output.scaffolds(companion).count()) : 0;
             options = (clearBudget > 0 || placeBudget > 0)
                 ? SearchOptions.withBudgets(clearBudget, placeBudget)
                 : SearchOptions.DEFAULT;
@@ -2520,7 +2528,7 @@ public final class PathFollower {
                 interactionFace,
                 interactionMaxReach,
                 companion.isShiftKeyDown(),
-                true,
+                !options.canPlace(), // A verified scaffold can be only one block wide. Keep edge penalties and live braking.
                 interactionBonusTargets,
                 lastStandPos,
                 tickBudget,
