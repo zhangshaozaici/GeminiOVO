@@ -157,8 +157,8 @@ public final class TraversalActions implements PathFollower.Output {
         }
         return switch (request.kind()) {
             case CLEAR -> {
-                int budget = Math.min(request.budget(), owner.remainingBreakBudgetSupplier.getAsInt());
-                if (!Boolean.TRUE.equals(step.allowClear()) || budget <= 0) {
+                int budget = Math.min(request.budget(), owner.clearingBudget(step));
+                if (budget <= 0 || !owner.canClearForStep(step, pos)) {
                     owner.abortActiveBreak(player);
                     yield denied("Path clearing not authorized");
                 }

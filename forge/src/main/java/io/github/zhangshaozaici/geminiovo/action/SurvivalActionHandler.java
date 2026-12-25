@@ -648,11 +648,9 @@ final class SurvivalActionHandler {
         }
         double range = step.range() != null ? step.range() : 2.2;
         boolean sprint = Boolean.TRUE.equals(step.sprint());
-        boolean allowClear = Boolean.TRUE.equals(step.allowClear());
-        int breakBudget = allowClear ? exec.remainingBreakBudgetSupplier.getAsInt() : 0;
-        exec.wirePathFollower(step, allowClear, exec.allowPlaceForStep(step));
+        exec.wirePathFollower(step);
         PathFollower.FollowStatus fs = exec.pathFollower.startOrContinue(
-            level, companion, target, range, sprint, exec.accessPolicy, allowClear, breakBudget
+            level, companion, target, range, sprint, exec.accessPolicy
         );
         exec.drainPathFollowerCounters();
         if (fs == PathFollower.FollowStatus.ARRIVED) {
@@ -682,7 +680,7 @@ final class SurvivalActionHandler {
         Integer rawDuration = (step.maxWaitTicks() != null && step.maxWaitTicks() > 0) ? step.maxWaitTicks() : step.ticks();
         int maxWait = rawDuration != null ? rawDuration : 0;
         if (maxWait <= 0) {
-            exec.wirePathFollower(step, Boolean.TRUE.equals(step.allowClear()), exec.allowPlaceForStep(step));
+            exec.wirePathFollower(step);
             PathFollower.FollowStatus fs = exec.pathFollower.startOrContinue(level, companion, ownerPos, range, sprint);
             exec.drainPathFollowerCounters();
             if (fs == PathFollower.FollowStatus.ARRIVED) {
@@ -718,7 +716,7 @@ final class SurvivalActionHandler {
                 "Staying near bound owner (" + elapsed + "/" + maxWait + " ticks)");
         }
         if (dist > range + 1.0 || dy > 1.5) {
-            exec.wirePathFollower(step, Boolean.TRUE.equals(step.allowClear()), exec.allowPlaceForStep(step));
+            exec.wirePathFollower(step);
             PathFollower.FollowStatus fs = exec.pathFollower.startOrContinue(level, companion, ownerPos, range, sprint);
             exec.drainPathFollowerCounters();
             if (fs == PathFollower.FollowStatus.BLOCKED) {

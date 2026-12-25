@@ -105,10 +105,10 @@ public final class TerrainSnapshot {
     private final long[] replaceableBits;
     @Nullable private Long2ObjectOpenHashMap<List<AABB>> outlineBoxOverrides;
 
-    // Route views share the immutable capture. Only the sorted local support indices are copied.
-    private final int[] supports;
+    // Sorted local edits share the capture. The low bit distinguishes a support (1) from air (0).
+    private final int[] edits;
 
-    private TerrainSnapshot(TerrainSnapshot base, int[] supports) {
+    private TerrainSnapshot(TerrainSnapshot base, int[] edits) {
         this.minX = base.minX;
         this.maxX = base.maxX;
         this.minY = base.minY;
@@ -122,11 +122,11 @@ public final class TerrainSnapshot {
         this.surfaceHeightSixteenths = base.surfaceHeightSixteenths;
         this.replaceableBits = base.replaceableBits;
         this.outlineBoxOverrides = base.outlineBoxOverrides;
-        this.supports = supports;
+        this.edits = edits;
     }
 
-    int[] predictedSupports() {
-        return supports;
+    int[] predictedEdits() {
+        return edits;
     }
 
     int localIndex(long pos) {
@@ -134,14 +134,30 @@ public final class TerrainSnapshot {
     }
 
     TerrainSnapshot withSupport(int x, int y, int z) {
-        int[] next = Arrays.copyOf(supports, supports.length + 1);
-        next[supports.length] = index(x, y, z);
+        int key = index(x, y, z) << 1;
+        int prior = Arrays.binarySearch(edits, key);
+        int[] next = Arrays.copyOf(edits, prior >= 0 ? edits.length : edits.length + 1);
+        next[prior >= 0 ? prior : edits.length] = key | 1;
+        Arrays.sort(next);
+        return new TerrainSnapshot(this, next);
+    }
+
+    TerrainSnapshot withClearedColumn(int x, int y, int z, int count) {
+        int[] next = Arrays.copyOf(edits, edits.length + count);
+        int i = edits.length;
+        for (int by = y; by <= y + 1; by++) {
+            if (!isPassableBody(x, by, z)) next[i++] = index(x, by, z) << 1;
+        }
         Arrays.sort(next);
         return new TerrainSnapshot(this, next);
     }
 
     private boolean added(int idx) {
-        return supports.length != 0 && Arrays.binarySearch(supports, idx) >= 0;
+        return edits.length != 0 && Arrays.binarySearch(edits, (idx << 1) | 1) >= 0;
+    }
+
+    private boolean cleared(int idx) {
+        return edits.length != 0 && Arrays.binarySearch(edits, idx << 1) >= 0;
     }
 
     private TerrainSnapshot(int minX, int maxX, int minY, int maxY, int minZ, int maxZ) {
@@ -161,7 +177,7 @@ public final class TerrainSnapshot {
         this.sizeY = maxY - minY + 1;
         this.sizeZ = maxZ - minZ + 1;
         int volume = sizeX * sizeZ * sizeY;
-        this.supports = new int[0];
+        this.edits = new int[0];
         this.cells = new byte[volume];
         this.surfaceHeightSixteenths = new byte[volume];
         this.flags = new byte[volume];
@@ -708,7 +724,8 @@ public final class TerrainSnapshot {
         if (!inBounds(x, y, z)) {
             return false;
         }
-        return (flags[index(x, y, z)] & FLAG_SLOW) != 0;
+        int idx = index(x, y, z);
+        return (flags[idx] & FLAG_SLOW) != 0 && !cleared(idx) && !added(idx);
     }
 
     private boolean inBounds(int x, int y, int z) {
@@ -745,6 +762,7 @@ public final class TerrainSnapshot {
             return CellKind.UNLOADED;
         }
         int idx = index(x, y, z);
+        if (cleared(idx)) return CellKind.PASSABLE;
         return added(idx) ? CellKind.SOLID : KINDS[cells[idx] & 0xFF];
     }
 
@@ -756,7 +774,7 @@ public final class TerrainSnapshot {
         if (added(idx)) return HazardKind.NONE;
         int ord = (flags[idx] >>> HAZARD_SHIFT) & HAZARD_MASK;
         HazardKind hk = ord < HAZARDS.length ? HAZARDS[ord] : HazardKind.OTHER;
-        if (hk == HazardKind.NONE && KINDS[cells[idx] & 0xFF] == CellKind.PASSABLE && isDeepVoidBelow(x, y, z)) {
+        if (hk == HazardKind.NONE && isDeepVoidBelow(x, y, z)) {
             return HazardKind.DEEP_VOID;
         }
         return hk;
@@ -781,7 +799,7 @@ public final class TerrainSnapshot {
             return false;
         }
         int idx = index(x, y, z);
-        return KINDS[cells[idx] & 0xFF] == CellKind.SOLID
+        return KINDS[cells[idx] & 0xFF] == CellKind.SOLID && !cleared(idx) && !added(idx)
             && (flags[idx] & FLAG_CLEARABLE) != 0
             && (flags[idx] & (FLAG_PROTECTED | FLAG_UNBREAKABLE)) == 0;
     }
@@ -805,6 +823,7 @@ public final class TerrainSnapshot {
         }
         int idx = index(x, y, z);
         if (added(idx)) return false;
+        if (cleared(idx)) return true;
         CellKind kind = KINDS[cells[idx] & 0xFF];
         if (kind != CellKind.PASSABLE && !isWaterKind(kind)) {
             return false;
@@ -847,6 +866,7 @@ public final class TerrainSnapshot {
             return 0;
         }
         int idx = index(x, y, z);
+        if (cleared(idx)) return 0;
         return added(idx) ? 16 : surfaceHeightSixteenths[idx] & 0xFF;
     }
 
@@ -882,6 +902,7 @@ public final class TerrainSnapshot {
             return false;
         }
         int idx = index(x, y, z);
+        if (cleared(idx)) return false;
         if (added(idx)) return true;
         CellKind kind = KINDS[cells[idx] & 0xFF];
         if (kind == CellKind.SOLID || kind == CellKind.SLAB_BOTTOM || kind == CellKind.STAIRS

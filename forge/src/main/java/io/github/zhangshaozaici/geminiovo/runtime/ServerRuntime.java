@@ -1137,6 +1137,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "use_item duration or use_block repeat window (one verified click per 4 ticks, stop on hand/target/menu change)"),
                 "on_fail", Map.of("type", "string", "enum", ActionRegistry.VALID_ON_FAIL)
             ));
+        props.put("allow_clear", Map.of("type", "boolean", "description",
+            "Allow route clearing within break_budget on movement or auto-approach. Default false."));
+        props.put("allow_place", Map.of("type", "boolean", "description",
+            "Allow route supports within place_budget on movement or auto-approach. Default false."));
         props.put("ensure", Map.of("type", "boolean", "description",
             "Optional final goal. place_block requires item_id and matches its block plus expect_state, break_block requires air. Skip matches and recheck at settlement. Omit for strict input."));
         props.put("empty_hand", Map.of("type", "boolean", "description",

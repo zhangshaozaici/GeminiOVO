@@ -147,9 +147,9 @@ public final class PathSearch {
 
         // Scores and dominance are comparable only within the same predicted terrain.
         long visitKey(TerrainSnapshot terrain, long pos) {
-            int[] supports = terrain.predictedSupports();
-            int variant = supports.length == 0 ? 0
-                : variants.computeIntIfAbsent(supports, ignored -> variants.size() + 1);
+            int[] edits = terrain.predictedEdits();
+            int variant = edits.length == 0 ? 0
+                : variants.computeIntIfAbsent(edits, ignored -> variants.size() + 1);
             return ((long) variant << 32) | Integer.toUnsignedLong(terrain.localIndex(pos));
         }
         private int size;
@@ -1302,6 +1302,12 @@ public final class PathSearch {
         return map;
     }
 
+    // A snapshot cannot prove which neighbouring face holds a wall, ceiling or floor attachment.
+    // Keep the target and all potential anchors intact, even when the cheaper path cuts through one.
+    public static boolean reservedForInteraction(@Nullable BlockPosDto target, int x, int y, int z) {
+        return target != null && Math.abs(target.x() - x) + Math.abs(target.y() - y) + Math.abs(target.z() - z) <= 1;
+    }
+
     private static void relax(
         int curId,
         double curG,
@@ -1323,11 +1329,19 @@ public final class PathSearch {
             return;
         }
         BlockPosDto reserved = arena.interactionTarget;
+        if (action == WaypointAction.CLEAR_BLOCK && reserved != null) {
+            for (int y = ny; y <= ny + 1; y++) {
+                if (!terrain.isPassableBody(nx, y, nz) && reservedForInteraction(reserved, nx, y, nz)) return;
+            }
+        }
         if (action == WaypointAction.PLACE_BLOCK && reserved != null
             && nx == reserved.x() && ny - 1 == reserved.y() && nz == reserved.z()) return;
         long nextKey = BlockPos.asLong(nx, ny, nz);
-        TerrainSnapshot route = action == WaypointAction.PLACE_BLOCK
-            ? terrain.withSupport(nx, ny - 1, nz) : terrain;
+        TerrainSnapshot route = switch (action) {
+            case PLACE_BLOCK -> terrain.withSupport(nx, ny - 1, nz);
+            case CLEAR_BLOCK -> terrain.withClearedColumn(nx, ny, nz, nextBreaks - arena.breaksUsed[curId]);
+            default -> terrain;
+        };
         long visit = arena.visitKey(route, nextKey);
         if (isClosedDominated(minPlacesClosedByBreaks, visit, nextBreaks, nextPlaces)) {
             return;
