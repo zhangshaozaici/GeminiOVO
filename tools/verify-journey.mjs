@@ -76,6 +76,7 @@ export async function verifyJourney({ call, check, command, switchSession, resta
   }
   async function verifyWrites(jobs, expected, breakAllowance, placeAllowance) {
     const writes = [];
+    let breaks = 0, places = 0;
     for (const summary of jobs) {
       const { job_id } = summary;
       const job = await call("plan_query", { job_id, detail: "full" });
@@ -85,14 +86,22 @@ export async function verifyJourney({ call, check, command, switchSession, resta
         !spatial.truncated && !spatial.unreadable && spatial.entries.length === ops.length &&
         ops.every(op => op.effects === "confirmed" && spatial.entries.some(e => e.op_id === op.op_id &&
           e.source === op.kind && e.tick === op.settled_at_tick)), "confirmed operations agree with independent history");
+      const chargedBreaks = summary.allowance.break_budget - job.remaining_break_budget;
+      const chargedPlaces = summary.allowance.place_budget - job.remaining_place_budget;
+      const count = kind => ops.filter(op => op.kind === kind).length;
+      check(chargedBreaks === count("path_clear") + count("break_block") &&
+        chargedPlaces === count("path_scaffold") + count("place_block") &&
+        (summary.navigation?.path_clear ?? 0) === count("path_clear") &&
+        (summary.navigation?.path_scaffold ?? 0) === count("path_scaffold"),
+        "ledger charges match observed writes for this submission, including any partial attempt");
+      breaks += chargedBreaks;
+      places += chargedPlaces;
       for (const op of ops) writes.push([op.kind, key(spatial.entries.find(e => e.op_id === op.op_id).pos)]);
     }
     check(JSON.stringify(writes) === JSON.stringify(expected.map(([kind, pos]) => [kind, key(pos)])),
       "exact ordered edits, with no charge for external contributions");
-    return {
-      breaks: breakAllowance - writes.filter(([kind]) => kind === "path_clear" || kind === "break_block").length,
-      places: placeAllowance - writes.filter(([kind]) => kind === "path_scaffold" || kind === "place_block").length
-    };
+    // A retry borrows the unused part of the original allowance. Never count this credit twice.
+    return { breaks: breakAllowance - breaks, places: placeAllowance - places, checkedAgainstLedger: true };
   }
 
   async function session(bridge, combined, phase, skillBytes) {
@@ -122,7 +131,7 @@ export async function verifyJourney({ call, check, command, switchSession, resta
         const job = result.brief_state.job;
         if (result.resync_required || result.wait_interrupted || !job.job_id) throw Error("Incomplete journey response");
         if (job.status !== "completed") sample.failedSubmissions++;
-        jobs.push(job);
+        jobs.push({ ...job, allowance: budget });
         return result.brief_state;
       };
       sample.idleMs = 0;
@@ -147,7 +156,9 @@ export async function verifyJourney({ call, check, command, switchSession, resta
         split: after.split_wait_http_calls - before.split_wait_http_calls,
         samplingCalls: after.recorder_mcp_calls - before.recorder_mcp_calls,
         physicsTicks: after.physics_advance_count - before.physics_advance_count,
-        tickWindowP95Ms: after.tick_p95_ms, searches, replans: after.navigation.replans - before.navigation.replans
+        tickWindowP95Ms: after.tick_p95_ms, tickWindow: "latest up to 200 server ticks",
+        routeCostScope: "last observed segment with an estimate",
+        searches, replans: after.navigation.replans - before.navigation.replans
       });
       check(sample.http === sample.tools.length + sample.split && sample.tools.length === after.mcp_roundtrips - before.mcp_roundtrips,
         "observer reads are separate from real bridge submissions and internal waits");

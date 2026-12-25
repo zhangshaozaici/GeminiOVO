@@ -1166,7 +1166,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("request_id", Map.of("type", "string")), List.of()),
             toolDef("companion_status", "Read current companion survival state, binding, active jobs, Kotlin engine, and optional runtime metrics.",
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
-            toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, exact block_pos also returns current cell and detection tick, radius box or item_filter before/after, source, job_id, limit <=64. Check stale, unreadable and truncated.",
+            toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, exact block_pos also returns current cell and detection tick, radius box or item_filter before/after, source, job_id, limit <=64. Check stale, unreadable, truncated and history_incomplete (older entries expired).",
                 observeProps, List.of("scope")),
             toolDef("plan_submit", "Batch authorized steps or for_each_pos with request_id and budgets. wait_s=15, after, compact=true and want_delta=true give one brief_state.job with job_id, status, step_input, delivery and reusable position_sets. Use this result directly. Never replay unknown effects or timeouts.",
                 Map.of(
@@ -1186,7 +1186,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                             "allow_craft", Map.of("type", "boolean"), "pickup_radius", Map.of("type", "integer", "minimum", 1, "maximum", 16))),
                     "steps", stepArraySchema
                 ), List.of("request_id")),
-            toolDef("plan_query", "Query status, verified receipt, Kotlin decision trace, and metrics for a submitted plan. Use detail='summary' for compact progress.",
+            toolDef("plan_query", "Query status, verified receipt, Kotlin decision trace, and metrics for a submitted plan. Full includes remaining_break_budget and remaining_place_budget. Use detail='summary' for compact progress and confirmed navigation edits.",
                 Map.of(
                     "job_id", Map.of("type", "string"),
                     "request_id", Map.of("type", "string"),
@@ -2755,6 +2755,20 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private static void addTaskProgress(Map<String, Object> out, ActionControl.JobQuerySnapshot snap, boolean readable, boolean full) {
         if (!readable) out.put("unreadable", true);
+        var balance = snap.balance();
+        if (balance != null) {
+            boolean editedRoute = balance.pathClear() > 0 || balance.pathScaffold() > 0;
+            if (editedRoute) {
+                var navigation = new LinkedHashMap<String, Integer>();
+                if (balance.pathClear() > 0) navigation.put("path_clear", balance.pathClear());
+                if (balance.pathScaffold() > 0) navigation.put("path_scaffold", balance.pathScaffold());
+                out.put("navigation", navigation);
+            }
+            if (full || !readable || (editedRoute && snap.blockGoals() == null)) {
+                out.put("remaining_break_budget", balance.remainingBreak());
+                out.put("remaining_place_budget", balance.remainingPlace());
+            }
+        }
         if (readable && snap.blockGoals() != null) out.put("block_goals", blockGoalFields(snap.blockGoals(), full));
         var input = snap.blockInput();
         if (readable && input != null && (snap.stepId() == null || input.step().id().equals(snap.stepId()))) {

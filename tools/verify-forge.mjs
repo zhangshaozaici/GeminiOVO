@@ -855,7 +855,7 @@ async function drive() {
     const hidden = await history({ block_pos: target });
     check(hidden.unreadable && !hidden.entries.length && (await history(nearby)).entries.length === 1,
       "protecting a cell hides both writes while preserving unrelated supports");
-    supportAfterRestart = supports[0];
+    supportAfterRestart = { ...supports[0], protectedCell: target };
     origin = (await call("companion_status")).position;
   }
   let checkRouteAfterRestart;
@@ -893,6 +893,11 @@ async function drive() {
       check(spatial.entries.length === 1 && spatial.entries[0].op_id === supportAfterRestart.op_id &&
         spatial.entries[0].purpose === "bridge" && spatial.entries[0].after.block_id === "minecraft:cobblestone" &&
         !(await call("companion_status")).active_job_id, "only historical evidence survives a clean restart");
+      const query = { scope: "spatial", block_pos: supportAfterRestart.protectedCell };
+      const hidden = (await call("observe", query)).spatial;
+      check(hidden.unreadable && !hidden.entries.length, "memory protection survives restart");
+      await call("protection", { action: "remove_zone", name: "memory" });
+      check(!(await call("observe", query)).spatial.unreadable, "release only the memory fixture zone before copying the save");
     }
   }
 }

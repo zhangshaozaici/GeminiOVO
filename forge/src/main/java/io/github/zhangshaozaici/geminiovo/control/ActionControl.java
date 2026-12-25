@@ -435,7 +435,8 @@ public final class ActionControl {
         @Nullable BlockGoals.Report blockGoals,
         Map<String, PositionSets.Published> positionSets,
         @Nullable BlockInput blockInput,
-        @Nullable JobScope scope
+        @Nullable JobScope scope,
+        @Nullable OperationJournal.BudgetBalance balance
     ) {
         public JobQuerySnapshot(
             String jobId,
@@ -458,7 +459,7 @@ public final class ActionControl {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
                 completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, harvestSummary, stepId,
-                -1L, 0L, null, Map.of(), null, null
+                -1L, 0L, null, Map.of(), null, null, null
             );
         }
 
@@ -480,7 +481,7 @@ public final class ActionControl {
         ) {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
-                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of(), null, null
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of(), null, null, null
             );
         }
 
@@ -503,7 +504,7 @@ public final class ActionControl {
                 queueStatus == null ? null : queueStatus.queuedReason(),
                 queueStatus == null ? List.of() : queueStatus.blockingOps(),
                 queueStatus == null ? null : queueStatus.nextAction(),
-                null, null, -1L, 0L, null, Map.of(), null, null
+                null, null, -1L, 0L, null, Map.of(), null, null, null
             );
         }
     }
@@ -1085,7 +1086,9 @@ public final class ActionControl {
                 ? entry.state.getSteps().get(entry.state.getStepIndex()).id() : null,
             lastServerTick,
             receiptVersion,
-            entry.blockGoals, entry.positionSets, entry.blockInput, entry.scope
+            entry.blockGoals, entry.positionSets, entry.blockInput, entry.scope,
+            journal.budgetBalance(entry.jobId, entry.state.getBudget().breakBudget() - entry.pathClearBlocksUsed,
+                entry.state.getBudget().placeBudget())
         );
         publishedJobSnapshots.put(entry.jobId, snap);
         if (snap.receipt().pendingUnknownCount() > 0) {

@@ -41,6 +41,8 @@ public final class OperationJournal {
         int deficitCount = 0;
         int breakBudgetUsed = 0;
         int placeBudgetUsed = 0;
+        int pathClear = 0;
+        int pathScaffold = 0;
         boolean hasConfirmedOp = false;
         boolean hasUnknownOp = false;
         @Nullable JobReceiptView cachedReceipt = null;
@@ -191,6 +193,8 @@ public final class OperationJournal {
         }
         if (effState == EffectsState.CONFIRMED) {
             state.hasConfirmedOp = true;
+            if ("path_clear".equals(normKind)) state.pathClear += safeConf;
+            if ("path_scaffold".equals(normKind)) state.pathScaffold += safeConf;
         }
         appendRecent(state, view);
         state.cachedReceipt = null;
@@ -389,6 +393,16 @@ public final class OperationJournal {
             return;
         }
         stateFor(jobId).placeBudgetUsed += delta;
+    }
+
+    /** Counts survive recent-operation eviction. Unknown writes can spend budget without a confirmed edit. */
+    public record BudgetBalance(int remainingBreak, int remainingPlace, int pathClear, int pathScaffold) {}
+
+    public synchronized BudgetBalance budgetBalance(String jobId, int breaks, int places) {
+        var state = jobs.get(jobId);
+        if (state == null) return new BudgetBalance(Math.max(0, breaks), Math.max(0, places), 0, 0);
+        return new BudgetBalance(Math.max(0, breaks - state.breakBudgetUsed), Math.max(0, places - state.placeBudgetUsed),
+            state.pathClear, state.pathScaffold);
     }
 
     public synchronized int getBreakBudgetUsed(String jobId) {
