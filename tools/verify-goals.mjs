@@ -49,6 +49,13 @@ export async function verifyGoals({ call, check, command }) {
         (!summary.conflicts || summary.differences?.some(cell => cell.status === "conflict")),
         "compact final counts agree " + id, { matched: summary.satisfied, written: summary.written,
           placeLeft: summary.remaining_place_budget, breakLeft: summary.remaining_break_budget });
+      const { spatial } = await call("observe", { scope: "spatial", job_id: result.job_id });
+      const confirmed = query.block_goals.targets.filter(target => target.written);
+      check(!spatial.truncated && !spatial.unreadable && spatial.entries.length === confirmed.length &&
+        confirmed.every(target => spatial.entries.some(entry => entry.op_id === target.op_id &&
+          entry.step_id === target.step_id && coords(entry.pos) === coords(target.pos) &&
+          entry.purpose === "target" && entry.stale === (target.status === "conflict"))),
+        "history credits only confirmed companion writes " + id);
     }
     return query;
   };
