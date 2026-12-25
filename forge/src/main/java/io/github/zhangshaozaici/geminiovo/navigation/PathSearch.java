@@ -3,6 +3,8 @@ package io.github.zhangshaozaici.geminiovo.navigation;
 import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
 import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
+import it.unimi.dsi.fastutil.ints.IntArrays;
+import it.unimi.dsi.fastutil.objects.Object2IntOpenCustomHashMap;
 import it.unimi.dsi.fastutil.longs.Long2DoubleOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import net.minecraft.core.BlockPos;
@@ -140,7 +142,18 @@ public final class PathSearch {
         private byte[] action;
         private int[] breaksUsed;
         private int[] placesUsed;
+        private TerrainSnapshot[] routes;
+        private final Object2IntOpenCustomHashMap<int[]> variants = new Object2IntOpenCustomHashMap<>(IntArrays.HASH_STRATEGY);
+
+        // Scores and dominance are comparable only within the same predicted terrain.
+        long visitKey(TerrainSnapshot terrain, long pos) {
+            int[] supports = terrain.predictedSupports();
+            int variant = supports.length == 0 ? 0
+                : variants.computeIntIfAbsent(supports, ignored -> variants.size() + 1);
+            return ((long) variant << 32) | Integer.toUnsignedLong(terrain.localIndex(pos));
+        }
         private int size;
+        @Nullable private BlockPosDto interactionTarget;
 
         NodeArena(int initialCapacity) {
             int cap = Math.max(64, initialCapacity);
@@ -149,9 +162,10 @@ public final class PathSearch {
             this.action = new byte[cap];
             this.breaksUsed = new int[cap];
             this.placesUsed = new int[cap];
+            this.routes = new TerrainSnapshot[cap];
         }
 
-        int add(long posKey, int parentId, WaypointAction act, int breaks, int places) {
+        int add(long posKey, int parentId, WaypointAction act, int breaks, int places, TerrainSnapshot terrain) {
             if (size == pos.length) {
                 int newCap = pos.length << 1;
                 pos = Arrays.copyOf(pos, newCap);
@@ -159,6 +173,7 @@ public final class PathSearch {
                 action = Arrays.copyOf(action, newCap);
                 breaksUsed = Arrays.copyOf(breaksUsed, newCap);
                 placesUsed = Arrays.copyOf(placesUsed, newCap);
+                routes = Arrays.copyOf(routes, newCap);
             }
             int id = size++;
             pos[id] = posKey;
@@ -166,6 +181,7 @@ public final class PathSearch {
             action[id] = (byte) act.ordinal();
             breaksUsed[id] = breaks;
             placesUsed[id] = places;
+            routes[id] = terrain;
             return id;
         }
     }
@@ -436,8 +452,8 @@ public final class PathSearch {
 
         long startKey = BlockPos.asLong(sx, sy, sz);
         WaypointAction startAction = initialActionFor(terrain, sx, sy, sz);
-        int startNode = arena.add(startKey, NO_PARENT, startAction, 0, 0);
-        gScoreMap(gScoreByBudget, 0, 0, placeStride).put(startKey, 0.0);
+        int startNode = arena.add(startKey, NO_PARENT, startAction, 0, 0, terrain);
+        gScoreMap(gScoreByBudget, 0, 0, placeStride).put(arena.visitKey(terrain, startKey), 0.0);
         GoalBound bound = new GoalBound(tx, tz, range);
         open.push(startNode, 0.0, bound.estimate(sx, sz));
 
@@ -447,13 +463,15 @@ public final class PathSearch {
             double curG = open.popG();
             open.removeMin();
 
+            terrain = arena.routes[curId];
             long curKey = arena.pos[curId];
             int curBreaks = arena.breaksUsed[curId];
             int curPlaces = arena.placesUsed[curId];
-            if (isClosedDominated(minPlacesClosedByBreaks, curKey, curBreaks, curPlaces)) {
+            long visit = arena.visitKey(terrain, curKey);
+            if (isClosedDominated(minPlacesClosedByBreaks, visit, curBreaks, curPlaces)) {
                 continue;
             }
-            markClosed(minPlacesClosedByBreaks, curKey, curBreaks, curPlaces);
+            markClosed(minPlacesClosedByBreaks, visit, curBreaks, curPlaces);
             expanded++;
 
             int cx = BlockPos.getX(curKey);
@@ -510,6 +528,9 @@ public final class PathSearch {
         if (goal.actionKind() == TargetReachPolicy.ActionKind.PLACE && terrain.isProtected(tx, ty, tz)) {
             return InteractionPathResult.blocked(0, "Placement position " + target.key() + " is protected");
         }
+        if (goal.actionKind() == TargetReachPolicy.ActionKind.PLACE && !terrain.isReplaceableForPlace(tx, ty, tz)) {
+            return InteractionPathResult.blocked(0, "Placement position " + target.key() + " is occupied");
+        }
 
         SearchOptions options = rawOptions == null ? SearchOptions.DEFAULT : rawOptions;
         boolean allowClear = !options.mounted() && options.canClear();
@@ -540,8 +561,7 @@ public final class PathSearch {
             && standOverlapsPlaceTarget(sx, terrain.standFootY(sx, sy, sz), sz, tx, ty, tz, goal.crouching());
         if (!startOverlapsPlace && isSafeInteractionStand(terrain, sx, sy, sz, goal.avoidEdgeDrop())) {
             Vec3 eye = new Vec3(sx + 0.5, terrain.standFootY(sx, sy, sz) + eyeHeight, sz + 0.5);
-            double boxExpand = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE ? 1.0 : 0.0;
-            if (minDistToTargetBox(eye, tx, ty, tz, boxExpand) <= effectiveReach + 0.05) {
+            if (minAimDistance(terrain, eye, tx, ty, tz, goal) <= effectiveReach + 0.05) {
                 if (!budget.tryConsumeCandidate()) {
                     return InteractionPathResult.blocked(0, "candidate_budget_exhausted");
                 }
@@ -575,14 +595,15 @@ public final class PathSearch {
 
         // 2. Bounded A* search for safe, loaded stand positions within eye-to-hit reach.
         NodeArena arena = new NodeArena(256);
+        arena.interactionTarget = target;
         IntMinHeap open = new IntMinHeap(128);
         Long2DoubleOpenHashMap[] gScoreByBudget = new Long2DoubleOpenHashMap[(maxBreaks + 1) * placeStride];
         Long2IntOpenHashMap[] minPlacesClosedByBreaks = new Long2IntOpenHashMap[maxBreaks + 1];
 
         long startKey = BlockPos.asLong(sx, sy, sz);
         WaypointAction startAction = initialActionFor(terrain, sx, sy, sz);
-        int startNode = arena.add(startKey, NO_PARENT, startAction, 0, 0);
-        gScoreMap(gScoreByBudget, 0, 0, placeStride).put(startKey, 0.0);
+        int startNode = arena.add(startKey, NO_PARENT, startAction, 0, 0, terrain);
+        gScoreMap(gScoreByBudget, 0, 0, placeStride).put(arena.visitKey(terrain, startKey), 0.0);
         double boxExpand = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE ? 1.0 : 0.0;
         // The hit may be on a corner or on an adjacent support face.
         GoalBound bound = new GoalBound(tx, tz, effectiveReach + 0.05 + Math.sqrt(2.0) * (0.5 + boxExpand));
@@ -614,13 +635,15 @@ public final class PathSearch {
                 expandedAfterBest++;
             }
 
+            terrain = arena.routes[curId];
             long curKey = arena.pos[curId];
             int curBreaks = arena.breaksUsed[curId];
             int curPlaces = arena.placesUsed[curId];
-            if (isClosedDominated(minPlacesClosedByBreaks, curKey, curBreaks, curPlaces)) {
+            long visit = arena.visitKey(terrain, curKey);
+            if (isClosedDominated(minPlacesClosedByBreaks, visit, curBreaks, curPlaces)) {
                 continue;
             }
-            markClosed(minPlacesClosedByBreaks, curKey, curBreaks, curPlaces);
+            markClosed(minPlacesClosedByBreaks, visit, curBreaks, curPlaces);
             expanded++;
 
             int cx = BlockPos.getX(curKey);
@@ -630,9 +653,9 @@ public final class PathSearch {
             boolean overlapsPlace = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE
                 && standOverlapsPlaceTarget(cx, terrain.standFootY(cx, cy, cz), cz, tx, ty, tz, goal.crouching());
             if (!overlapsPlace && isSafeInteractionStand(terrain, cx, cy, cz, goal.avoidEdgeDrop())
-                && !(cx == sx && cy == sy && cz == sz)) {
+                && curId != startNode) {
                 Vec3 eye = new Vec3(cx + 0.5, terrain.standFootY(cx, cy, cz) + eyeHeight, cz + 0.5);
-                if (minDistToTargetBox(eye, tx, ty, tz, boxExpand) <= effectiveReach + 0.05) {
+                if (minAimDistance(terrain, eye, tx, ty, tz, goal) <= effectiveReach + 0.05) {
                     if (!budget.tryConsumeCandidate()) {
                         if (bestNodeId == NO_PARENT) {
                             lastReachFailure = "candidate_budget_exhausted";
@@ -645,6 +668,7 @@ public final class PathSearch {
                         }
                         break;
                     }
+                    port = terrain.asRaycastPort(goal.fluidMode());
                     TargetReachPolicy.HitCandidate hit = TargetReachPolicy.resolve(
                         port, eye, goal.actionKind(), target, null, goal.requestedFace(),
                         goal.maxReachOverride(), budget, supportFilter, aim
@@ -804,10 +828,26 @@ public final class PathSearch {
         return pos.z() < bestPos.z();
     }
 
-    private static double minDistToTargetBox(Vec3 eye, int tx, int ty, int tz, double expand) {
-        double dx = Math.max(0.0, Math.max((tx - expand) - eye.x, eye.x - (tx + 1.0 + expand)));
-        double dy = Math.max(0.0, Math.max((ty - expand) - eye.y, eye.y - (ty + 1.0 + expand)));
-        double dz = Math.max(0.0, Math.max((tz - expand) - eye.z, eye.z - (tz + 1.0 + expand)));
+    private static final Direction[] FACES = Direction.values();
+
+    private static double minAimDistance(TerrainSnapshot terrain, Vec3 eye, int x, int y, int z, InteractionGoal goal) {
+        // Charge the candidate allowance only for positions that might reach a selectable support.
+        if (goal.actionKind() != TargetReachPolicy.ActionKind.PLACE) return minDistToTargetBox(eye, x, y, z);
+        double distance = Double.POSITIVE_INFINITY;
+        for (Direction face : FACES) {
+            if (goal.requestedFace() != null && face != goal.requestedFace()) continue;
+            int sx = x - face.getStepX(), sy = y - face.getStepY(), sz = z - face.getStepZ();
+            if (terrain.hasOutline(sx, sy, sz)) {
+                distance = Math.min(distance, minDistToTargetBox(eye, sx, sy, sz));
+            }
+        }
+        return distance;
+    }
+
+    private static double minDistToTargetBox(Vec3 eye, int tx, int ty, int tz) {
+        double dx = Math.max(0.0, Math.max(tx - eye.x, eye.x - (tx + 1.0)));
+        double dy = Math.max(0.0, Math.max(ty - eye.y, eye.y - (ty + 1.0)));
+        double dz = Math.max(0.0, Math.max(tz - eye.z, eye.z - (tz + 1.0)));
         return Math.sqrt(dx * dx + dy * dy + dz * dz);
     }
 
@@ -832,9 +872,7 @@ public final class PathSearch {
     ) {
         TerrainSnapshot.CellKind curKind = terrain.get(cx, cy, cz);
         double curFootY = terrain.standFootY(cx, cy, cz);
-        boolean curPlaced = (arena.action[curId] & 0xFF) == WaypointAction.PLACE_BLOCK.ordinal();
-        boolean curHasSupport = curPlaced
-            || terrain.get(cx, cy - 1, cz) == TerrainSnapshot.CellKind.SOLID
+        boolean curHasSupport = terrain.get(cx, cy - 1, cz) == TerrainSnapshot.CellKind.SOLID
             || curKind == TerrainSnapshot.CellKind.SLAB_BOTTOM
             || curKind == TerrainSnapshot.CellKind.STAIRS;
 
@@ -859,7 +897,8 @@ public final class PathSearch {
 
             // 1b. Guarded vertical pillaring (PLACE_BLOCK directly below feet to ascend 1 block)
             if (allowPlace && !options.mounted() && curPlaces < maxPlaces
-                && curHasSupport
+                && curHasSupport && !terrain.isProtected(cx, cy - 1, cz)
+                && curFootY + 1.25 >= cy + 1.01 // clear the new block during a vanilla jump
                 && !TerrainSnapshot.isWaterKind(curKind)
                 && curKind != TerrainSnapshot.CellKind.LADDER
                 && terrain.isReplaceableForPlace(cx, cy, cz)
@@ -1019,7 +1058,7 @@ public final class PathSearch {
                     }
                     // 3g. Guarded PLACE_BLOCK bridging across gap / void / non-hazard water (multi-block chains bounded by placeBudget)
                     if (allowPlace && !options.mounted() && curPlaces < maxPlaces
-                        && curHasSupport
+                        && curHasSupport && !terrain.isProtected(cx, cy - 1, cz)
                         && !TerrainSnapshot.isWaterKind(curKind)
                         && curKind != TerrainSnapshot.CellKind.LADDER
                         && terrain.get(nx, cy, nz) != TerrainSnapshot.CellKind.HAZARD
@@ -1283,8 +1322,14 @@ public final class PathSearch {
         if (options.mounted() && !terrain.hasMountedClearance(nx, ny, nz, options.mountWidth(), options.mountHeight())) {
             return;
         }
+        BlockPosDto reserved = arena.interactionTarget;
+        if (action == WaypointAction.PLACE_BLOCK && reserved != null
+            && nx == reserved.x() && ny - 1 == reserved.y() && nz == reserved.z()) return;
         long nextKey = BlockPos.asLong(nx, ny, nz);
-        if (isClosedDominated(minPlacesClosedByBreaks, nextKey, nextBreaks, nextPlaces)) {
+        TerrainSnapshot route = action == WaypointAction.PLACE_BLOCK
+            ? terrain.withSupport(nx, ny - 1, nz) : terrain;
+        long visit = arena.visitKey(route, nextKey);
+        if (isClosedDominated(minPlacesClosedByBreaks, visit, nextBreaks, nextPlaces)) {
             return;
         }
         double slowPenalty = (terrain.isSlow(nx, ny, nz) || terrain.isSlow(nx, ny - 1, nz))
@@ -1292,9 +1337,9 @@ public final class PathSearch {
             : 0.0;
         double tentativeG = curG + stepCost + slowPenalty;
         Long2DoubleOpenHashMap gMap = gScoreMap(gScoreByBudget, nextBreaks, nextPlaces, placeStride);
-        if (tentativeG < gMap.get(nextKey)) {
-            gMap.put(nextKey, tentativeG);
-            int nextId = arena.add(nextKey, curId, action, nextBreaks, nextPlaces);
+        if (tentativeG < gMap.get(visit)) {
+            gMap.put(visit, tentativeG);
+            int nextId = arena.add(nextKey, curId, action, nextBreaks, nextPlaces, route);
             open.push(nextId, tentativeG, tentativeG + bound.estimate(nx, nz));
         }
     }

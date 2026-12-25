@@ -105,6 +105,45 @@ public final class TerrainSnapshot {
     private final long[] replaceableBits;
     @Nullable private Long2ObjectOpenHashMap<List<AABB>> outlineBoxOverrides;
 
+    // Route views share the immutable capture. Only the sorted local support indices are copied.
+    private final int[] supports;
+
+    private TerrainSnapshot(TerrainSnapshot base, int[] supports) {
+        this.minX = base.minX;
+        this.maxX = base.maxX;
+        this.minY = base.minY;
+        this.maxY = base.maxY;
+        this.minZ = base.minZ;
+        this.maxZ = base.maxZ;
+        this.sizeY = base.sizeY;
+        this.sizeZ = base.sizeZ;
+        this.cells = base.cells;
+        this.flags = base.flags;
+        this.surfaceHeightSixteenths = base.surfaceHeightSixteenths;
+        this.replaceableBits = base.replaceableBits;
+        this.outlineBoxOverrides = base.outlineBoxOverrides;
+        this.supports = supports;
+    }
+
+    int[] predictedSupports() {
+        return supports;
+    }
+
+    int localIndex(long pos) {
+        return index(BlockPos.getX(pos), BlockPos.getY(pos), BlockPos.getZ(pos));
+    }
+
+    TerrainSnapshot withSupport(int x, int y, int z) {
+        int[] next = Arrays.copyOf(supports, supports.length + 1);
+        next[supports.length] = index(x, y, z);
+        Arrays.sort(next);
+        return new TerrainSnapshot(this, next);
+    }
+
+    private boolean added(int idx) {
+        return supports.length != 0 && Arrays.binarySearch(supports, idx) >= 0;
+    }
+
     private TerrainSnapshot(int minX, int maxX, int minY, int maxY, int minZ, int maxZ) {
         if (maxX < minX || maxY < minY || maxZ < minZ) {
             throw new IllegalArgumentException("Invalid TerrainSnapshot bounds");
@@ -122,6 +161,7 @@ public final class TerrainSnapshot {
         this.sizeY = maxY - minY + 1;
         this.sizeZ = maxZ - minZ + 1;
         int volume = sizeX * sizeZ * sizeY;
+        this.supports = new int[0];
         this.cells = new byte[volume];
         this.surfaceHeightSixteenths = new byte[volume];
         this.flags = new byte[volume];
@@ -704,7 +744,8 @@ public final class TerrainSnapshot {
         if (!inBounds(x, y, z)) {
             return CellKind.UNLOADED;
         }
-        return KINDS[cells[index(x, y, z)] & 0xFF];
+        int idx = index(x, y, z);
+        return added(idx) ? CellKind.SOLID : KINDS[cells[idx] & 0xFF];
     }
 
     public HazardKind hazardKind(int x, int y, int z) {
@@ -712,6 +753,7 @@ public final class TerrainSnapshot {
             return HazardKind.NONE;
         }
         int idx = index(x, y, z);
+        if (added(idx)) return HazardKind.NONE;
         int ord = (flags[idx] >>> HAZARD_SHIFT) & HAZARD_MASK;
         HazardKind hk = ord < HAZARDS.length ? HAZARDS[ord] : HazardKind.OTHER;
         if (hk == HazardKind.NONE && KINDS[cells[idx] & 0xFF] == CellKind.PASSABLE && isDeepVoidBelow(x, y, z)) {
@@ -762,6 +804,7 @@ public final class TerrainSnapshot {
             return false;
         }
         int idx = index(x, y, z);
+        if (added(idx)) return false;
         CellKind kind = KINDS[cells[idx] & 0xFF];
         if (kind != CellKind.PASSABLE && !isWaterKind(kind)) {
             return false;
@@ -803,7 +846,8 @@ public final class TerrainSnapshot {
         if (!inBounds(x, y, z)) {
             return 0;
         }
-        return surfaceHeightSixteenths[index(x, y, z)] & 0xFF;
+        int idx = index(x, y, z);
+        return added(idx) ? 16 : surfaceHeightSixteenths[idx] & 0xFF;
     }
 
     public double surfaceTopY(int x, int y, int z) {
@@ -838,6 +882,7 @@ public final class TerrainSnapshot {
             return false;
         }
         int idx = index(x, y, z);
+        if (added(idx)) return true;
         CellKind kind = KINDS[cells[idx] & 0xFF];
         if (kind == CellKind.SOLID || kind == CellKind.SLAB_BOTTOM || kind == CellKind.STAIRS
             || kind == CellKind.DOOR_CLOSED_OPENABLE || kind == CellKind.HAZARD) {
@@ -850,6 +895,7 @@ public final class TerrainSnapshot {
         if (!hasOutline(x, y, z)) {
             return List.of();
         }
+        if (added(index(x, y, z))) return FULL_UNIT_BOX;
         if (outlineBoxOverrides != null) {
             List<AABB> override = outlineBoxOverrides.get(BlockPos.asLong(x, y, z));
             if (override != null) {

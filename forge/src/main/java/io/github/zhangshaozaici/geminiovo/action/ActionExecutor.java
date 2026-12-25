@@ -527,6 +527,10 @@ public final class ActionExecutor {
     }
 
     public boolean restoreBorrowedScaffoldIfSafe(@Nullable CompanionPlayer companion) {
+        return restoreBorrowedScaffoldIfSafe(companion, false);
+    }
+
+    boolean restoreBorrowedScaffoldIfSafe(@Nullable CompanionPlayer companion, boolean consumedLast) {
         BorrowedScaffold borrow = this.borrowedScaffold;
         if (borrow == null) {
             return false;
@@ -560,15 +564,21 @@ public final class ActionExecutor {
         String curMainId = borrow.swappedMainSlot() >= 0 && borrow.swappedMainSlot() < inv.items.size()
             ? PacketEvidenceBus.itemIdOf(inv.getItem(borrow.swappedMainSlot()))
             : null;
+        // Only a synchronous, verified last-item placement may leave the borrowed slot empty.
+        boolean exhausted = consumedLast && inv.getItem(borrow.targetHotbarSlot()).isEmpty();
         if (!canRestoreBorrowedScaffold(
-            true, true, true, curHotbarId, borrow.scaffoldItemId(),
+            true, true, true, curHotbarId, exhausted ? "minecraft:air" : borrow.scaffoldItemId(),
             curMainId, borrow.prevHotbarItemId(), borrow.swappedMainSlot()
         )) {
             return false;
         }
         if (borrow.swappedMainSlot() >= 0) {
+            ItemStack previous = inv.getItem(borrow.swappedMainSlot()).copy();
+            ItemStack remainder = inv.getItem(borrow.targetHotbarSlot()).copy();
             companion.inventoryMenu.clicked(borrow.swappedMainSlot(), borrow.targetHotbarSlot(), ClickType.SWAP, companion);
             companion.inventoryMenu.broadcastChanges();
+            if (!ItemStack.matches(previous, inv.getItem(borrow.targetHotbarSlot()))
+                || !ItemStack.matches(remainder, inv.getItem(borrow.swappedMainSlot()))) return false;
         }
         if (inv.selected == borrow.targetHotbarSlot() && inv.selected != borrow.prevSelected()) {
             WorldInteractions.selectHotbar(companion, borrow.prevSelected());
@@ -1208,9 +1218,14 @@ public final class ActionExecutor {
         }
     }
 
+    int scaffoldBudget(@Nullable PlanStepDto step) {
+        int reserved = step != null && "place_block".equals(step.type()) ? 1 : 0;
+        return Math.max(0, remainingPlaceBudgetSupplier.getAsInt() - reserved);
+    }
+
     boolean allowPlaceForStep(@Nullable PlanStepDto step) {
         return step != null && Boolean.TRUE.equals(step.allowPlace())
-            && remainingPlaceBudgetSupplier.getAsInt() > 0;
+            && scaffoldBudget(step) > 0;
     }
 
     void wirePathFollower(@Nullable PlanStepDto step, boolean allowClear, boolean allowPlace) {
@@ -1223,7 +1238,7 @@ public final class ActionExecutor {
             remainingBreakBudgetSupplier,
             () -> { if (journal != null && jobId != null) journal.recordBreakUsed(jobId, 1); },
             effPlace,
-            remainingPlaceBudgetSupplier,
+            () -> scaffoldBudget(step),
             () -> { if (journal != null && jobId != null) journal.recordPlaceUsed(jobId, 1); },
             isStoppedSupplier
         );
@@ -1442,6 +1457,9 @@ public final class ActionExecutor {
             drainPathFollowerCounters();
             if (fs == PathFollower.FollowStatus.BLOCKED) {
                 String reason = pathFollower.getLastReason();
+                if (pathFollower.hasUnconfirmedScaffold()) {
+                    return finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, reason));
+                }
                 // Retrying the same occluded stand search can spend the full ray allowance every tick.
                 // Use the normal bounded relocation retry and keep the precise exhaustion reason.
                 pathFollower.resetWithAbort(level, companion);
