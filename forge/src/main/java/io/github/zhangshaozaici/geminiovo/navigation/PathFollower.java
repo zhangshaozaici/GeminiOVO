@@ -110,7 +110,7 @@ public final class PathFollower {
         if (result.status() == WorldInteractions.Status.IN_PROGRESS) {
             return ClearOutcomeKind.CONTINUE_IN_PROGRESS;
         }
-        if (result.ok()) {
+        if (result.status() == WorldInteractions.Status.COMPLETED_ACTION) {
             return moreBlocksRemainAtWaypoint
                 ? ClearOutcomeKind.COMPLETED_MORE_BLOCKS
                 : ClearOutcomeKind.COMPLETED_WAYPOINT_CLEAR;
@@ -189,7 +189,7 @@ public final class PathFollower {
     private int activeClearAimTicks = 0;
     private int activeDoorAimTicks = 0;
     @Nullable private BlockPosDto activePlacePos = null;
-    private boolean unconfirmedScaffold;
+    private boolean unconfirmedTraversal;
     private int activePlaceWaitTicks = 0;
     private List<BlockPosDto> waypoints = List.of();
     private List<WaypointAction> actions = List.of();
@@ -553,7 +553,7 @@ public final class PathFollower {
     }
 
     private void resetRouteState() {
-        unconfirmedScaffold = false;
+        unconfirmedTraversal = false;
         goalTarget = null;
         goalMode = GoalMode.MOVE_TO;
         interactionKind = null;
@@ -1487,6 +1487,7 @@ public final class PathFollower {
             }
             case BLOCKED -> {
                 abortClearIfActive(companion);
+                unconfirmedTraversal = WorldInteractions.classifyActionEffect(res).worldWriteIssued();
                 lastReason = res != null ? res.detail() : "Clear action failed";
                 companion.releaseAutonomousMovement();
                 yield FollowStatus.BLOCKED;
@@ -1494,8 +1495,8 @@ public final class PathFollower {
         };
     }
 
-    public boolean hasUnconfirmedScaffold() {
-        return unconfirmedScaffold;
+    public boolean hasUnconfirmedTraversal() {
+        return unconfirmedTraversal;
     }
 
     private FollowStatus placeSupport(ServerLevel level, CompanionPlayer companion, BlockPosDto wp, BlockRequest request) {
@@ -1513,7 +1514,7 @@ public final class PathFollower {
         } else {
             lastReason = result.detail();
             if (!effect.worldWriteIssued() && result.status() == WorldInteractions.Status.FAILED) return FollowStatus.MOVING;
-            unconfirmedScaffold = effect.worldWriteIssued();
+            unconfirmedTraversal = effect.worldWriteIssued();
         }
         activePlacePos = null;
         activePlaceWaitTicks = 0;
@@ -2335,7 +2336,8 @@ public final class PathFollower {
 
         Direction face = liveDoorLook.face();
         WorldInteractions.ActionResult res = output.perform(companion, new BlockRequest(Change.DOOR, doorDto, face, 0));
-        if (!res.ok()) {
+        if (res.status() != WorldInteractions.Status.COMPLETED_ACTION) {
+            unconfirmedTraversal = WorldInteractions.classifyActionEffect(res).worldWriteIssued();
             lastReason = res.detail();
             companion.releaseAutonomousMovement();
             return FollowStatus.BLOCKED;

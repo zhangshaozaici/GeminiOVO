@@ -756,10 +756,6 @@ async function drive() {
     const { verifyMixed } = await import("./verify-mixed.mjs");
     origin = await verifyMixed({ call, check, child });
   }
-  if (mode === "all" || mode === "reroute") {
-    const { verifyReroute } = await import("./verify-reroute.mjs");
-    origin = await verifyReroute({ call, check, child });
-  }
   let supportAfterRestart;
   if (mode === "all" || mode === "routecost") {
     const { verifyRouteCost } = await import("./verify-routecost.mjs");
@@ -849,7 +845,13 @@ async function drive() {
     supportAfterRestart = supports[0];
     origin = (await call("companion_status")).position;
   }
-  if (mode === "all" || mode === "stop" || mode === "memory") {
+  let checkRouteAfterRestart;
+  if (mode === "all" || mode === "reroute") {
+    const { verifyReroute } = await import("./verify-reroute.mjs");
+    checkRouteAfterRestart = await verifyReroute({ call, check, child });
+    origin = (await call("companion_status")).position;
+  }
+  if (mode === "all" || mode === "stop" || mode === "memory" || mode === "reroute") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });
     await call("stop");
     const state = await call("companion_status");
@@ -872,6 +874,7 @@ async function drive() {
     check(instance !== endpoint.instance_id && world === endpoint.world_id, "same saved world in a new server process");
     await call("companion_join");
     check((await nextPlan("after-restart")).status === "completed", "fresh work runs after restart without resume");
+    if (checkRouteAfterRestart) await checkRouteAfterRestart();
     if (supportAfterRestart) {
       const { spatial } = await call("observe", { scope: "spatial", job_id: supportAfterRestart.job_id });
       check(spatial.entries.length === 1 && spatial.entries[0].op_id === supportAfterRestart.op_id &&

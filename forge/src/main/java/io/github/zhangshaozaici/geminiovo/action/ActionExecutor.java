@@ -1501,7 +1501,7 @@ public final class ActionExecutor {
             drainPathFollowerCounters();
             if (fs == PathFollower.FollowStatus.BLOCKED) {
                 String reason = pathFollower.getLastReason();
-                if (pathFollower.hasUnconfirmedScaffold()) {
+                if (pathFollower.hasUnconfirmedTraversal()) {
                     return finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, reason));
                 }
                 // A replacement search already ran at the current position. Keep the failed dependency.

@@ -8,8 +8,7 @@ export async function verifyReroute({ call, check, child }) {
   const xyz = p => [p.x, p.y, p.z].join(" ");
   const edit = (...commands) => child.stdin.write(commands.join("\n") + "\n");
   const obstruction = at(5, 1), floor = at(5, -1), gap = at(8, -1), target = at(15, 1);
-  const read = async () => {
-    const cells = [obstruction, floor, gap, target];
+  const read = async (cells = [obstruction, floor, gap, target]) => {
     const { containers } = await call("observe", { scope: "container", block_positions: cells });
     return cells.map((pos, i) => {
       const cell = containers[i];
@@ -43,16 +42,17 @@ export async function verifyReroute({ call, check, child }) {
       budget: { max_steps: 1, max_ticks: 320, break_budget: 2, place_budget: 1 } });
     const query = () => call("plan_query", { job_id });
     await until(async () => (await here()).x > x);
-    return async () => {
+    const finish = async () => {
       await until(async () => ["completed", "failed", "blocked", "stopped"].includes((await query()).status));
       const job = await query();
       if (job.job_id !== job_id) throw Error("Changed job after route update");
       return job;
     };
+    return { query, finish };
   };
 
   const before = await metrics();
-  const finish = await start("missing-floor");
+  const { finish } = await start("missing-floor");
   edit(`setblock ${xyz(floor)} air`);
   const lost = await finish();
   const pos = await here();
@@ -63,7 +63,7 @@ export async function verifyReroute({ call, check, child }) {
     "withdrawn floor blocks clearing before a write and reports the unsafe cell");
   const blocked = await metrics();
 
-  const finishPaved = await start("paved");
+  const { finish: finishPaved } = await start("paved");
   await until(async () => await read() === "air bedrock air glass");
   edit(`setblock ${xyz(gap)} stone`, `setblock ${xyz(at(1, 3, 10))} stone`);
   const paved = await finishPaved();
@@ -78,7 +78,7 @@ export async function verifyReroute({ call, check, child }) {
     { missing: blocked.replans - before.replans, paved: after.replans - blocked.replans });
 
   // The obstruction is outside the walkable prefix, on the final sight line.
-  const finishHidden = await start("hidden");
+  const { finish: finishHidden } = await start("hidden");
   await until(async () => await read() === "air bedrock air glass");
   const planned = await metrics();
   const screen = at(14, 1);
@@ -90,5 +90,52 @@ export async function verifyReroute({ call, check, child }) {
     hidden.block_goals.written === 0 && hidden.detail.includes([screen.x, screen.y, screen.z].join(",")) &&
     planned.estimate?.places === 1 && planned.estimate.breaks === 1 && (await here()).x < gap.x,
     "the planned bridge stays unspent if the interaction face is covered after clearing");
-  return here();
+
+  const bypass = await start("bypass");
+  await until(async () => await read() === "air bedrock air glass");
+  const beforeRevocation = await metrics();
+  edit(`fill ${xyz(at(6, 0, 1))} ${xyz(at(10, 1, 1))} air`);
+  await call("protection", { action: "set_zone", name: "reroute", min: gap, max: gap });
+  const detour = await bypass.finish();
+  await call("protection", { action: "remove_zone", name: "reroute" });
+  check(detour.status === "completed" && (await here()).x > gap.x && await read() === "air bedrock air air" &&
+    await stock() === 1 && detour.receipt.operations.map(op => op.kind).join() === "path_clear,break_block" &&
+    detour.block_goals.remaining_break_budget === 0 && detour.block_goals.remaining_place_budget === 1 &&
+    (await metrics()).replans > beforeRevocation.replans,
+    "a newly protected gap sends the same job through the open side passage without a placement");
+
+  const interrupted = await start("resume");
+  await until(async () => await read() === "air bedrock air glass");
+  const urgent = await call("plan_submit", { request_id: "reroute-urgent", priority: "preempt",
+    steps: [{ id: "pause", type: "wait", ticks: 24 }], budget: { max_steps: 1, max_ticks: 60 } });
+  await until(async () => (await interrupted.query()).status === "queued");
+  const next = at(9, -1);
+  edit(`setblock ${xyz(gap)} stone`, `setblock ${xyz(next)} air`);
+  const resumed = await interrupted.finish();
+  const entries = (await call("observe", { scope: "spatial", job_id: resumed.job_id })).spatial.entries;
+  check((await call("plan_query", { job_id: urgent.job_id })).status === "completed" &&
+    resumed.status === "completed" && await read() === "air bedrock stone air" && await read([next]) === "dirt" &&
+    resumed.receipt.operations.map(op => op.kind).join() === "path_clear,path_scaffold,break_block" &&
+    resumed.receipt.operations.every((op, i) => op.effects === "confirmed" &&
+      entries.some(e => e.op_id === op.op_id && xyz(e.pos) === xyz([obstruction, next, target][i]))) &&
+    await stock() === 0 && resumed.block_goals.remaining_break_budget === 0 &&
+    resumed.block_goals.remaining_place_budget === 0 && (await here()).x > next.x,
+    "preemption retains the first debit and the original job bridges only the new gap");
+
+  const stopped = await start("stop");
+  await until(async () => await read() === "air bedrock air glass");
+  await call("stop");
+  const old = await stopped.finish();
+  const fresh = await call("plan_submit", { request_id: "reroute-fresh", wait_s: 5,
+    steps: [{ id: "turn", type: "look_at", pos: at(0, 1) }] });
+  check(old.status === "stopped" && old.receipt.operations.map(op => op.kind).join() === "path_clear" &&
+    old.block_goals.remaining_break_budget === 1 && old.block_goals.remaining_place_budget === 1 &&
+    fresh.status === "completed" && fresh.job_id !== old.job_id && await read() === "air bedrock air glass" &&
+    await stock() === 1, "stop after clearing permits a new request and cancels the old approach");
+  return async () => {
+    const { spatial } = await call("observe", { scope: "spatial", job_id: old.job_id });
+    check(!(await call("companion_status")).active_job_id && await read() === "air bedrock air glass" &&
+      await stock() === 1 && spatial.entries.length === 1 && spatial.entries[0].op_id === old.receipt.operations[0].op_id,
+      "restart preserves the verified clear and never resumes the interrupted bridge");
+  };
 }

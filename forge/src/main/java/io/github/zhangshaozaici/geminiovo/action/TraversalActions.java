@@ -85,7 +85,7 @@ public final class TraversalActions implements PathFollower.Output {
                     case DOOR -> "open";
                 };
                 owner.recordBlockOp(opKind, purpose, eff, res.detail(), tick, res.change());
-                if (kind == PathFollower.Change.SCAFFOLD && eff.confirmedCount() == 0) {
+                if (eff.confirmedCount() == 0) {
                     unconfirmedTargets.put(key, res);
                 }
             }

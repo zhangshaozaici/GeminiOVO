@@ -1076,6 +1076,9 @@ public final class WorldActionHandler {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Arrived in reach of " + targetPos.key());
             }
             String reason = exec.pathFollower.getLastReason();
+            if (exec.pathFollower.hasUnconfirmedTraversal()) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, reason));
+            }
             if (ActionExecutor.isReachBudgetExhausted(reason) && relocationBudgetWaits++ == 0) {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Waiting for reach budget on " + targetPos.key());
             }
