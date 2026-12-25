@@ -237,13 +237,13 @@ public final class ActionRegistry {
             "break_block", "world", false, false, true, true, true, false,
             ActionRegistry::validateRequirePos,
             UnaryOperator.identity(),
-            "Break an unprotected block at target coordinates using break_budget (supports on_fail='skip' if missing before any write)."
+            "Break an unprotected block using break_budget. ensure=true skips existing air and rechecks at settlement. on_fail='skip' handles a miss before any write."
         ));
         register(m, new ActionSpec(
             "place_block", "world", false, true, true, true, false, true,
             ActionRegistry::validatePlaceBlock,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Place into pos using place_budget. Optional face plus aim {u,v,tolerance?,yaw?,yaw_tolerance?,pitch?,pitch_tolerance?} on support. expect_state is a map of property strings, checked before and after."
+            "Place into pos using place_budget. Optional face plus aim {u,v,tolerance?,yaw?,yaw_tolerance?,pitch?,pitch_tolerance?} on support. expect_state is a map of property strings, checked before and after. ensure=true skips matching item_id block and properties, rechecks at settlement."
         ));
         register(m, new ActionSpec(
             "use_block", "world", false, true, true, true, false, false,
@@ -378,11 +378,11 @@ public final class ActionRegistry {
             Map.of("click_type", "PICKUP"), List.of(),
             Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
         md.put("break_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "aim", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_place"),
+            List.of("face", "aim", "ensure", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_place"),
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
             List.of(), Map.of("id", "bb1", "type", "break_block", "pos", pos)));
         md.put("place_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "aim", "expect_state", "hand", "sneak", "auto_approach", "auto_equip", "allow_place"),
+            List.of("face", "aim", "expect_state", "ensure", "item_id", "hand", "sneak", "auto_approach", "auto_equip", "allow_place"),
             Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false),
             List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand")));
         md.put("use_block", new ActionMetadata(List.of("pos"),

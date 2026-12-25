@@ -966,7 +966,9 @@ object PlanEngine {
         val spec = ActionRegistry.get(resolvedStep.type)
         var nextBreakUsed = state.breakBudgetUsed
         var nextPlaceUsed = state.placeBudgetUsed
-        if (spec?.requiresBreakBudget() == true) {
+        // A goal may already hold even with zero budget. Only the executor sees the live cell,
+        // and it checks the remaining budget before moving or issuing a write.
+        if (spec?.requiresBreakBudget() == true && !resolvedStep.ensureBlock()) {
             val planRemaining = state.budget.breakBudget - state.breakBudgetUsed
             // Only cap by input.remainingBreakBudget when ActionControl binds an activeJobId.
             val remaining = if (input.activeJobId != null) minOf(planRemaining, input.remainingBreakBudget) else planRemaining
@@ -983,7 +985,7 @@ object PlanEngine {
             }
             nextBreakUsed += 1
         }
-        if (spec?.requiresPlaceBudget() == true) {
+        if (spec?.requiresPlaceBudget() == true && !resolvedStep.ensureBlock()) {
             val planRemaining = activeState.budget.placeBudget - activeState.placeBudgetUsed
             // Only cap by input.remainingPlaceBudget when ActionControl binds an activeJobId.
             val remaining = if (input.activeJobId != null) minOf(planRemaining, input.remainingPlaceBudget) else planRemaining

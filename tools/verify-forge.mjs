@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "scaffold"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
   throw Error("Observer opens Minecraft and may capture the mouse. Run only on an available desktop with --open-game-window.");
@@ -248,6 +248,14 @@ async function drive() {
     console.log("Placement status", query.status, "displacement", now.position.x - start.x);
     check(query.status === "failed" && /occupied/.test(query.detail) && now.position.x === start.x &&
       now.position.z === start.z && await ground(), "occupied placement fails before movement and preserves block");
+  }
+  if (mode === "all" || mode === "positions") {
+    const { verifyPositions } = await import("./verify-positions.mjs");
+    await verifyPositions({ call, check, command: line => child.stdin.write(line + "\n") });
+  }
+  if (mode === "all" || mode === "goals") {
+    const { verifyGoals } = await import("./verify-goals.mjs");
+    await verifyGoals({ call, check, command: line => child.stdin.write(line + "\n") });
   }
   if (mode === "all" || mode === "batch") {
     const start = (await call("companion_status")).position;

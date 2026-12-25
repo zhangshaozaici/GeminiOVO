@@ -259,6 +259,11 @@ public final class ReceiptModels {
             );
         }
 
+        public boolean ensureBlock() {
+            return Boolean.TRUE.equals(rawExtras.get("ensure"))
+                && ("place_block".equals(type) || "break_block".equals(type));
+        }
+
         public PlanStepDto {
             thenSteps = thenSteps == null ? List.of() : List.copyOf(thenSteps);
             elseSteps = elseSteps == null ? List.of() : List.copyOf(elseSteps);

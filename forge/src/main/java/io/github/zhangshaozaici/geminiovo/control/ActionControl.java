@@ -288,6 +288,8 @@ public final class ActionControl {
     public void invalidateRecipes() { objectives.invalidate(); }
 
     public static final class JobEntry {
+        private final BlockGoals goals = new BlockGoals();
+        @Nullable private BlockGoals.Report blockGoals;
         private ObjectiveController.Memory objectiveMemory;
         public final String jobId;
         public final String requestId;
@@ -405,7 +407,8 @@ public final class ActionControl {
         @Nullable HarvestLoopPlanner.HarvestSummary harvestSummary,
         @Nullable String stepId,
         long capturedAtTick,
-        long receiptVersion
+        long receiptVersion,
+        @Nullable BlockGoals.Report blockGoals
     ) {
         public JobQuerySnapshot(
             String jobId,
@@ -428,7 +431,7 @@ public final class ActionControl {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
                 completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, harvestSummary, stepId,
-                -1L, 0L
+                -1L, 0L, null
             );
         }
 
@@ -450,7 +453,7 @@ public final class ActionControl {
         ) {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
-                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null
             );
         }
 
@@ -473,7 +476,7 @@ public final class ActionControl {
                 queueStatus == null ? null : queueStatus.queuedReason(),
                 queueStatus == null ? List.of() : queueStatus.blockingOps(),
                 queueStatus == null ? null : queueStatus.nextAction(),
-                null, null, -1L, 0L
+                null, null, -1L, 0L, null
             );
         }
     }
@@ -707,11 +710,15 @@ public final class ActionControl {
     @Nullable private String lastExecOpId = null;
     private long lastExecStatusTick = Long.MIN_VALUE;
 
-    private void setLastExecOutcome(ActionExecutor.TickOutcome outcome, long currentTick) {
+    private void setLastExecOutcome(JobEntry entry, ActionExecutor.TickOutcome outcome, long currentTick) {
         this.lastExecStatus = outcome.status();
         this.lastExecDetail = outcome.detail();
         this.lastExecOpId = outcome.opId();
         this.lastExecStatusTick = currentTick;
+        int index = entry.state.getStepIndex();
+        if (lastExecOpId != null && index < entry.state.getSteps().size() && entry.state.getSteps().get(index).ensureBlock()) {
+            entry.goals.record(index, findReceiptOp(journal.buildJobReceipt(entry.jobId), lastExecOpId));
+        }
     }
 
     private void clearLastExecStatus() {
@@ -1016,7 +1023,8 @@ public final class ActionControl {
             entry.state.getStepIndex() >= 0 && entry.state.getStepIndex() < entry.state.getSteps().size()
                 ? entry.state.getSteps().get(entry.state.getStepIndex()).id() : null,
             lastServerTick,
-            receiptVersion
+            receiptVersion,
+            entry.blockGoals
         );
         publishedJobSnapshots.put(entry.jobId, snap);
         if (snap.receipt().pendingUnknownCount() > 0) {
@@ -1031,6 +1039,16 @@ public final class ActionControl {
     }
 
     private void syncDedup(JobEntry entry) {
+        // Out-of-band cancellation can interrupt the gap between the native call and
+        // the next planning tick. Retain confirmed operations but make no live-state
+        // claims after the world has gone away or the owner has stopped the job.
+        if (entry.blockGoals == null && (entry.state.getStatus() == JobStatus.STOPPED
+            || entry.state.getStatus() == JobStatus.INVALIDATED)) {
+            var budget = entry.state.getBudget();
+            entry.blockGoals = entry.goals.review(entry.state.getSteps(), null, accessPolicy,
+                Math.max(0, budget.breakBudget() - journal.getBreakBudgetUsed(entry.jobId) - entry.pathClearBlocksUsed),
+                Math.max(0, budget.placeBudget() - journal.getPlaceBudgetUsed(entry.jobId)));
+        }
         dedupIndex.updateStatus(entry.requestId, entry.state.getPlanRev(), entry.state.getStatus());
         publishJobSnapshot(entry);
     }
@@ -1301,6 +1319,11 @@ public final class ActionControl {
 
     public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion,
                                         boolean currentContext) {
+        return submitPrepared(plan, companionPresent, companion, currentContext, false);
+    }
+
+    public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion,
+                                        boolean currentContext, boolean hasPositionBatch) {
         synchronized (this) {
             String requestId = plan.requestId, payloadHash = plan.signature, normPriority = plan.priority;
             Objective objective = plan.objective;
@@ -1330,6 +1353,10 @@ public final class ActionControl {
                 return new SubmitOutcome(false, "WORLD_NOT_READY",
                     "Companion must be present and alive",
                     null, requestId, false, 0, null);
+            }
+            if (hasPositionBatch && companion != null) {
+                String invalid = validatePositionBatch(plan.steps, companion.serverLevel());
+                if (invalid != null) return new SubmitOutcome(false, "INVALID_PARAMS", invalid, null, requestId, false, 0, null);
             }
             if (!dedupIndex.canAcceptNew(requestId)) {
                 return new SubmitOutcome(false, "DEDUP_CAPACITY_EXCEEDED",
@@ -1377,6 +1404,28 @@ public final class ActionControl {
             return new SubmitOutcome(true, null, outcomeMessage,
                 jobId, requestId, false, initial.getPlanRev(), initial.getStatus(), entry.queueStatusSummary());
         }
+    }
+
+    /** After duplicate lookup, before admission. The executor still checks the live target before each input. */
+    @Nullable
+    public String validatePositionBatch(List<PlanStepDto> steps, ServerLevel level) {
+        for (PlanStepDto step : steps) {
+            BlockPosDto target = step.targetPos();
+            if (target == null || !ActionRegistry.requiresPosition(step.type())) continue;
+            var pos = target.toBlockPos();
+            if (!level.isInWorldBounds(pos) || !level.getWorldBorder().isWithinBounds(pos)
+                || step.dimensionId() != null && !AccessPolicy.dimensionIdOf(level).equals(step.dimensionId())) {
+                return "Step " + step.id() + " outside current world bounds at " + target.key();
+            }
+            // A zone restricts direct modifications, not walking, looking, or ordinary container use.
+            boolean modifying = "place_block".equals(step.type()) || "break_block".equals(step.type());
+            boolean interacting = modifying || "open_container".equals(step.type()) || "use_block".equals(step.type());
+            if (modifying && accessPolicy.isBlockProtectedForModify(level, target)
+                || interacting && accessPolicy.checkContainerAccess(level, target) == AccessPolicy.ContainerAccess.PRIVATE_DENIED) {
+                return "Step " + step.id() + " denied by protection at " + target.key();
+            }
+        }
+        return null;
     }
 
     private void activateJob(String jobId, @Nullable CompanionPlayer clearCompanion) {
@@ -1820,7 +1869,7 @@ public final class ActionControl {
                     : executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
                 entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
                 captureHarvestSummaryIfActive(entry);
-                setLastExecOutcome(out, currentTick);
+                setLastExecOutcome(entry, out, currentTick);
             }
 
             final int maxChainIterations = 16;
@@ -1848,8 +1897,7 @@ public final class ActionControl {
                     ? curState.getSteps().get(curState.getStepIndex()) : null;
                 if (currentPlanStep != null
                     && lastExecStatusTick == currentTick
-                    && shouldStopSameTickChain(
-                        currentPlanStep.type(), lastExecStatus, executor.shouldDeferWorldWrite(currentTick))) {
+                    && shouldStopSameTickChain(currentPlanStep, currentTick)) {
                     writeCompletedThisTick = true;
                 }
                 boolean containerAccessAllowed = curState.getStepStarted()
@@ -1941,6 +1989,11 @@ public final class ActionControl {
                 );
 
                 PlanTickOutput output = PlanEngine.tick(curState, input);
+                if (output.getState().getStatus().isSettled()) {
+                    entry.blockGoals = entry.goals.review(output.getState().getSteps(),
+                        worldId.equals(curState.getWorldId()) ? level : null, accessPolicy, remBreak, remPlace);
+                    if (entry.blockGoals != null) output = output.reviewBlockGoals(entry.blockGoals.problem());
+                }
                 entry.state = output.getState();
                 syncDedup(entry);
                 PlanDecision decision = output.getDecision();
@@ -1952,15 +2005,16 @@ public final class ActionControl {
                 if (decision instanceof PlanDecision.IssueAction issue) {
                     if ((companion != null || driverMode) && !cancelling) {
                         PlanStepDto nextStep = issue.getStep();
+                        if (nextStep.ensureBlock()) entry.goals.begin(issue.getStepIndex(), nextStep);
                         executor.startStep(entry.jobId, entry.state.getPlanRev(), nextStep, level, companion, currentTick);
                         ActionExecutor.TickOutcome firstTick = driverMode
                             ? stepDriverForTest.tick(entry.jobId, entry.state.getPlanRev(), nextStep, currentTick)
                             : executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
                         entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
                         captureHarvestSummaryIfActive(entry);
-                        setLastExecOutcome(firstTick, currentTick);
+                        setLastExecOutcome(entry, firstTick, currentTick);
                         publishJobSnapshot(entry);
-                        if (shouldStopSameTickChain(nextStep.type(), lastExecStatus, executor.shouldDeferWorldWrite(currentTick))) {
+                        if (shouldStopSameTickChain(nextStep, currentTick)) {
                             writeCompletedThisTick = true;
                             break;
                         }
@@ -2042,6 +2096,14 @@ public final class ActionControl {
         if (notifyPersist) {
             notifyStateChanged();
         }
+    }
+
+    private boolean shouldStopSameTickChain(PlanStepDto step, long tick) {
+        boolean deferred = executor.shouldDeferWorldWrite(tick);
+        if (step.ensureBlock() && lastExecStatus == StepExecutionStatus.SUCCEEDED && lastExecOpId == null) {
+            return deferred;
+        }
+        return shouldStopSameTickChain(step.type(), lastExecStatus, deferred);
     }
 
     public static boolean shouldStopSameTickChain(
@@ -2721,6 +2783,9 @@ public final class ActionControl {
     ) {
         String stepId = completedStep.id();
         if (stepId == null || stepId.isBlank() || stepId.startsWith("__")) return;
+        // A matching cell has no operation. Even an empty output with just a step id
+        // would change the loop fingerprint on the first pass.
+        if (completedStep.ensureBlock() && (confirmedOpId == null || confirmedOpId.isBlank())) return;
         Map<String, String> out = new LinkedHashMap<>();
         out.put("job_id", entry.jobId);
         out.put("world_id", worldId);

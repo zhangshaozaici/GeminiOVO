@@ -13,6 +13,7 @@ import io.github.zhangshaozaici.geminiovo.companion.CompanionConnection;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionSkinCodec;
 import io.github.zhangshaozaici.geminiovo.control.ActionControl;
+import io.github.zhangshaozaici.geminiovo.control.BlockGoals;
 import io.github.zhangshaozaici.geminiovo.control.SelfRescueController;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
@@ -1099,7 +1100,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private static Map<String, Object> stepProperties(List<String> stepTypes, Map<String, Object> integer) {
         Map<String, Object> props = new LinkedHashMap<>(Map.of(
-                "for_each_pos", Map.of("description", "Ordered [{x,y,z},...] or {start:{x,y,z}, stride:{x,y,z}, count:N}"),
+                "for_each_pos", Map.of("description", "One of [{x,y,z},...], {start:{x,y,z},stride:{x,y,z},count:N}, "
+                    + "or {origin:{x,y,z}, ...} with exactly one of offsets:[[dx,dy,dz],...] in given order, "
+                    + "size:[nx,ny,nz] positive integers, layers:[[\"#.#\",\".##\"],...] equal rectangles (# act, . skip). "
+                    + "Integers only. Boxes and masks advance +X, then +Z, then +Y. Each selected cell runs the full body."),
                 "body_steps", Map.of("type", "array", "items", Map.of("type", "object")),
                 "type", Map.of("type", "string", "enum", stepTypes),
                 "id", Map.of("type", "string"),
@@ -1111,6 +1115,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "use_item duration or use_block repeat window (one verified click per 4 ticks, stop on hand/target/menu change)"),
                 "on_fail", Map.of("type", "string", "enum", ActionRegistry.VALID_ON_FAIL)
             ));
+        props.put("ensure", Map.of("type", "boolean", "description",
+            "Optional final goal. place_block requires item_id and matches its block plus expect_state, break_block requires air. Skip matches and recheck at settlement. Omit for strict input."));
         props.put("empty_hand", Map.of("type", "boolean", "description",
             "use_block only. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
         props.put("condition", Map.of("type", "string", "description",
@@ -1135,7 +1141,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
             toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, block_pos exact or radius box, item_filter before/after, source, job_id, limit <=64. Check stale, unreadable and truncated.",
                 observeProps, List.of("scope")),
-            toolDef("plan_submit", "Batch authorized steps with request_id and budgets. wait_s=15, after and compact=true return events, cursor and brief_state.job without repeated inventory. For rows use for_each_pos. Check status and delivery. Never replay on timeout.",
+            toolDef("plan_submit", "Batch authorized steps with request_id and budgets. wait_s=15, after and compact=true return events, cursor and brief_state.job without repeated inventory. Use for_each_pos for rows, offsets, boxes or masks. Check status and delivery. Never replay on timeout.",
                 Map.of(
                     "request_id", Map.of("type", "string"),
                     "goal", Map.of("type", "string"),
@@ -2343,7 +2349,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return id;
     }
 
-    private record Submission(ActionControl.PreparedPlan plan, long epoch, String dimension, String owner, String sceneId) {}
+    private record Submission(ActionControl.PreparedPlan plan, long epoch, String dimension, String owner, String sceneId,
+                              boolean hasPositionBatch) {}
 
     private Map<String, Object> prepareAndSubmit(JsonObject args) {
         long epoch = actionControl.submissionEpoch();
@@ -2352,14 +2359,24 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Submission submission;
         try {
             Objective objective = parseObjective(args, dimension);
-            var steps = parseSteps(args.has("steps") && args.get("steps").isJsonArray() ? args.getAsJsonArray("steps") : null);
+            var input = args.has("steps") && args.get("steps").isJsonArray() ? args.getAsJsonArray("steps") : null;
+            var steps = parseSteps(input);
+            boolean batched = PositionBatch.present(input);
+            if (batched && args.has("budget") && !args.get("budget").isJsonObject()) {
+                throw new IllegalArgumentException("Expected a budget object");
+            }
             var budget = parseBudget(args.has("budget") && args.get("budget").isJsonObject() ? args.getAsJsonObject("budget") : null);
+            if (batched) {
+                String invalid = budget.validateForComposite(true);
+                if (invalid != null) throw new IllegalArgumentException(invalid);
+                if (budget.maxLoops() < 0) throw new IllegalArgumentException("Expected max_loops >= 0");
+            }
             var plan = ActionControl.preparePlan(worldId, optString(args, "request_id"), optString(args, "goal"),
                 budget, steps, optString(args, "priority"), objective);
             String scene = optString(args, "scene_id");
             if (args.has("scene_id") && (scene == null || scene.isBlank() || !args.getAsJsonPrimitive("scene_id").isString()))
                 throw new IllegalArgumentException("scene_id must be a non-empty string");
-            submission = new Submission(plan, epoch, dimension, owner, scene);
+            submission = new Submission(plan, epoch, dimension, owner, scene, batched);
         } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException invalid) {
             return error("INVALID_PARAMS", invalid.getMessage());
         }
@@ -2380,7 +2397,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         boolean current = submission.sceneId() == null || (canChooseGoal(companion)
             && idleScene.current(submission.sceneId(), ownerRegistry.getOwnerUuid(), submission.epoch(),
                 IdleScene.inspect(companion, findBoundOwner(), actionControl.inventorySnapshot(companion))));
-        ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.plan(), companionLifecycle.isAlive(), companion, current);
+        ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.plan(), companionLifecycle.isAlive(),
+            companion, current, submission.hasPositionBatch());
         if (!res.ok()) {
             return error(res.errorCode(), res.message());
         }
@@ -2464,6 +2482,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("receipt_version", snap.receiptVersion());
         out.put("receipt", receiptToMap(snap.receipt()));
         addTaskProgress(out, snap);
+        if (snap.blockGoals() != null) out.put("block_goals", blockGoalFields(snap.blockGoals(), true));
         out.put("decision_trace", decisionTraceToMap(snap.decisionTrace()));
         out.put("metrics", Map.of(
             "model_wakeups", snap.metrics().modelWakeups(),
@@ -2577,11 +2596,45 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("receipt_version", receiptVersion);
         out.put("progress", Map.of("confirmed", confirmed, "total", ops.size()));
         addTaskProgress(out, snap);
+        if (snap.blockGoals() != null) out.put("block_goals", blockGoalFields(snap.blockGoals(), false));
         out.put("unresolved_count", unresolved.size());
         out.put("blocking_ops", blockingOps);
         out.put("more_blocking", unresolved.size() > MAX_SUMMARY_BLOCKING_OPS);
         out.put("recent_op", recentOp);
         out.put("next_action", deriveSummaryNextAction(snap, !unresolved.isEmpty()));
+        return out;
+    }
+
+    private static Map<String, Object> blockGoalFields(BlockGoals.Report report, boolean full) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("total", report.targets().size());
+        out.put("satisfied", report.satisfied());
+        out.put("written", report.written());
+        out.put("conflicts", report.conflicts());
+        out.put("unknown", report.unknown());
+        out.put("unattempted", report.unattempted());
+        out.put("remaining_break_budget", report.remainingBreak());
+        out.put("remaining_place_budget", report.remainingPlace());
+        var targets = new ArrayList<Map<String, Object>>();
+        for (var target : report.targets()) {
+            if (!full && "satisfied".equals(target.status())) continue;
+            if (!full && targets.size() == MAX_SUMMARY_BLOCKING_OPS) {
+                out.put("more_differences", true);
+                break;
+            }
+            Map<String, Object> value = new LinkedHashMap<>();
+            value.put("step_id", target.stepId());
+            if (target.pos() != null) value.put("pos", posToMap(target.pos()));
+            value.put("expected_item", target.expectedItem());
+            if (!target.expectedState().isEmpty()) value.put("expect_state", target.expectedState());
+            value.put("status", target.status());
+            value.put("written", target.written());
+            if (target.opId() != null) value.put("op_id", target.opId());
+            if (target.actualBlock() != null) value.put("actual_block", target.actualBlock());
+            if (!target.actualState().isEmpty()) value.put("actual_state", target.actualState());
+            targets.add(value);
+        }
+        if (!targets.isEmpty()) out.put(full ? "targets" : "differences", targets);
         return out;
     }
 
@@ -2689,6 +2742,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
         CompanionPlayer companion = companionLifecycle.getCompanion();
         ServerLevel compLevel = companion != null ? companion.serverLevel() : server.overworld();
+        if (PositionBatch.present(args.getAsJsonArray("tail_steps"))) {
+            String invalid = actionControl.validatePositionBatch(tail, compLevel);
+            if (invalid != null) return error("INVALID_PARAMS", invalid);
+        }
         ActionControl.ModifyOutcome res = actionControl.modifyPlan(jobId, expectedRev, tail, compLevel, companion);
         if (!res.ok()) {
             return error(res.errorCode(), res.message());
@@ -3245,11 +3302,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     static PlanBudgetDto parseBudget(@Nullable JsonObject obj) {
         PlanBudgetDto def = PlanBudgetDto.defaults();
         if (obj == null) return def;
-        int maxSteps = obj.has("max_steps") ? obj.get("max_steps").getAsInt() : def.maxSteps();
-        int maxTicks = obj.has("max_ticks") ? obj.get("max_ticks").getAsInt() : def.maxTicks();
-        int maxLoops = obj.has("max_loops") ? obj.get("max_loops").getAsInt() : def.maxLoops();
-        int breakBudget = obj.has("break_budget") ? obj.get("break_budget").getAsInt() : def.breakBudget();
-        int placeBudget = obj.has("place_budget") ? obj.get("place_budget").getAsInt() : def.placeBudget();
+        int maxSteps = obj.has("max_steps") ? PositionBatch.integer(obj, "max_steps") : def.maxSteps();
+        int maxTicks = obj.has("max_ticks") ? PositionBatch.integer(obj, "max_ticks") : def.maxTicks();
+        int maxLoops = obj.has("max_loops") ? PositionBatch.integer(obj, "max_loops") : def.maxLoops();
+        int breakBudget = obj.has("break_budget") ? PositionBatch.integer(obj, "break_budget") : def.breakBudget();
+        int placeBudget = obj.has("place_budget") ? PositionBatch.integer(obj, "place_budget") : def.placeBudget();
         return new PlanBudgetDto(maxSteps, maxTicks, maxLoops, breakBudget, placeBudget);
     }
 
@@ -3342,6 +3399,19 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Boolean allowPlace = optBoolPair(o, "allow_place", "allowPlace");
             Map<String, Object> rawExtras = new LinkedHashMap<>();
             BlockAim.parse(o, type, face, rawExtras);
+            if (o.has("ensure")) {
+                JsonElement ensure = o.get("ensure");
+                if (!ensure.isJsonPrimitive() || !ensure.getAsJsonPrimitive().isBoolean()
+                    || !("place_block".equals(type) || "break_block".equals(type))) {
+                    throw new IllegalArgumentException("ensure requires a boolean on place_block or break_block");
+                }
+                if (ensure.getAsBoolean()) {
+                    if ("place_block".equals(type) && (itemId == null || !itemId.matches("[a-z0-9_.-]+:[a-z0-9_./-]+"))) {
+                        throw new IllegalArgumentException("ensure on place_block requires an exact item_id");
+                    }
+                    rawExtras.put("ensure", true);
+                }
+            }
             String slot = optString(o, "slot");
             if (slot != null && !slot.isBlank()) {
                 rawExtras.put("slot", slot.trim().toLowerCase(Locale.ROOT));
