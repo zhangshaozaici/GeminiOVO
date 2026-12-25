@@ -399,6 +399,8 @@ public final class ActionExecutor {
         int remainingBreakBudget,
         long currentTick
     ) {
+        if (!canClearForStep(stepState.activeStep, pos)) return false;
+        remainingBreakBudget = Math.min(remainingBreakBudget, clearingBudget(stepState.activeStep));
         if (survivalHandler.hasActiveHeldUse()) {
             survivalHandler.clearHeldUse(companion);
         }
@@ -1005,7 +1007,7 @@ public final class ActionExecutor {
             this.explicitToolSlot = -1;
             this.pathFollower.resetWithAbort(level, companion);
         }
-        wirePathFollower(step, false, false);
+        wirePathFollower(null); // Grant step-specific write authority only once movement is requested.
         if (hint != null) {
             Direction stepFace = (step != null && step.face() != null && !step.face().isBlank())
                 ? parseStrictFace(step.face())
@@ -1228,16 +1230,26 @@ public final class ActionExecutor {
             && scaffoldBudget(step) > 0;
     }
 
-    void wirePathFollower(@Nullable PlanStepDto step, boolean allowClear, boolean allowPlace) {
-        boolean effClear = allowClear && remainingBreakBudgetSupplier.getAsInt() > 0;
-        boolean effPlace = allowPlace && allowPlaceForStep(step);
+    int clearingBudget(@Nullable PlanStepDto step) {
+        if (step == null || !Boolean.TRUE.equals(step.allowClear())) return 0;
+        int reserved = "break_block".equals(step.type()) || "harvest_blocks".equals(step.type()) ? 1 : 0;
+        return Math.max(0, remainingBreakBudgetSupplier.getAsInt() - reserved);
+    }
+
+    boolean canClearForStep(@Nullable PlanStepDto step, BlockPosDto pos) {
+        if (clearingBudget(step) <= 0 || pathFollower.reservedForInteraction(pos)) return false;
+        return "move_to".equals(step.type()) || "harvest_blocks".equals(step.type())
+            || !PathSearch.reservedForInteraction(step.targetPos(), pos.x(), pos.y(), pos.z());
+    }
+
+    void wirePathFollower(@Nullable PlanStepDto step) {
         final String jobId = stepState.activeJobId;
         pathFollower.setWriteContext(
             accessPolicy,
-            effClear,
-            remainingBreakBudgetSupplier,
+            clearingBudget(step) > 0,
+            () -> clearingBudget(step),
             () -> { if (journal != null && jobId != null) journal.recordBreakUsed(jobId, 1); },
-            effPlace,
+            allowPlaceForStep(step),
             () -> scaffoldBudget(step),
             () -> { if (journal != null && jobId != null) journal.recordPlaceUsed(jobId, 1); },
             isStoppedSupplier
@@ -1450,7 +1462,7 @@ public final class ActionExecutor {
                 && (!shouldAutoApproach(step) || "transfer_item".equals(step.type()))) {
                 return finishStep(companion, new TickOutcome(StepExecutionStatus.PATH_BLOCKED, candidate.failureReason()));
             }
-            wirePathFollower(step, false, allowPlaceForStep(step));
+            wirePathFollower(step);
             PathFollower.FollowStatus fs = pathFollower.startOrContinueInteraction(
                 level, companion, targetPos, kind, face, null, effectiveFluid, true, accessPolicy, aim
             );
@@ -1538,7 +1550,7 @@ public final class ActionExecutor {
         double range,
         String label
     ) {
-        wirePathFollower(step, false, allowPlaceForStep(step));
+        wirePathFollower(step);
         PathFollower.FollowStatus fs = pathFollower.startOrContinue(
             level, companion, targetPos, range, true, accessPolicy
         );

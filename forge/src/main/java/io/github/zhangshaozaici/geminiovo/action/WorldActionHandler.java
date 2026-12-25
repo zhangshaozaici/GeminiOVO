@@ -1059,10 +1059,10 @@ public final class WorldActionHandler {
                     if (bonusTargets.size() >= 8) break;
                 }
             }
-            exec.wirePathFollower(step, false, exec.allowPlaceForStep(step));
+            exec.wirePathFollower(step);
             PathFollower.FollowStatus fs = exec.pathFollower.startOrContinueInteraction(
                 level, companion, targetPos, TargetReachPolicy.ActionKind.BREAK, null, null,
-                false, exec.accessPolicy, false, 0, bonusTargets
+                false, exec.accessPolicy, exec.pathFollower.isAllowClear(), exec.clearingBudget(step), bonusTargets
             );
             exec.drainPathFollowerCounters();
             if (fs == PathFollower.FollowStatus.MOVING && !ActionExecutor.isReachBudgetExhausted(exec.pathFollower.getLastReason())) {
