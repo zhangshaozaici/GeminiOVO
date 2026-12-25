@@ -907,8 +907,7 @@ public final class ActionExecutor {
             this.sharedTickBudget.tryConsumeRecompute();
             TerrainSnapshot snap = TerrainSnapshot.capture(level, originPos, target, 6, accessPolicy);
             double range = nextStep.range() != null ? nextStep.range() : 2.2;
-            double pathRange = range <= 0.75 ? Math.max(0.5, range) : Math.max(0.5, range - 0.25);
-            PathSearch.PathResult pRes = PathSearch.findPath(snap, originPos, target, pathRange, 1500, PathSearch.SearchOptions.DEFAULT);
+            PathSearch.PathResult pRes = PathSearch.findPath(snap, originPos, target, range, 1500, PathSearch.SearchOptions.DEFAULT);
             if (pRes.found() && !pRes.waypoints().isEmpty()) {
                 replacePreparedNextStep(new PreparedStepHint(
                     jobId, planRev, nextStep.id(), type, dimId, target, null, ClipContext.Fluid.NONE,
@@ -1397,16 +1396,17 @@ public final class ActionExecutor {
         boolean selfObstructed = kind == TargetReachPolicy.ActionKind.PLACE
             && isStandingInsideSolidPlaceTarget(level, companion, step, targetPos);
         BlockAim aim = BlockAim.of(step);
-        if (!selfObstructed && TargetReachPolicy.resolveLookHitLive(level, companion, kind, targetPos,
+        boolean supported = PathFollower.hasArrivalSupport(level, companion);
+        if (supported && !selfObstructed && TargetReachPolicy.resolveLookHitLive(level, companion, kind, targetPos,
             supportPos, face, null, effectiveFluid, supportFilter, aim).reachable()) {
             companion.releaseAutonomousMovement();
             approachAimWaitTicks = 0;
             stepState.atomicRelocateAttempts = 0;
             return null;
         }
-        TargetReachPolicy.HitCandidate candidate = selfObstructed
+        TargetReachPolicy.HitCandidate candidate = selfObstructed || !supported
             ? TargetReachPolicy.HitCandidate.unreachable(targetPos, supportPos, face, targetPos,
-                "Companion stands inside placement target " + targetPos.key())
+                selfObstructed ? "Companion stands inside placement target " + targetPos.key() : "No safe footing yet")
             : TargetReachPolicy.resolveLiveWithPreferredFace(
                 level, companion, kind, targetPos, supportPos, face, preferredFace,
                 null, effectiveFluid, budget, supportFilter, aim
@@ -1433,10 +1433,8 @@ public final class ActionExecutor {
             drainPathFollowerCounters();
             if (fs == PathFollower.FollowStatus.BLOCKED) {
                 String reason = pathFollower.getLastReason();
-                if (isReachBudgetExhausted(reason)) {
-                    return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
-                        "Waiting for reach budget on " + targetPos.key());
-                }
+                // Retrying the same occluded stand search can spend the full ray allowance every tick.
+                // Use the normal bounded relocation retry and keep the precise exhaustion reason.
                 pathFollower.resetWithAbort(level, companion);
                 stepState.atomicRelocateAttempts++;
                 if (stepState.atomicRelocateAttempts >= HarvestLoopPlanner.MAX_RELOCATES_PER_TARGET) {

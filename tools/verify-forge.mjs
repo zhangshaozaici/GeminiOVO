@@ -718,7 +718,8 @@ async function drive() {
     check(after.x < x && after.y >= y && (await read("lever", lever))?.properties.powered === "true" &&
       await read("farmland", at(2, 0, -2)) && await read("wheat", at(2, 1, -2)),
       "approach from a partial floor reaches the lever with the crossing intact");
-    origin = after;
+    const { verifyArrival } = await import("./verify-arrival.mjs");
+    origin = await verifyArrival({ call, check, child });
   }
   if (mode === "all" || mode === "stop") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });
