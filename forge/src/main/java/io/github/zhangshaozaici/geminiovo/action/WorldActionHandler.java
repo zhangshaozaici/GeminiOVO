@@ -1061,7 +1061,7 @@ public final class WorldActionHandler {
                     if (bonusTargets.size() >= 8) break;
                 }
             }
-            exec.wirePathFollower(step);
+            exec.wirePathFollower(level, step);
             PathFollower.FollowStatus fs = exec.pathFollower.startOrContinueInteraction(
                 level, companion, targetPos, TargetReachPolicy.ActionKind.BREAK, null, null,
                 false, exec.accessPolicy, exec.pathFollower.isAllowClear(), exec.clearingBudget(step), bonusTargets

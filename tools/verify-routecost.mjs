@@ -104,6 +104,16 @@ export async function verifyRouteCost({ call, check, command }) {
       sample.ops.join() === (expected ? bridge ? "path_scaffold" : "path_clear" : ""),
       "same destination via " + id, { ...sample, used, depth });
   }
+  // Two breaks can clear the passage and the remaining target. An air goal needs no third break.
+  await reset(13, "stone", "diamond_pickaxe");
+  const clear = await run("air-goal", [{ ...walk(8), allow_clear: true },
+    { id: "empty", type: "break_block", pos: p(9), ensure: true },
+    { id: "solid", type: "break_block", pos: p(9, -1), ensure: true }], 2);
+  check(clear.sample.status === "completed" && same(clear.position, p(8)) &&
+    !await block("stone", p(4, 1)) && !await block("stone", p(9, -1)) &&
+    clear.sample.ops.join() === "path_clear,break_block",
+    "an air goal leaves room to clear the passage and the remaining block", clear.sample);
+
   await reset(6, "stone", "diamond_pickaxe");
   const previewed = await run("after-look", [{ id: "look", type: "look_at", pos: p(0, 1, 4) },
     { ...walk(8), allow_clear: true }], 1);

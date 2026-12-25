@@ -172,7 +172,8 @@ public final class ActionExecutor {
         final List<UUID> deliveryEntityUuids = new ArrayList<>();
         final List<String> deliveryBatchOpIds = new ArrayList<>();
         boolean traversalMutatedThisStep = false;
-        List<PlanStepDto> reservedPlacements = List.of();
+        int reservedBreaks = 0;
+        final List<PlanStepDto> reservedPlacements = new ArrayList<>();
         int sleepMaxWaitTicks = 0;
         int atomicRelocateAttempts = 0;
         @Nullable UUID combatTargetUuid = null;
@@ -206,7 +207,8 @@ public final class ActionExecutor {
             this.dropAimWaitTicks = 0;
             this.dropAimTarget = null;
             this.traversalMutatedThisStep = false;
-            this.reservedPlacements = List.of();
+            this.reservedBreaks = 0;
+            this.reservedPlacements.clear();
             resetAllocation();
             this.sleepMaxWaitTicks = 0;
             resetComposite();
@@ -418,6 +420,8 @@ public final class ActionExecutor {
         int remainingBreakBudget,
         long currentTick
     ) {
+        if (stepState.activeStep == null || !Boolean.TRUE.equals(stepState.activeStep.allowClear())) return false;
+        reserveTraversalTargets(level, true, false);
         if (!canClearForStep(stepState.activeStep, pos)) return false;
         remainingBreakBudget = Math.min(remainingBreakBudget, clearingBudget(stepState.activeStep));
         if (survivalHandler.hasActiveHeldUse()) {
@@ -1036,7 +1040,7 @@ public final class ActionExecutor {
             this.explicitToolSlot = -1;
             this.pathFollower.resetWithAbort(level, companion);
         }
-        wirePathFollower(null); // Grant step-specific write authority only once movement is requested.
+        wirePathFollower(level, null); // Grant step-specific write authority only once movement is requested.
         if (hint != null) {
             Direction stepFace = (step != null && step.face() != null && !step.face().isBlank())
                 ? parseStrictFace(step.face())
@@ -1163,13 +1167,6 @@ public final class ActionExecutor {
         if (step == null) {
             return new TickOutcome(StepExecutionStatus.IDLE, "");
         }
-        if (Boolean.TRUE.equals(step.allowPlace())) {
-            // Budget and stock use the same current observations. Each goal is still checked at dispatch.
-            stepState.reservedPlacements = pendingSteps.get().stream()
-                .filter(pending -> ActionRegistry.get(pending.type()).requiresPlaceBudget())
-                .filter(pending -> needsReservation(level, pending))
-                .toList();
-        }
         if (shouldHoldSneakForStep(step) && !companion.isHeldSneak()) {
             companion.setHeldSneak(true);
         }
@@ -1256,7 +1253,24 @@ public final class ActionExecutor {
         }
     }
 
-    private boolean needsReservation(ServerLevel level, PlanStepDto pending) {
+    // Only navigation and rescue need reservations. Stock and budget share these observations
+    // until the next movement decision. Goal execution still inspects its target independently.
+    private void reserveTraversalTargets(@Nullable ServerLevel level, boolean clear, boolean place) {
+        stepState.reservedBreaks = 0;
+        stepState.reservedPlacements.clear();
+        if (!clear && !place) return;
+        for (var pending : pendingSteps.get()) {
+            var spec = ActionRegistry.get(pending.type());
+            if (clear && spec.requiresBreakBudget() && needsReservation(level, pending)) {
+                stepState.reservedBreaks++;
+            }
+            if (place && spec.requiresPlaceBudget() && needsReservation(level, pending)) {
+                stepState.reservedPlacements.add(pending);
+            }
+        }
+    }
+
+    private boolean needsReservation(@Nullable ServerLevel level, PlanStepDto pending) {
         if (!pending.ensureBlock()) return true;
         return switch (BlockGoal.inspect(level, accessPolicy, pending).result()) {
             case MATCH, CONFLICT -> false;
@@ -1277,10 +1291,8 @@ public final class ActionExecutor {
 
     int clearingBudget(@Nullable PlanStepDto step) {
         if (step == null || !Boolean.TRUE.equals(step.allowClear())) return 0;
-        int reserved = ActionRegistry.get(step.type()).requiresBreakBudget() ? 1 : 0;
-        for (var pending : pendingSteps.get()) {
-            if (ActionRegistry.get(pending.type()).requiresBreakBudget()) reserved++;
-        }
+        int reserved = stepState.reservedBreaks;
+        if (ActionRegistry.get(step.type()).requiresBreakBudget()) reserved++;
         return Math.max(0, remainingBreakBudgetSupplier.getAsInt() - reserved);
     }
 
@@ -1290,7 +1302,10 @@ public final class ActionExecutor {
             || !PathSearch.reservedForInteraction(step.targetPos(), pos.x(), pos.y(), pos.z());
     }
 
-    void wirePathFollower(@Nullable PlanStepDto step) {
+    void wirePathFollower(@Nullable ServerLevel level, @Nullable PlanStepDto step) {
+        reserveTraversalTargets(level,
+            step != null && Boolean.TRUE.equals(step.allowClear()) && remainingBreakBudgetSupplier.getAsInt() > 0,
+            step != null && Boolean.TRUE.equals(step.allowPlace()) && remainingPlaceBudgetSupplier.getAsInt() > 0);
         final String jobId = stepState.activeJobId;
         pathFollower.setWriteContext(
             accessPolicy,
@@ -1510,7 +1525,7 @@ public final class ActionExecutor {
                 && (!shouldAutoApproach(step) || "transfer_item".equals(step.type()))) {
                 return finishStep(companion, new TickOutcome(StepExecutionStatus.PATH_BLOCKED, candidate.failureReason()));
             }
-            wirePathFollower(step);
+            wirePathFollower(level, step);
             PathFollower.FollowStatus fs = pathFollower.startOrContinueInteraction(
                 level, companion, targetPos, kind, face, null, effectiveFluid, true, accessPolicy, aim
             );
@@ -1602,7 +1617,7 @@ public final class ActionExecutor {
         double range,
         String label
     ) {
-        wirePathFollower(step);
+        wirePathFollower(level, step);
         PathFollower.FollowStatus fs = pathFollower.startOrContinue(
             level, companion, targetPos, range, true, accessPolicy
         );

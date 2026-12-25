@@ -984,7 +984,7 @@ final class MenuActionHandler {
             }
             exec.closeOpenContainer(companion);
             if (companion.position().distanceTo(boundOwner.position()) > 2.4) {
-                exec.wirePathFollower(step);
+                exec.wirePathFollower(level, step);
                 PathFollower.FollowStatus fs = exec.pathFollower.startOrContinue(
                     level, companion, BlockPosDto.from(boundOwner.blockPosition()), 2.2, true
                 );
