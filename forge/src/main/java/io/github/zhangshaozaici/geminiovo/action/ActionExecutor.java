@@ -173,7 +173,9 @@ public final class ActionExecutor {
         final List<String> deliveryBatchOpIds = new ArrayList<>();
         boolean traversalMutatedThisStep = false;
         int reservedBreaks = 0;
+        boolean useNeedsPlacement;
         final List<PlanStepDto> reservedPlacements = new ArrayList<>();
+        final List<PlanStepDto> reservedDeliveries = new ArrayList<>();
         int sleepMaxWaitTicks = 0;
         int atomicRelocateAttempts = 0;
         @Nullable UUID combatTargetUuid = null;
@@ -208,7 +210,9 @@ public final class ActionExecutor {
             this.dropAimTarget = null;
             this.traversalMutatedThisStep = false;
             this.reservedBreaks = 0;
+            this.useNeedsPlacement = false;
             this.reservedPlacements.clear();
+            this.reservedDeliveries.clear();
             resetAllocation();
             this.sleepMaxWaitTicks = 0;
             resetComposite();
@@ -1258,7 +1262,11 @@ public final class ActionExecutor {
     private void reserveTraversalTargets(@Nullable ServerLevel level, boolean clear, boolean place) {
         stepState.reservedBreaks = 0;
         stepState.reservedPlacements.clear();
+        stepState.reservedDeliveries.clear();
         if (!clear && !place) return;
+        if (place && stepState.activeStep != null && "deliver_to_owner".equals(stepState.activeStep.type())) {
+            stepState.reservedDeliveries.add(stepState.activeStep);
+        }
         for (var pending : pendingSteps.get()) {
             var spec = ActionRegistry.get(pending.type());
             if (clear && spec.requiresBreakBudget() && needsReservation(level, pending)) {
@@ -1267,6 +1275,7 @@ public final class ActionExecutor {
             if (place && spec.requiresPlaceBudget() && needsReservation(level, pending)) {
                 stepState.reservedPlacements.add(pending);
             }
+            if (place && "deliver_to_owner".equals(pending.type())) stepState.reservedDeliveries.add(pending);
         }
     }
 
@@ -1280,7 +1289,7 @@ public final class ActionExecutor {
 
     int scaffoldBudget(@Nullable PlanStepDto step) {
         int reserved = stepState.reservedPlacements.size();
-        if (step != null && "place_block".equals(step.type())) reserved++;
+        if (step != null && ("place_block".equals(step.type()) || stepState.useNeedsPlacement)) reserved++;
         return Math.max(0, remainingPlaceBudgetSupplier.getAsInt() - reserved);
     }
 
@@ -1303,17 +1312,27 @@ public final class ActionExecutor {
     }
 
     void wirePathFollower(@Nullable ServerLevel level, @Nullable PlanStepDto step) {
-        reserveTraversalTargets(level,
-            step != null && Boolean.TRUE.equals(step.allowClear()) && remainingBreakBudgetSupplier.getAsInt() > 0,
-            step != null && Boolean.TRUE.equals(step.allowPlace()) && remainingPlaceBudgetSupplier.getAsInt() > 0);
+        boolean clear = step != null && Boolean.TRUE.equals(step.allowClear()) && remainingBreakBudgetSupplier.getAsInt() > 0;
+        boolean place = step != null && Boolean.TRUE.equals(step.allowPlace()) && remainingPlaceBudgetSupplier.getAsInt() > 0;
+        // Installed for this movement decision only. Straight walking need not inspect
+        // any future target. A search or pending terrain edit shares one fresh scan.
+        class Reservations {
+            boolean ready;
+            void ensure() {
+                if (ready) return;
+                reserveTraversalTargets(level, clear, place);
+                ready = true;
+            }
+        }
+        var reservations = new Reservations();
         final String jobId = stepState.activeJobId;
         pathFollower.setWriteContext(
             accessPolicy,
-            clearingBudget(step) > 0,
-            () -> clearingBudget(step),
+            clear,
+            () -> { reservations.ensure(); return clearingBudget(step); },
             () -> { if (journal != null && jobId != null) journal.recordBreakUsed(jobId, 1); },
-            allowPlaceForStep(step),
-            () -> scaffoldBudget(step),
+            place,
+            () -> { reservations.ensure(); return scaffoldBudget(step); },
             () -> { if (journal != null && jobId != null) journal.recordPlaceUsed(jobId, 1); },
             isStoppedSupplier
         );

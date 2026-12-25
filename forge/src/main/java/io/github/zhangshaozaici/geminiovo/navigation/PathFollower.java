@@ -278,16 +278,12 @@ public final class PathFollower {
         this.remainingBreakBudgetSupplier = remainingBreakBudgetSupplier;
         this.onBlockBroken = onBlockBroken;
         this.hasLocalBreakCap = false;
-        this.remainingBreakBudget = (allowClear && remainingBreakBudgetSupplier != null)
-            ? Math.max(0, remainingBreakBudgetSupplier.getAsInt())
-            : 0;
+        this.remainingBreakBudget = 0;
         this.allowPlace = allowPlace;
         this.remainingPlaceBudgetSupplier = remainingPlaceBudgetSupplier;
         this.onBlockPlaced = onBlockPlaced;
         this.hasLocalPlaceCap = false;
-        this.remainingPlaceBudget = (allowPlace && remainingPlaceBudgetSupplier != null)
-            ? Math.max(0, remainingPlaceBudgetSupplier.getAsInt())
-            : 0;
+        this.remainingPlaceBudget = 0;
         this.isStoppedSupplier = isStoppedSupplier;
     }
 
@@ -2070,8 +2066,8 @@ public final class PathFollower {
         int startIdx,
         int endExclusive
     ) {
-        int remainingBudgetCheck = effectiveRemainingBreakBudget();
-        int remainingPlaceBudgetCheck = effectiveRemainingPlaceBudget();
+        int remainingBudgetCheck = -1;
+        int remainingPlaceBudgetCheck = -1;
         boolean mounted = companion.isPassenger();
         Entity vehicle = mounted ? companion.getVehicle() : null;
         int neededMountY = mounted && vehicle != null
@@ -2119,6 +2115,7 @@ public final class PathFollower {
                     boolean isProtected = policy != null && policy.isBlockProtectedForModify(level, cDto);
                     boolean isUnbreakable = cs.getDestroySpeed(level, candidate) < 0.0F;
                     boolean hasBe = level.getBlockEntity(candidate) != null;
+                    if (remainingBudgetCheck < 0) remainingBudgetCheck = effectiveRemainingBreakBudget();
                     if (!canClearBlock(allowClear, remainingBudgetCheck, isProtected, isUnbreakable, hasBe) || policy == null) {
                         return isProtected ? "protected_clear_at_" + cDto.key() : "clear_denied_at_" + cDto.key();
                     }
@@ -2131,6 +2128,7 @@ public final class PathFollower {
                 if (below.getCollisionShape(level, bp.below()).isEmpty()) {
                     BlockPosDto bDto = BlockPosDto.from(bp.below());
                     boolean isProtected = policy != null && policy.isBlockProtectedForModify(level, bDto);
+                    if (remainingPlaceBudgetCheck < 0) remainingPlaceBudgetCheck = effectiveRemainingPlaceBudget();
                     if (!allowPlace || policy == null || remainingPlaceBudgetCheck <= 0 || isProtected || !below.canBeReplaced()) {
                         return isProtected ? "protected_place_at_" + bDto.key() : "place_denied_at_" + bDto.key();
                     }

@@ -43,12 +43,22 @@ export async function verifyScaffold({ call, check, child }) {
   };
   await blocked("without-permission", { ...place, allow_place: false }, 2);
   await blocked("reserved-budget", place, 1);
+  await blocked("reserved-use-budget", { ...place, type: "use_block", pos: point(7) }, 1);
   await call("protection", { action: "set_zone", name: "scaffold", min: point(0), max: point(0) });
   await blocked("protected-landing", place, 2);
   await call("protection", { action: "remove_zone", name: "scaffold" });
   command("clear @a minecraft:dirt");
   await waitFor(async () => await count("dirt") === 0);
   await blocked("reserved-block", place, 2, 0);
+  const delivery = await job(await call("plan_submit", {
+    request_id: "scaffold-delivery", wait_s: 14,
+    steps: [{ id: "climb", type: "move_to", pos: point(1), range: 0.5, allow_place: true },
+      { id: "give", type: "deliver_to_owner", item_id: "minecraft:cobblestone", count: 1 }],
+    budget: { max_steps: 2, max_ticks: 240, break_budget: 0, place_budget: 1 }
+  }));
+  check(delivery.status === "blocked" && delivery.receipt.operations.length === 0 &&
+    same(await here(), point(0)) && await count("cobblestone") === 1 && !await block("cobblestone", point(0)),
+    "navigation may not spend the only block reserved for delivery");
   command("item replace entity @a inventory.0 with minecraft:dirt 1");
   await waitFor(async () => await count("dirt") === 1);
   const high = await job(await submit("high", place, 2));

@@ -14,6 +14,7 @@ import net.minecraft.world.item.*;
 import javax.annotation.Nullable;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 
 /** Only an active, authorized plan can turn a waypoint into a world or inventory write. */
 public final class TraversalActions implements PathFollower.Output {
@@ -150,6 +151,24 @@ public final class TraversalActions implements PathFollower.Output {
             String item = pending.itemId() == null || pending.itemId().isBlank()
                 ? PacketEvidenceBus.itemIdOf(player.getMainHandItem()) : pending.itemId();
             required.merge(item, 1, Integer::sum);
+        }
+        if (!owner.stepState.reservedDeliveries.isEmpty()) {
+            // Use the same ID/tag allocation as delivery, excluding the stack already
+            // claimed by this hand and the blocks needed by later placements.
+            var available = new HashMap<String, Integer>();
+            var tags = new HashMap<String, Set<String>>();
+            ActionExecutor.collectCountsAndTags(inventory.items, available, tags);
+            if (reserveHeld) available.computeIfPresent(PacketEvidenceBus.itemIdOf(player.getMainHandItem()),
+                (id, count) -> Math.max(0, count - 1));
+            required.forEach((item, count) -> available.computeIfPresent(item, (id, n) -> Math.max(0, n - count)));
+            for (var goal : owner.stepState.reservedDeliveries) {
+                var allocations = ActionExecutor.resolveConcreteAllocations(goal.itemId(), goal.itemTag(), available, tags,
+                    goal.count() == null ? 1 : goal.count());
+                for (var allocation : allocations) {
+                    required.merge(allocation.itemId(), allocation.count(), Integer::sum);
+                    available.merge(allocation.itemId(), -allocation.count(), Integer::sum);
+                }
+            }
         }
         for (int i = 0; i < 36 && !required.isEmpty(); i++) {
             int slot = i == 0 ? inventory.selected : i == inventory.selected ? 0 : i;

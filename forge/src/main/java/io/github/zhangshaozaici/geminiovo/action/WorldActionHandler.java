@@ -770,6 +770,8 @@ public final class WorldActionHandler {
                 "Block at " + pos.key() + " denied by protection (" + access.wire() + ")"));
         }
         if (ActionExecutor.shouldAutoApproach(step)) {
+            exec.stepState.useNeedsPlacement = !emptyHand
+                && WorldInteractions.mayPlaceOrModifyAdjacent(companion.getItemInHand(hand));
             TickOutcome approach = exec.maybeRunAtomicApproach(
                 level, companion, step, pos, TargetReachPolicy.ActionKind.USE_BLOCK, null, face, fluidMode, currentTick
             );
