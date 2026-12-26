@@ -658,11 +658,17 @@ public final class ActionExecutor {
         @Nullable String dimension,
         @Nullable SuspendedSmelt smelt,
         @Nullable BlockRepeat repeat,
-        @Nullable TransferProgress transfer
+        @Nullable TransferProgress transfer,
+        @Nullable WorldActionHandler.ToolPress toolPress
     ) {
         public SuspendedStep(PlanStepDto step, long dispatchedTick, @Nullable HarvestLoopPlanner.HarvestSession harvest,
+                             @Nullable String dimension, @Nullable SuspendedSmelt smelt, @Nullable BlockRepeat repeat) {
+            this(step, dispatchedTick, harvest, dimension, smelt, repeat, null, null);
+        }
+
+        public SuspendedStep(PlanStepDto step, long dispatchedTick, @Nullable HarvestLoopPlanner.HarvestSession harvest,
                              @Nullable String dimension, @Nullable SuspendedSmelt smelt) {
-            this(step, dispatchedTick, harvest, dimension, smelt, null, null);
+            this(step, dispatchedTick, harvest, dimension, smelt, null);
         }
         public SuspendedStep(
             PlanStepDto step,
@@ -724,7 +730,8 @@ public final class ActionExecutor {
                 : null;
             SuspendedStep base = worldHandler.suspend(stepState);
             String dim = smelt != null ? openContainerDimension : base.dimension();
-            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt, base.repeat(), stepState.transfer);
+            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt, base.repeat(),
+                base.transfer(), base.toolPress());
         }
         clearStep(companion, true);
         if (companion == null || companion.containerMenu == null || companion.containerMenu.getCarried().isEmpty()) {
@@ -1747,7 +1754,8 @@ public final class ActionExecutor {
             }
             boolean damageable = stack.isDamageableItem();
             int maxDur = damageable ? stack.getMaxDamage() : 0;
-            int remDur = damageable ? Math.max(0, maxDur - stack.getDamageValue()) : 0;
+            int remDur = damageable ? Math.max(0, maxDur - stack.getDamageValue())
+                : stack.getMaxDamage() > 0 ? Integer.MAX_VALUE : 0;
             boolean usable = !damageable || stack.getDamageValue() < maxDur;
             double speed = targetState != null ? stack.getDestroySpeed(targetState) : 1.0;
             boolean canHarvest = targetState == null || !targetState.requiresCorrectToolForDrops()

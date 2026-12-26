@@ -1975,6 +1975,9 @@ final class SurvivalActionHandler {
             && companion.containerMenu.containerId == 0
             && companion.containerMenu.getCarried().isEmpty()
             && exec.syncMenuSession(companion, level).matchesSelfView(expectedViewId);
+        var inventory = companion.getInventory();
+        ItemStack expected = inventory.getItem(mainSlotIndex).copy();
+        ItemStack displaced = inventory.getItem(targetHotbar).copy();
         MenuTransfers.ClickExecutionResult clickRes = MenuTransfers.executeSelfSwap(
             companion, selfSession, "self", expectedViewId, mainSlotIndex, targetHotbar, ClickType.SWAP, canContinue
         );
@@ -1982,9 +1985,14 @@ final class SurvivalActionHandler {
             return new EquipResult(false, new TickOutcome(StepExecutionStatus.FAILED, clickRes.detail()), null, targetHotbar);
         }
         exec.menuSession.invalidateSelfView();
+        boolean verified = companion.containerMenu == companion.inventoryMenu && companion.inventoryMenu.getCarried().isEmpty()
+            && ItemStack.matches(expected, inventory.getItem(targetHotbar))
+            && ItemStack.matches(displaced, inventory.getItem(mainSlotIndex));
+        String detail = verified ? clickRes.detail() : "SWAP mismatch; inspect inventory and cursor before continuing";
         String opId = exec.recordOp("menu_click",
-            clickRes.anyMoved() ? EffectsState.CONFIRMED : EffectsState.NONE,
-            1, clickRes.anyMoved() ? 1 : 0, clickRes.detail(), currentTick);
+            verified ? (clickRes.anyMoved() ? EffectsState.CONFIRMED : EffectsState.NONE) : EffectsState.UNKNOWN,
+            1, verified && clickRes.anyMoved() ? 1 : 0, detail, currentTick);
+        if (!verified) return new EquipResult(false, new TickOutcome(StepExecutionStatus.FAILED, detail, opId), opId, targetHotbar);
         return new EquipResult(true, null, opId, targetHotbar);
     }
 
@@ -1992,51 +2000,31 @@ final class SurvivalActionHandler {
         ServerLevel level, CompanionPlayer companion, String stepId, String targetItemId,
         @Nullable Integer explicitHotbarSlot, long currentTick
     ) {
+        int slot = findInventorySlotForItem(companion, targetItemId, explicitHotbarSlot, null);
+        return equipSlot(level, companion, stepId, targetItemId, explicitHotbarSlot, slot, currentTick);
+    }
+
+    EquipResult equipSlot(ServerLevel level, CompanionPlayer companion, String stepId, String targetItemId,
+                          @Nullable Integer explicitHotbarSlot, int slot, long currentTick) {
         int targetHotbar = explicitHotbarSlot != null ? explicitHotbarSlot : companion.getInventory().selected;
-        var inv = companion.getInventory();
-        ItemStack inTarget = inv.getItem(targetHotbar);
-        if (!inTarget.isEmpty() && targetItemId.equals(PacketEvidenceBus.itemIdOf(inTarget)) && ActionExecutor.isStackUsable(inTarget)) {
-            WorldInteractions.ActionResult sel = ActionExecutor.selectHotbarIfNeeded(companion, targetHotbar);
-            return sel.ok() ? new EquipResult(true, null, null, targetHotbar)
-                : new EquipResult(false, new TickOutcome(StepExecutionStatus.FAILED, sel.detail()), null, targetHotbar);
+        if (slot >= 9) {
+            return performSelfSwapSync(level, companion, stepId, slot, targetHotbar, currentTick);
         }
-        if (explicitHotbarSlot == null) {
-            for (int h = 0; h < 9; h++) {
-                ItemStack st = inv.getItem(h);
-                if (!st.isEmpty() && targetItemId.equals(PacketEvidenceBus.itemIdOf(st)) && ActionExecutor.isStackUsable(st)) {
-                    WorldInteractions.ActionResult sel = ActionExecutor.selectHotbarIfNeeded(companion, h);
-                    return sel.ok() ? new EquipResult(true, null, null, h)
-                        : new EquipResult(false, new TickOutcome(StepExecutionStatus.FAILED, sel.detail()), null, h);
-                }
+        if (slot >= 0) {
+            if (explicitHotbarSlot == null || slot == targetHotbar) {
+                WorldInteractions.ActionResult sel = ActionExecutor.selectHotbarIfNeeded(companion, slot);
+                return sel.ok() ? new EquipResult(true, null, null, slot)
+                    : new EquipResult(false, new TickOutcome(StepExecutionStatus.FAILED, sel.detail()), null, slot);
             }
-        }
-        for (int mainSlot = 9; mainSlot < Math.min(36, inv.items.size()); mainSlot++) {
-            ItemStack st = inv.getItem(mainSlot);
-            if (!st.isEmpty() && targetItemId.equals(PacketEvidenceBus.itemIdOf(st)) && ActionExecutor.isStackUsable(st)) {
-                return performSelfSwapSync(level, companion, stepId, mainSlot, targetHotbar, currentTick);
+            int emptyMain = findEmptyMainInventorySlot(companion);
+            if (emptyMain < 0) {
+                return new EquipResult(false, new TickOutcome(StepExecutionStatus.FAILED,
+                    "Cannot move item from hotbar slot " + slot + " to " + targetHotbar
+                        + " without an empty main inventory slot"), null, targetHotbar);
             }
-        }
-        if (explicitHotbarSlot != null) {
-            int otherHotbar = -1;
-            for (int h = 0; h < 9; h++) {
-                if (h == targetHotbar) continue;
-                ItemStack st = inv.getItem(h);
-                if (!st.isEmpty() && targetItemId.equals(PacketEvidenceBus.itemIdOf(st)) && ActionExecutor.isStackUsable(st)) {
-                    otherHotbar = h;
-                    break;
-                }
-            }
-            if (otherHotbar >= 0) {
-                int emptyMain = findEmptyMainInventorySlot(companion);
-                if (emptyMain < 0) {
-                    return new EquipResult(false, new TickOutcome(StepExecutionStatus.FAILED,
-                        "Cannot move item from hotbar slot " + otherHotbar + " to " + targetHotbar
-                            + " without an empty main inventory slot"), null, targetHotbar);
-                }
-                EquipResult stage = performSelfSwapSync(level, companion, stepId, emptyMain, otherHotbar, currentTick);
-                if (!stage.ok()) return stage;
-                return performSelfSwapSync(level, companion, stepId, emptyMain, targetHotbar, currentTick);
-            }
+            EquipResult stage = performSelfSwapSync(level, companion, stepId, emptyMain, slot, currentTick);
+            if (!stage.ok()) return stage;
+            return performSelfSwapSync(level, companion, stepId, emptyMain, targetHotbar, currentTick);
         }
         var candidates = ActionExecutor.buildToolCandidates(companion, null, null, explicitHotbarSlot != null ? targetHotbar : -1);
         var choice = HarvestLoopPlanner.selectBestTool(candidates, targetItemId, false);
@@ -2131,12 +2119,26 @@ final class SurvivalActionHandler {
     }
 
     static int findInventorySlotForItem(CompanionPlayer companion, String itemId) {
+        return findInventorySlotForItem(companion, itemId, null, null);
+    }
+
+    static int findInventorySlotForItem(CompanionPlayer companion, String itemId, @Nullable Integer target,
+                                        @Nullable ItemStack rejected) {
         var inv = companion.getInventory();
+        int best = -1, bestLife = -1, bestCost = Integer.MAX_VALUE;
         for (int i = 0; i < Math.min(36, inv.items.size()); i++) {
-            ItemStack st = inv.items.get(i);
-            if (!st.isEmpty() && itemId.equals(PacketEvidenceBus.itemIdOf(st)) && ActionExecutor.isStackUsable(st)) return i;
+            ItemStack stack = inv.getItem(i);
+            if (stack.isEmpty() || !itemId.equals(PacketEvidenceBus.itemIdOf(stack)) || !ActionExecutor.isStackUsable(stack)) continue;
+            if (rejected != null && ItemStack.isSameItemSameTags(rejected, stack)) continue;
+            int life = stack.isDamageableItem() ? stack.getMaxDamage() - stack.getDamageValue() : Integer.MAX_VALUE;
+            int cost = target == null ? (i == inv.selected ? 0 : i < 9 ? 1 : 2) : (i == target ? 0 : i >= 9 ? 1 : 2);
+            if (life > bestLife || (life == bestLife && cost < bestCost)) {
+                best = i;
+                bestLife = life;
+                bestCost = cost;
+            }
         }
-        return -1;
+        return best;
     }
 
     static int findEmptyMainInventorySlot(CompanionPlayer companion) {

@@ -6,6 +6,7 @@ import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
+import io.github.zhangshaozaici.geminiovo.perception.SpaceCheck;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -154,6 +155,8 @@ public final class WorldInteractions {
         public final int sequence;
         public final String initialToolId;
         public final int initialHotbarSlot;
+        private ItemStack pressedStack;
+        private ItemStack initialStack;
         public float progress;
         public boolean started;
         public int ticksElapsed;
@@ -244,8 +247,18 @@ public final class WorldInteractions {
         @Nullable String beforeBlockId,
         @Nullable String expectedAfterBlockId,
         boolean placedSideEffect,
-        @Nullable BlockChange change
+        @Nullable BlockChange change,
+        boolean rejectedUnchanged
     ) {
+        public ActionResult(Status status, String detail, @Nullable String beforeBlockId,
+                            @Nullable String expectedAfterBlockId, boolean placedSideEffect, @Nullable BlockChange change) {
+            this(status, detail, beforeBlockId, expectedAfterBlockId, placedSideEffect, change, false);
+        }
+
+        public ActionResult withDetail(String text) {
+            return new ActionResult(status, text, beforeBlockId, expectedAfterBlockId, placedSideEffect, change, rejectedUnchanged);
+        }
+
         public ActionResult(Status status, String detail, @Nullable String beforeBlockId,
                             @Nullable String expectedAfterBlockId, boolean placedSideEffect) {
             this(status, detail, beforeBlockId, expectedAfterBlockId, placedSideEffect, null);
@@ -438,9 +451,14 @@ public final class WorldInteractions {
         String currentToolId = PacketEvidenceBus.itemIdOf(companion.getMainHandItem());
         int currentHotbarSlot = companion.getInventory().selected;
         if (existingSession != null && existingSession.started
-            && (!existingSession.targetPos.equals(pos)
-                || !Objects.equals(existingSession.initialToolId, currentToolId)
-                || existingSession.initialHotbarSlot != currentHotbarSlot)) {
+            && (existingSession.initialHotbarSlot != currentHotbarSlot
+                || existingSession.pressedStack != companion.getMainHandItem()
+                || !ItemStack.matches(existingSession.initialStack, companion.getMainHandItem()))) {
+            abortBlockBreak(companion, level, existingSession);
+            return new BreakTickResult(Status.ABORTED,
+                "Tool changed mid-break; inspect inventory and aim before starting a new break", null);
+        }
+        if (existingSession != null && existingSession.started && !existingSession.targetPos.equals(pos)) {
             abortBlockBreak(companion, level, existingSession);
             existingSession = null;
         }
@@ -504,6 +522,8 @@ public final class WorldInteractions {
             companion.swing(InteractionHand.MAIN_HAND, true);
             int seq = ACTION_SEQ.getAndIncrement();
             BreakSession session = new BreakSession(pos, effectiveFace, currentBlockId, seq, currentToolId, currentHotbarSlot);
+            session.pressedStack = companion.getMainHandItem();
+            session.initialStack = session.pressedStack.copy();
             companion.gameMode.handleBlockBreakAction(
                 mcPos,
                 ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
@@ -669,6 +689,17 @@ public final class WorldInteractions {
     }
 
     @Nullable
+    public static PrecheckResult spaceDenial(
+        ServerLevel level, AccessPolicy policy, CompanionPlayer companion, BlockPosDto pos
+    ) {
+        var current = SpaceCheck.inspect(level, policy, companion, pos, true);
+        if (current.usable()) return null;
+        var status = "protected".equals(current.state()) || "unreadable".equals(current.state())
+            ? Status.PROTECTION_DENIED : Status.FAILED;
+        return new PrecheckResult(status, "Placement space: " + current.state(), null, null);
+    }
+
+    @Nullable
     public static PrecheckResult placementHandDenial(ItemStack held, InteractionHand hand, @Nullable String expectedItemId) {
         if (held.isEmpty() || !(held.getItem() instanceof BlockItem)) {
             return new PrecheckResult(Status.FAILED, "No BlockItem held in " + hand.name(), null, null);
@@ -767,6 +798,16 @@ public final class WorldInteractions {
         @Nullable TargetReachPolicy.HitCandidate verifiedLookHit,
         Map<String,String> expected, boolean autoSecondaryUse
     ) {
+        return placeBlockWithHit(level, companion, accessPolicy, placePos, face, hand, remainingPlaceBudget,
+            expectedItemId, verifiedLookHit, expected, autoSecondaryUse, false);
+    }
+
+    public static ActionResult placeBlockWithHit(
+        ServerLevel level, CompanionPlayer companion, AccessPolicy accessPolicy, BlockPosDto placePos,
+        @Nullable Direction face, InteractionHand hand, int remainingPlaceBudget, @Nullable String expectedItemId,
+        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit, Map<String,String> expected,
+        boolean autoSecondaryUse, boolean requireSpace
+    ) {
         PlacePlan plan = planPlace(level, companion, accessPolicy, placePos, face, hand,
             remainingPlaceBudget, expectedItemId, verifiedLookHit);
         PrecheckResult check = plan.precheck();
@@ -788,7 +829,7 @@ public final class WorldInteractions {
         AbstractContainerMenu previousMenu = companion.containerMenu;
         try {
             if (autoSecondaryUse) companion.setShiftKeyDown(true);
-            if (!expected.isEmpty()) {
+            if (requireSpace || !expected.isEmpty()) {
                 BlockItem item = (BlockItem) held.getItem();
                 BlockPlaceContext context = item.updatePlacementContext(new BlockPlaceContext(companion, hand, held, hit));
                 if (context == null || !context.getClickedPos().equals(mcPos))
@@ -796,6 +837,10 @@ public final class WorldInteractions {
                 BlockState preview = item.getBlock().getStateForPlacement(context);
                 String mismatch = stateMismatch(preview, expected);
                 if (mismatch != null) return new ActionResult(Status.FAILED, "Placement preview: " + mismatch, null, null);
+            }
+            if (requireSpace) {
+                var denied = spaceDenial(level, accessPolicy, companion, placePos);
+                if (denied != null) return new ActionResult(denied.status(), denied.detail(), null, null);
             }
             result = companion.gameMode.useItemOn(companion, level, held, hand, hit);
         } finally {
@@ -1106,6 +1151,7 @@ public final class WorldInteractions {
             return new ActionResult(Status.FAILED, "Hand changed before use_block", check.beforeBlockId(), null);
         }
         InteractionResult result = companion.gameMode.useItemOn(companion, level, held, effectiveHand, hit);
+        boolean rejected = result == InteractionResult.FAIL;
         companion.inventoryMenu.broadcastChanges();
         if (companion.containerMenu != null) {
             companion.containerMenu.broadcastChanges();
@@ -1187,13 +1233,15 @@ public final class WorldInteractions {
                 change
             );
         }
-        return new ActionResult(
-            Status.FAILED,
-            "useItemOn caused no change at " + pos.key() + " (" + result + ")",
-            check.beforeBlockId(),
-            null,
-            placedSideEffect
-        );
+        // PASS (even with a later failed air-use), acceptance and incomplete reads never authorize another click.
+        boolean complete = !targetBefore.hasBlockEntity() || beBefore != null;
+        for (int i = 0; i < dirs.length && complete; i++) {
+            complete = neighborsBefore[i] != null && level.hasChunkAt(mcPos.relative(dirs[i]));
+        }
+        return new ActionResult(Status.FAILED, "useItemOn caused no change at " + pos.key() + " (" + result + ")",
+            check.beforeBlockId(), null, placedSideEffect, null, rejected && complete && !placedSideEffect
+                && !companion.isUsingItem() && held == companion.getItemInHand(effectiveHand)
+                && companion.containerMenu == companion.inventoryMenu && companion.inventoryMenu.getCarried().isEmpty());
     }
 
     private static boolean hasNewDrop(ServerLevel level, AABB area, List<ItemEntity> before) {

@@ -57,6 +57,23 @@ public final class WorldActionHandler {
     private int aimWaitTicks = 0;
     private int placeLeanTicks = 0;
     @Nullable private BlockRepeat repeat;
+    @Nullable private ToolPress toolPress;
+    enum ToolStage { READY, REJECTED, SPARE }
+
+    /** No hit or live stack survives a hand-off. Recheck both the tool and the target before each press. */
+    public record ToolPress(String dimension, String target, String blockData, @Nullable Direction face,
+                            PacketEvidenceBus.SlotItemSnapshot held, ToolStage stage) {
+        static ToolPress capture(ServerLevel level, BlockPos pos, CompanionPlayer player, @Nullable Direction face, ToolStage stage) {
+            var entity = level.getBlockEntity(pos);
+            return new ToolPress(AccessPolicy.dimensionIdOf(level), level.getBlockState(pos).toString(),
+                entity == null ? "" : PacketEvidenceBus.canonicalTagFingerprint(entity.saveWithoutMetadata()), face,
+                PacketEvidenceBus.captureItemStack(player.getInventory().selected, player.getMainHandItem()), stage);
+        }
+
+        boolean matches(ServerLevel level, BlockPos pos, CompanionPlayer player) {
+            return equals(capture(level, pos, player, face, stage)) && ActionExecutor.isStackUsable(player.getMainHandItem());
+        }
+    }
     private record HeldClick(long until, Block target, PacketEvidenceBus.SlotItemSnapshot handAfterPress,
                              String op, WorldInteractions.EffectOutcome effect) {}
     @Nullable private HeldClick heldClick;
@@ -85,13 +102,15 @@ public final class WorldActionHandler {
     }
 
     ActionExecutor.SuspendedStep suspend(StepExecutionState state) {
-        return new ActionExecutor.SuspendedStep(state.activeStep, state.stepDispatchedTick, harvestSession, harvestDimId, null, repeat, state.transfer);
+        return new ActionExecutor.SuspendedStep(state.activeStep, state.stepDispatchedTick, harvestSession, harvestDimId,
+            null, repeat, state.transfer, toolPress);
     }
 
     void resume(ActionExecutor.SuspendedStep saved) {
         harvestSession = saved.harvest();
         harvestDimId = saved.dimension();
         repeat = saved.repeat();
+        toolPress = saved.toolPress();
     }
 
     void resetState() {
@@ -101,6 +120,7 @@ public final class WorldActionHandler {
         this.aimWaitTicks = 0;
         this.placeLeanTicks = 0;
         this.repeat = null;
+        this.toolPress = null;
         this.heldClick = null;
         this.supportRelocateTicks = 0;
         this.harvestSession = null;
@@ -657,7 +677,16 @@ public final class WorldActionHandler {
             ? BlockPosDto.from(pos.toBlockPos().relative(face.getOpposite()))
             : null;
         int remainingBudget = exec.remainingPlaceBudgetSupplier.getAsInt();
+        boolean requireSpace = Boolean.TRUE.equals(step.rawExtras().get("require_space"));
         WorldInteractions.PrecheckResult denial = WorldInteractions.placementDenial(level, exec.accessPolicy, pos, remainingBudget);
+        if (denial == null && requireSpace) denial = WorldInteractions.spaceDenial(level, exec.accessPolicy, companion, pos);
+        if (denial == null && explicitSupport != null && !requireSpace) {
+            var support = explicitSupport.toBlockPos();
+            boolean loaded = level.hasChunkAt(support);
+            denial = WorldInteractions.checkPlaceProtection(exec.accessPolicy, AccessPolicy.dimensionIdOf(level),
+                pos, true, AccessPolicy.ContainerAccess.ALLOWED, explicitSupport, loaded,
+                loaded ? exec.accessPolicy.checkContainerAccess(level, explicitSupport) : AccessPolicy.ContainerAccess.UNLOADED);
+        }
         if (denial != null) {
             return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(denial.status()), denial.detail(),
                 null, WorldInteractions.EffectOutcome.NOT_ISSUED, denial.beforeBlockId()));
@@ -682,6 +711,13 @@ public final class WorldActionHandler {
         denial = WorldInteractions.placementHandDenial(companion.getItemInHand(hand), hand, step.itemId());
         if (denial != null) {
             return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(denial.status()), denial.detail()));
+        }
+        // A fixed face cannot use a different neighbor. Check its outline with the selected hand
+        // before approaching or leaning. An ordinary support need not be a walkable floor.
+        if (explicitSupport != null && TargetReachPolicy.livePort(level, companion, ClipContext.Fluid.NONE)
+            .getOutlineBoxes(explicitSupport.toBlockPos()).isEmpty()) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                "No support block for the requested face", null, WorldInteractions.EffectOutcome.NOT_ISSUED, null));
         }
         if (ActionExecutor.shouldAutoApproach(step)) {
             TickOutcome approach = exec.maybeRunAtomicApproach(
@@ -714,7 +750,8 @@ public final class WorldActionHandler {
         if (goal != null) return goal;
         exec.stepState.actionIssued = true;
         WorldInteractions.ActionResult res = WorldInteractions.placeBlockWithHit(
-            level, companion, exec.accessPolicy, pos, face, hand, remainingBudget, step.itemId(), liveLook, BlockAim.expected(step), step.rawExtras().get("sneak") == null
+            level, companion, exec.accessPolicy, pos, face, hand, remainingBudget, step.itemId(), liveLook,
+            BlockAim.expected(step), step.rawExtras().get("sneak") == null, requireSpace
         );
         return settlePlaceResult(exec, companion, res, currentTick);
     }
@@ -755,28 +792,44 @@ public final class WorldActionHandler {
                 "Held click target changed"));
         }
         if (heldClick != null) return advanceHeldClick(level, companion, step, hand, face, currentTick, heldClick);
-        if (companion.isUsingItem() || ((repeat != null || emptyHand) && (companion.containerMenu != companion.inventoryMenu
+        boolean autoTool = Boolean.TRUE.equals(step.autoEquip());
+        if (companion.isUsingItem() || ((repeat != null || emptyHand || autoTool) && (companion.containerMenu != companion.inventoryMenu
             || !companion.inventoryMenu.getCarried().isEmpty()))) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 "use_block interrupted by active item use, open menu or occupied cursor"));
         }
-        var held = repeat != null || emptyHand || step.itemId() != null
-            ? PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(hand)) : null;
-        var handAction = held == null ? BlockRepeat.HandAction.READY
-            : BlockRepeat.checkHand(repeat, held, emptyHand, step.itemId());
-        if (handAction == BlockRepeat.HandAction.STOP || (emptyHand && hand != InteractionHand.MAIN_HAND)) {
+        AccessPolicy.ContainerAccess access = exec.accessPolicy.checkContainerAccess(level, pos);
+        if (access != AccessPolicy.ContainerAccess.ALLOWED) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
+                "Block at " + pos.key() + " denied by protection (" + access.wire() + ")"));
+        }
+        if (autoTool) {
+            if (exec.accessPolicy.isBlockProtectedForModify(level, pos)) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
+                    "Tool use at " + pos.key() + " is protected"));
+            }
+            if (toolPress != null && !toolPress.matches(level, pos.toBlockPos(), companion)) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                    "Tool or target changed; inspect inventory and target before continuing"));
+            }
+            if (toolPress == null || toolPress.stage() == ToolStage.REJECTED) {
+                TickOutcome preparing = prepareTool(level, companion, step, currentTick);
+                if (preparing != null) return preparing;
+            }
+            face = toolPress.face() == null ? face : toolPress.face();
+        }
+        var held = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(hand));
+        var handAction = BlockRepeat.checkHand(repeat, held, emptyHand, step.itemId());
+        int slot = BlockRepeat.handSlot(companion, hand);
+        if (handAction == BlockRepeat.HandAction.STOP || (emptyHand && hand != InteractionHand.MAIN_HAND)
+            || (repeat != null && !emptyHand && repeat.slot() != slot)) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 "use_block hand mismatch: holding " + held.itemId()));
         }
         ClipContext.Fluid fluidMode = emptyHand ? ClipContext.Fluid.NONE : TargetReachPolicy.fluidModeForHeldItem(
             companion.getItemInHand(hand), TargetReachPolicy.ActionKind.USE_BLOCK
         );
-        AccessPolicy.ContainerAccess access = exec.accessPolicy.checkContainerAccess(level, pos);
-        if (access != AccessPolicy.ContainerAccess.ALLOWED) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
-                "Block at " + pos.key() + " denied by protection (" + access.wire() + ")"));
-        }
-        if (ActionExecutor.shouldAutoApproach(step)) {
+        if (ActionExecutor.shouldAutoApproach(step) && (toolPress == null || toolPress.stage() != ToolStage.SPARE)) {
             exec.stepState.useNeedsPlacement = !emptyHand
                 && WorldInteractions.mayPlaceOrModifyAdjacent(companion.getItemInHand(hand));
             TickOutcome approach = exec.maybeRunAtomicApproach(
@@ -807,10 +860,26 @@ public final class WorldActionHandler {
         exec.stepState.actionIssued = true;
         var previousMenu = companion.containerMenu;
         var beforeBlock = level.getBlockState(pos.toBlockPos()).getBlock();
-        var beforeItem = companion.getItemInHand(hand).getItem();
+        ItemStack beforeStack = companion.getItemInHand(hand);
+        String choice = held.itemId() + " slot=" + slot + " damage=" + held.damage()
+            + (beforeStack.hasTag() ? " nbt_hash=" + Integer.toHexString(beforeStack.getTag().hashCode()) : "");
         WorldInteractions.ActionResult res = WorldInteractions.useBlockWithHit(
             level, companion, exec.accessPolicy, pos, face, hand, remainingPlaceBudget, liveLook, held
         );
+        res = res.withDetail(res.detail() + " [" + choice + "]");
+        if (res.rejectedUnchanged() && toolPress != null && toolPress.stage() == ToolStage.READY
+            && toolPress.matches(level, pos.toBlockPos(), companion)) {
+            toolPress = ToolPress.capture(level, pos.toBlockPos(), companion, liveLook.face(), ToolStage.REJECTED);
+            exec.markWorldWrite(currentTick);
+            String op = exec.recordOp("use_block", EffectsState.NONE, 1, 0, res.detail(), currentTick);
+            exec.stepState.actionIssued = false;
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Checking for a distinct spare", op);
+        }
+        if (companion.containerMenu != previousMenu && companion.containerMenu != companion.inventoryMenu) {
+            res = res.withDetail(res.detail() + " Observe menu before clicking slots");
+        } else if (!res.ok()) {
+            res = res.withDetail(res.detail() + " Inspect target and inventory before another attempt");
+        }
         if (companion.containerMenu == companion.inventoryMenu) {
             if (exec.evidenceBus != null && previousMenu != companion.inventoryMenu) {
                 exec.evidenceBus.onMenuClosed();
@@ -844,7 +913,9 @@ public final class WorldActionHandler {
         }
         if (remaining > BlockRepeat.INTERVAL && res.status() == WorldInteractions.Status.COMPLETED_ACTION
             && !res.placedSideEffect() && previousMenu == companion.inventoryMenu && companion.containerMenu == previousMenu
-            && !companion.isUsingItem() && (emptyHand || companion.getItemInHand(hand).getItem() == beforeItem)
+            && !companion.isUsingItem() && (emptyHand || (beforeStack == companion.getItemInHand(hand)
+                && slot == BlockRepeat.handSlot(companion, hand)
+                && held.itemId().equals(PacketEvidenceBus.itemIdOf(beforeStack))))
             && level.getBlockState(pos.toBlockPos()).is(beforeBlock)) {
             repeat = BlockRepeat.afterClick(level, companion, hand, pos, currentTick, remaining);
             exec.markWorldWrite(currentTick);
@@ -855,6 +926,37 @@ public final class WorldActionHandler {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), op);
         }
         return settleUseBlockResult(exec, companion, res, currentTick);
+    }
+
+    @Nullable
+    private TickOutcome prepareTool(ServerLevel level, CompanionPlayer player, PlanStepDto step, long tick) {
+        boolean retry = toolPress != null;
+        var inventory = player.getInventory();
+        String itemId = PacketEvidenceBus.normalizeItemId(step.itemId());
+        int slot = SurvivalActionHandler.findInventorySlotForItem(player, itemId, null,
+            retry ? player.getMainHandItem() : null);
+        if (slot < 0 || inventory.getItem(slot).getMaxDamage() <= 0) {
+            return exec.finishStep(player, new TickOutcome(StepExecutionStatus.FAILED,
+                (retry ? "Tool rejected unchanged; no distinct usable spare for " : "No usable tool for ")
+                    + step.itemId() + ". Inspect inventory and supply a usable tool"));
+        }
+        ItemStack expected = inventory.getItem(slot).copy();
+        int selected = inventory.selected;
+        var before = ToolPress.capture(level, step.targetPos().toBlockPos(), player,
+            retry ? toolPress.face() : null, retry ? ToolStage.SPARE : ToolStage.READY);
+        var equipped = exec.survivalHandler.equipSlot(level, player, step.id(), itemId, null, slot, tick);
+        if (!equipped.ok()) return exec.finishStep(player, equipped.outcome());
+        int target = equipped.targetHotbar();
+        toolPress = new ToolPress(before.dimension(), before.target(), before.blockData(), before.face(),
+            PacketEvidenceBus.captureItemStack(target, expected), before.stage());
+        if (!ItemStack.matches(expected, player.getMainHandItem()) || inventory.selected != target) {
+            return exec.finishStep(player, new TickOutcome(StepExecutionStatus.FAILED,
+                "Equipped tool mismatch; inspect inventory", equipped.opId()));
+        }
+        if (slot == selected) return null;
+        exec.invalidateBorrowedScaffoldForHotbarSelection(target);
+        exec.invalidateBorrowedScaffoldForSlot(slot);
+        return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Rechecking selected tool and aim", equipped.opId());
     }
 
     private TickOutcome advanceHeldClick(ServerLevel level, CompanionPlayer player, PlanStepDto step, InteractionHand hand,
@@ -1316,9 +1418,12 @@ public final class WorldActionHandler {
         if ("explicit_tool_cannot_harvest".equals(choice.reason())) {
             return stopHarvest(companion, "explicit_tool_cannot_harvest", StepExecutionStatus.FAILED, null);
         }
+        if (choice.candidate() == null && (requiresCorrect || !ActionExecutor.isStackUsable(companion.getMainHandItem()))) {
+            return stopHarvest(companion, "no_usable_tool_check_inventory", StepExecutionStatus.FAILED, null);
+        }
         if (choice.action() != HarvestLoopPlanner.ToolAction.NONE && choice.candidate() != null) {
             HarvestLoopPlanner.ToolCandidate best = choice.candidate();
-            if (requiresCorrect || best.destroySpeed() > 1.0) {
+            if (requiresCorrect || best.destroySpeed() > 1.0 || !ActionExecutor.isStackUsable(companion.getMainHandItem())) {
                 if (choice.action() == HarvestLoopPlanner.ToolAction.SELECT_HOTBAR) {
                     WorldInteractions.ActionResult sel = ActionExecutor.selectHotbarIfNeeded(companion, best.hotbarIndex());
                     if (!sel.ok()
@@ -1507,10 +1612,15 @@ public final class WorldActionHandler {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
                     SurvivalActionHandler.equipFailureDetail(requestedItem, choice.reason())));
             }
+            if (requiresCorrect || !ActionExecutor.isStackUsable(companion.getMainHandItem())) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                    "No usable harvesting tool; inspect inventory and equip a suitable tool before breaking"));
+            }
             return null;
         }
         HarvestLoopPlanner.ToolCandidate best = choice.candidate();
-        if (requestedItem == null && !requiresCorrect && best.destroySpeed() <= 1.0) return null;
+        if (requestedItem == null && !requiresCorrect && best.destroySpeed() <= 1.0
+            && ActionExecutor.isStackUsable(companion.getMainHandItem())) return null;
         return switch (choice.action()) {
             case KEEP_MAIN_HAND, NONE -> null;
             case SELECT_HOTBAR -> {

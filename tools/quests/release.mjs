@@ -161,6 +161,10 @@ export async function verifyReleaseServers(ctx) {
     await run("plain", verifyTeams);
     return run("book", flags => verifyTeams(flags, true));
   }
+  if (ctx.mode === "space") {
+    const { verifySpace } = await import("../verify-space.mjs");
+    return run("plain", verifySpace);
+  }
   if (ctx.mode === "supply") {
     const { verifySupply } = await import("../owner/supply.mjs");
     return run("plain", verifySupply);
