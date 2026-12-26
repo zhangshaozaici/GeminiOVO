@@ -132,6 +132,13 @@ export async function verifyTools({ call, consoleCmd, probe, check }) {
   assert.equal(held.receipt.operations.filter(o => o.kind === "use_block" && o.effects === "confirmed").length, 1);
   assert.match(held.receipt.operations.at(-1).detail, /hand.*changed/i);
   check(true, "an ordinary hold ends when the first click supplies a different stack with the same ID");
+  consoleCmd("setblock 0 -60 2 lever[face=floor]");
+  put("hotbar.0", "same_stack", 10);
+  const swappedBetween = await act("hold-same-slot", { type: "use_block", pos, use_ticks: 12, item_id: axe });
+  assert.deepEqual(await probe("tools"), { selected: 0, slot0: "same_stack/10", target: "Block{minecraft:lever}",
+    presses: "same_stack" });
+  assert.equal(swappedBetween.receipt.operations.filter(o => o.kind === "use_block" && o.effects === "confirmed").length, 1);
+  check(swappedBetween.status === "failed", "a different stack with the same value and slot interrupts a held click");
   consoleCmd("clear @a");
   consoleCmd("setblock 0 -60 2 air");
 }
