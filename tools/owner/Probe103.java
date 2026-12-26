@@ -29,11 +29,14 @@ public final class Probe103 {
     private static final UUID OWNER = UUID.fromString(System.getProperty("probe103.owner"));
 
     private static int starts, launches;
+    private static final List<String> digs = new java.util.ArrayList<>();
     private static final List<String> presses = new java.util.ArrayList<>();
     private static boolean watching, moved;
     private static double x, y, z;
 
     public Probe103() {
+        MinecraftForge.EVENT_BUS.addListener(net.minecraftforge.eventbus.api.EventPriority.LOWEST, true,
+            (PlayerInteractEvent.LeftClickBlock event) -> digs.add(event.getAction().name()));
         MinecraftForge.EVENT_BUS.addListener((PlayerInteractEvent.LeftClickBlock event) -> {
             if (event.getAction() != PlayerInteractEvent.LeftClickBlock.Action.START) return;
             var tool = event.getItemStack();
@@ -90,7 +93,7 @@ public final class Probe103 {
         var command = LiteralArgumentBuilder.<CommandSourceStack>literal("probe103")
             .requires(c -> c.m_81373_() == null && c.m_6761_(4));
         for (var op : List.of("message", "during", "spoof", "stop", "inspect", "sources", "hand", "replace", "end",
-            "overflow", "track", "motion", "remote", "tools")) {
+            "overflow", "track", "motion", "remote", "tools", "tap", "stock", "storage")) {
             command.then(LiteralArgumentBuilder.<CommandSourceStack>literal(op).executes(c -> {
                 try {
                     act(c.getSource().m_81377_(), op);
@@ -105,6 +108,36 @@ public final class Probe103 {
     }
 
     private static void act(MinecraftServer server, String op) throws InterruptedException {
+        if (op.equals("stock") || op.equals("storage")) {
+            var pos = new BlockPos(0, -60, 2);
+            var block = server.m_129783_().m_7702_(pos);
+            var result = new JsonObject();
+            var provider = (net.minecraftforge.common.capabilities.ICapabilityProvider) block;
+            var handler = provider.getCapability(net.minecraftforge.common.capabilities.ForgeCapabilities.ITEM_HANDLER)
+                .resolve().orElseThrow();
+            var bag = server.m_6846_().m_11314_().get(0).m_150109_();
+            for (int slot = 0; slot < 2; slot++) {
+                if (op.equals("stock") && !handler.insertItem(slot, bag.m_8020_(slot).m_41777_(), false).m_41619_()) {
+                    throw new IllegalStateException("stock");
+                }
+                var stack = handler.getStackInSlot(slot);
+                result.addProperty("slot" + slot, stack.m_41720_() + "/" + stack.m_41613_());
+            }
+            for (int slot = 0; slot < 36; slot++) {
+                var stack = bag.m_8020_(slot);
+                if (!stack.m_41619_()) result.addProperty("bag" + slot, stack.m_41720_() + "/" + stack.m_41613_());
+            }
+            System.out.println("PROBE103=" + result);
+            return;
+        }
+        if (op.equals("tap")) {
+            var result = new JsonObject();
+            result.addProperty("state", server.m_129783_().m_8055_(new BlockPos(0, -60, 2)).toString());
+            result.addProperty("actions", String.join(",", digs));
+            digs.clear();
+            System.out.println("PROBE103=" + result);
+            return;
+        }
         if (op.equals("tools")) {
             var player = server.m_6846_().m_11314_().get(0);
             var bag = player.m_150109_();

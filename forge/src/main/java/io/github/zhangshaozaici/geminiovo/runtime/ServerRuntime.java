@@ -1181,7 +1181,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("block_positions", Map.of("type", "array", "minItems", 1, "maxItems", MAX_CONTAINER_POSITIONS,
             "items", Map.of("type", "object"), "description", "container only, returns containers in request order instead of container."));
         observeProps.put("source", Map.of("type", "string", "description",
-            "spatial only: place_block, break_block, use_block, path_clear, path_scaffold, path_door or rescue_clear"));
+            "spatial only: place_block, break_block, left_click_block, use_block, path_clear, path_scaffold, path_door or rescue_clear"));
         observeProps.put("job_id", Map.of("type", "string", "description", "spatial or decision: original job"));
         observeProps.put("item_filter", Map.of("type", "string"));
         observeProps.put("recipe_id", Map.of("type", "string"));
@@ -1253,7 +1253,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         props.put("end_mode", Map.of("type", "string", "enum", List.of("release", "cancel", "hold"),
             "description", "Native use ends by release (default) or cancel. Only use_item can hold across steps."));
         props.put("empty_hand", Map.of("type", "boolean", "description",
-            "use_block only. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
+            "use_block or left_click_block. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
         if (stepTypes.contains("accept_team_invite")) {
             props.put("invitation_id", Map.of("type", "string", "description",
                 "accept_team_invite only. Use observe(scope=teams) for the current invitation to the bound owner's party."));

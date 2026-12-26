@@ -930,7 +930,7 @@ public final class ActionExecutor {
         if (moving && !leadView) return;
         String type = nextStep.type();
         TargetReachPolicy.ActionKind kind = switch (type) {
-            case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
+            case "break_block", "left_click_block" -> TargetReachPolicy.ActionKind.BREAK;
             case "place_block" -> TargetReachPolicy.ActionKind.PLACE;
             case "use_block" -> TargetReachPolicy.ActionKind.USE_BLOCK;
             case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
@@ -1029,7 +1029,8 @@ public final class ActionExecutor {
 
     public static boolean shouldHoldSneakForStep(@Nullable PlanStepDto step) {
         return step != null
-            && ("move_to".equals(step.type()) || "place_block".equals(step.type()) || "use_block".equals(step.type()))
+            && ("move_to".equals(step.type()) || "place_block".equals(step.type()) || "use_block".equals(step.type())
+                || "left_click_block".equals(step.type()))
             && Boolean.TRUE.equals(step.rawExtras().get("sneak"));
     }
 
@@ -1100,7 +1101,7 @@ public final class ActionExecutor {
                 PathFollower.GoalMode mode = "move_to".equals(step.type())
                     ? PathFollower.GoalMode.MOVE_TO : PathFollower.GoalMode.INTERACTION;
                 TargetReachPolicy.ActionKind kind = switch (step.type()) {
-                    case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
+                    case "break_block", "left_click_block" -> TargetReachPolicy.ActionKind.BREAK;
                     case "place_block" -> TargetReachPolicy.ActionKind.PLACE;
                     case "use_block" -> TargetReachPolicy.ActionKind.USE_BLOCK;
                     case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
@@ -1223,7 +1224,7 @@ public final class ActionExecutor {
             case "menu_click" -> menuHandler.executeMenuClick(level, companion, step, currentTick);
             case "break_block" -> worldHandler.executeBreakBlock(level, companion, step, currentTick);
             case "place_block" -> worldHandler.executePlaceBlock(level, companion, step, currentTick);
-            case "use_block" -> worldHandler.executeUseBlock(level, companion, step, currentTick);
+            case "left_click_block", "use_block" -> worldHandler.executeBlockClick(level, companion, step, currentTick);
             case "select_hotbar" -> survivalHandler.executeSelectHotbar(companion, step, currentTick);
             case "equip_item" -> survivalHandler.executeEquipItem(level, companion, step, currentTick);
             case "harvest_blocks" -> worldHandler.executeHarvestBlocks(level, companion, step, currentTick);
