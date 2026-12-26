@@ -1,5 +1,6 @@
 package io.github.zhangshaozaici.geminiovo.mcp;
 
+import io.github.zhangshaozaici.geminiovo.perception.ObservationStore;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -34,12 +35,17 @@ public final class McpSessions {
         final long number;
         final boolean observer;
         final EventReader events = new EventReader();
+        ObservationStore.Reader snapshots;
         long checked;
         long touched;
 
         Session(long number, boolean observer) {
             this.number = number;
             this.observer = observer;
+        }
+
+        void close() {
+            if (snapshots != null) snapshots.close();
         }
     }
 
@@ -78,12 +84,17 @@ public final class McpSessions {
         }
         long now = clock.getAsLong();
         if (controller != null && now - controller.touched >= LEASE_NANOS) release(controller.id);
-        active.values().removeIf(s -> now - s.touched >= LEASE_NANOS);
+        active.values().removeIf(s -> {
+            if (now - s.touched < LEASE_NANOS) return false;
+            s.close();
+            return true;
+        });
         return now;
     }
 
     synchronized void release(String id) {
         var removed = active.remove(id);
+        if (removed != null) removed.close();
         if (removed != null && removed == controller) {
             controller = null;
             generation++;
@@ -93,6 +104,7 @@ public final class McpSessions {
     synchronized void clear() {
         authority++;
         generation++;
+        active.values().forEach(Session::close);
         active.clear();
         controller = null;
     }
@@ -140,6 +152,14 @@ public final class McpSessions {
 
         public boolean observer() { return session != null && session.observer; }
         public EventReader events() { return session == null ? null : session.events; }
+        public ObservationStore.Reader snapshots(ObservationStore store) {
+            if (session == null) return null;
+            synchronized (McpSessions.this) {
+                verify();
+                if (session.snapshots == null) session.snapshots = store.new Reader();
+                return session.snapshots;
+            }
+        }
         public long controlGeneration() { return started; }
         public boolean mutating() { return mutating; }
 

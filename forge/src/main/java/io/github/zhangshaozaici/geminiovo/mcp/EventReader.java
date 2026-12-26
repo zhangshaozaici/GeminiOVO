@@ -69,8 +69,8 @@ public final class EventReader {
             automatic = true;
         }
         boolean wait = "get_events".equals(tool);
-        boolean resume = wait && !args.has("wait_mode") && (!args.has("after") || automatic)
-            && (args.has("wait_s") || ack != null);
+        boolean resume = wait && !args.has("wait_mode") && (args.has("ack_snapshot")
+            || (!args.has("after") || automatic) && (args.has("wait_s") || ack != null));
         if (resume) automatic = true;
         if (automatic && (!wait || resume || ack != null) && (!args.has("after") || args.get("after").isJsonNull())) {
             // A late decision must not borrow a newer acknowledgment from another concurrent call.

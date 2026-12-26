@@ -23,6 +23,8 @@ export async function verifyDecision({ call, check, command, query, item, dirt, 
     if ((await call("observe", { scope: "container", block_pos: pos })).container.block_id === "minecraft:chest") break;
     await sleep(50);
   }
+  const prior = { wait_mode: "attention", job_id: job.job_id, watch_items: [item, dirt], after, compact: true };
+  const beforeWindow = (await call("get_events", { ...prior, want_delta: true })).brief_state;
   const open = await call("plan_submit", { request_id: "decision-window",
     steps: [{ id: "open", type: "open_container", pos }, { id: "hold", type: "wait", ticks: 300 }] });
   let window;
@@ -39,12 +41,22 @@ export async function verifyDecision({ call, check, command, query, item, dirt, 
     active.menu.container_id === window.container_id && active.off_hand.count === 5 && active.inventory_counts[item] === 2 &&
     previous.selection === "explicit" && previous.job.job_id === query.job_id && previous.job.receipt_version === job.receipt_version,
     "decision switches jobs without reusing the previous baseline or counting offhand, and matches the open menu");
+  const afterWindow = (await call("get_events", { ...prior, base_id: beforeWindow.snapshot_id })).brief_state;
+  check(afterWindow.mode === "full" && afterWindow.job.job_id === job.job_id,
+    "the same job and stock selection cannot reuse a wait snapshot after a menu change");
+  const waiting = (await call("get_events", { wait_s: 0 })).brief_state;
+  check(waiting.mode === "full" && waiting.job.job_id === open.job_id && !waiting.inventory_counts,
+    "switching the watched job replaces the previous confirmed baseline and stock selection");
   await call("protection", { action: "set_private_chest", pos });
   const redacted = await call("observe", { ...args, base_id: active.snapshot_id });
   check(redacted.mode === "full" && redacted.job_state === "unreadable" &&
     !redacted.job.step && !redacted.job.step_id && !redacted.job.recent_op &&
     redacted.menu.state === "unreadable" && !redacted.menu.carried && !redacted.menu.slots,
     "revoking access invalidates a decision baseline and conceals both the original target and the window");
+  const denied = (await call("get_events", { wait_s: 0, ack_snapshot: waiting.snapshot_id })).brief_state;
+  check(denied.mode === "full" && denied.job.job_id === open.job_id && !denied.job.step_id &&
+    !denied.job.step_input && !denied.job.recent_op && !denied.job.detail && !denied.job.blocking_ops,
+    "wait recovery after revocation cannot disclose old steps, operations or targets");
   await call("stop", { reason: "decision test cleanup" });
   await call("protection", { action: "remove_private_chest", pos });
   command("item replace entity @a weapon.offhand with minecraft:air");

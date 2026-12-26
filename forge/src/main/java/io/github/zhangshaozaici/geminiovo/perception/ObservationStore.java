@@ -118,12 +118,47 @@ public final class ObservationStore {
     }
 
     private record DeltaBaselineEntry(
-        String snapshotId,
+        long sequence,
+        Reader reader,
         DeltaScopeIdentity identity,
         long tick,
         Map<String, Object> payload,
-        int estimatedBytes
+        long estimatedBytes
     ) {}
+
+    /** Scope snapshots to a live reader without retaining its transport, credentials or job interests. */
+    public final class Reader implements AutoCloseable {
+        private boolean closed;
+        public record Brief(long sequence, @Nullable String baseId) {}
+        @Nullable private Brief retained;
+
+        /** An event cursor alone says nothing about whether the host still holds the matching facts. */
+        @Nullable public Brief brief(@Nullable String acknowledged, boolean reset) {
+            synchronized (deltaLock) {
+                // After losing its cache the client needs full replies until a new read is acknowledged.
+                if (reset) retained = new Brief(deltaSnapshotSeq.get(), null);
+                if (acknowledged != null) {
+                    DeltaBaselineEntry entry = deltaBaselines.get(acknowledged);
+                    if (entry == null || entry.reader() != this || !"brief".equals(entry.identity().scope())
+                        || retained != null && entry.sequence() < retained.sequence())
+                        return new Brief(0, null);
+                    retained = new Brief(entry.sequence(), acknowledged);
+                }
+                return retained;
+            }
+        }
+
+        @Override public void close() {
+            synchronized (deltaLock) {
+                closed = true;
+                deltaBaselines.values().removeIf(entry -> {
+                    if (entry.reader() != this) return false;
+                    deltaBaselineBytes -= entry.estimatedBytes();
+                    return true;
+                });
+            }
+        }
+    }
 
     public record ReadCacheKey(
         long tick,
@@ -373,14 +408,23 @@ public final class ObservationStore {
         boolean wantDelta,
         Map<String, Object> freshFullPayload
     ) {
+        return encodeIncrementalResponse(null, identity, tick, requestedBaseId, wantDelta, freshFullPayload);
+    }
+
+    public Map<String, Object> encodeIncrementalResponse(
+        @Nullable Reader reader, DeltaScopeIdentity identity, long tick, @Nullable String requestedBaseId,
+        boolean wantDelta, Map<String, Object> freshFullPayload
+    ) {
         boolean hasBaseId = requestedBaseId != null && !requestedBaseId.isBlank();
         if (!wantDelta && !hasBaseId) {
             return freshFullPayload;
         }
         Map<String, Object> frozenFresh = freezeMap(freshFullPayload);
-        String snapshotId = deltaPrefix + deltaSnapshotSeq.getAndIncrement();
+        long sequence = deltaSnapshotSeq.getAndIncrement();
+        String snapshotId = deltaPrefix + sequence;
         long activeVersion = snapshotVersion.get();
-        int freshBytes = compactJsonBytes(frozenFresh);
+        // The query can be much larger than its result, especially for an unknown identifier.
+        long freshBytes = (long) compactJsonBytes(frozenFresh) + compactJsonBytes(identity);
 
         if (Boolean.FALSE.equals(frozenFresh.get("ok"))) {
             return buildFullIncrementalResponse(snapshotId, "requested_full", frozenFresh);
@@ -393,7 +437,7 @@ public final class ObservationStore {
             synchronized (deltaLock) {
                 base = deltaBaselines.get(requestedBaseId);
             }
-            if (base == null) {
+            if (base == null || base.reader() != reader) {
                 fullReason = identity.policyVersion() != activeVersion ? "policy_changed" : "missing_base";
             } else if (base.identity().policyVersion() != activeVersion
                 || base.identity().policyVersion() != identity.policyVersion()) {
@@ -412,9 +456,9 @@ public final class ObservationStore {
         if (!Boolean.FALSE.equals(frozenFresh.get("ok"))
             && identity.policyVersion() == snapshotVersion.get()
             && freshBytes <= MAX_DELTA_BASELINE_BYTES) {
-            DeltaBaselineEntry entry = new DeltaBaselineEntry(snapshotId, identity, tick, frozenFresh, freshBytes);
+            DeltaBaselineEntry entry = new DeltaBaselineEntry(sequence, reader, identity, tick, frozenFresh, freshBytes);
             synchronized (deltaLock) {
-                if (identity.policyVersion() == snapshotVersion.get()) {
+                if (identity.policyVersion() == snapshotVersion.get() && (reader == null || !reader.closed)) {
                     DeltaBaselineEntry prev = deltaBaselines.put(snapshotId, entry);
                     if (prev != null) {
                         deltaBaselineBytes -= prev.estimatedBytes();
@@ -949,7 +993,7 @@ public final class ObservationStore {
         return val;
     }
 
-    private static int compactJsonBytes(Map<String, Object> payload) {
+    private static int compactJsonBytes(Object payload) {
         return COMPACT_GSON.toJson(payload).getBytes(StandardCharsets.UTF_8).length;
     }
 
