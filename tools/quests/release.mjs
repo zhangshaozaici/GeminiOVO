@@ -1,0 +1,200 @@
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { access, copyFile, cp, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { createInterface } from "node:readline";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { bookJourney } from "./book.mjs";
+import { initiative } from "./initiative.mjs";
+import { verifyRevocation } from "./revocation.mjs";
+import { alternateBook, measureSession } from "./session.mjs";
+
+const fixture = fileURLToPath(new URL("./fixture/", import.meta.url));
+const win = process.platform === "win32";
+const jdk = name => path.join(process.env.JAVA_HOME, "bin", win ? name + ".exe" : name);
+const dependencies = [
+  "architectury-9.2.14-forge", "ftb-library-forge-2001.2.12", "ftb-teams-forge-2001.3.2",
+  "ftb-quests-forge-2001.4.21", "item-filters-forge-2001.1.0-build.59", "ftb-xmod-compat-forge-2.1.3"
+].map(name => name + ".jar");
+
+async function compileWitness(dir, argsFile, version) {
+  const options = await readFile(path.join(dir, argsFile), "utf8");
+  const legacy = options.match(/^-DlegacyClassPath=(.+)$/m)?.[1].trim();
+  const mappings = options.match(/^--fml.mcpVersion (.+)$/m)?.[1].trim();
+  if (!legacy || !mappings) throw Error("Expected a standard Forge server installation");
+  const server = version("minecraft_version") + "-" + mappings;
+  const build = version("minecraft_version") + "-" + version("forge_version");
+  const classes = [
+    legacy, "mods/*", "libraries/net/minecraft/server/" + server + "/server-" + server + "-srg.jar",
+    ...["forge", "fmlcore", "javafmllanguage", "fmlloader"].map(name =>
+      "libraries/net/minecraftforge/" + name + "/" + build + "/*")
+  ].join(path.delimiter);
+  await mkdir(path.join(dir, "witness", "META-INF"), { recursive: true });
+  await copyFile(path.join(fixture, "mods.toml"), path.join(dir, "witness", "META-INF", "mods.toml"));
+  await writeFile(path.join(dir, "witness", "pack.mcmeta"),
+    JSON.stringify({ pack: { pack_format: 15, description: "Disposable quest witness" } }));
+  const settings = { cwd: dir, windowsHide: true, stdio: "inherit" };
+  execFileSync(jdk("javac"), ["-cp", classes, "-proc:none", "-encoding", "UTF-8",
+    "-d", "witness", path.join(fixture, "Probe88.java")], settings);
+  execFileSync(jdk("jar"), ["cf", "mods/probe88.jar", "-C", "witness", "."], settings);
+}
+
+export async function verifyQuestServers(ctx) {
+  const { root, dir, version, check, open, close, call, consoleCmd, sleep } = ctx;
+  if (!process.env.JAVA_HOME || !/^javac 17\./.test(execFileSync(jdk("javac"), ["-version"], { windowsHide: true })))
+    throw Error("Set JAVA_HOME to a JDK 17 installation");
+  const source = path.resolve(process.env.GEMINI_OVO_QUEST_SERVER);
+  const build = version("minecraft_version") + "-" + version("forge_version");
+  const argsFile = "libraries/net/minecraftforge/forge/" + build + "/" + (win ? "win" : "unix") + "_args.txt";
+  const jar = [version("mod_id"), version("minecraft_version"), version("mod_version")].join("-") + ".jar";
+  const release = await readFile(path.join(root, "build", "libs", jar)).catch(() => {
+    throw Error("Build the release JAR with node tools/check.mjs first");
+  });
+  for (const file of [argsFile, ...dependencies.map(name => "mods/" + name)]) {
+    await access(path.join(source, file)).catch(() => { throw Error("Missing GEMINI_OVO_QUEST_SERVER/" + file); });
+  }
+  check(true, "one packaged build for both environments", {
+    sha256: createHash("sha256").update(release).digest("hex"), dependencies,
+    onlineAgent: "unmeasured", clientView: "unmeasured", hostUsage: "unmeasured"
+  });
+
+  const owner = JSON.parse(await readFile(path.join(dir, "home", "binding.json"))).owner_uuid;
+  const base = path.join(dir, "book");
+  let plainSchema;
+  async function run(name, journey, setup) {
+    const plain = name === "plain";
+    const folder = path.join(dir, name);
+    const home = path.join(folder, "home");
+    const mods = path.join(folder, "mods");
+    const libs = path.join(folder, "libraries");
+    await mkdir(home, { recursive: true });
+    await copyFile(path.join(dir, "home", "binding.json"), path.join(home, "binding.json"));
+    await copyFile(path.join(dir, "eula.txt"), path.join(folder, "eula.txt"));
+    await writeFile(path.join(folder, "server.properties"), (await readFile(path.join(dir, "server.properties"), "utf8")) +
+      'online-mode=false\nenforce-secure-profile=false\n' +
+      'generator-settings={"layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:dirt","height":2},{"block":"minecraft:grass_block","height":1}],"biome":"minecraft:plains"}\n');
+    await symlink(path.join(source, "libraries"), libs, "junction");
+    let last;
+    const results = [];
+    async function probe(op = "inspect") {
+      consoleCmd("probe88 " + op);
+      for (let i = 0; i < 200; i++) {
+        if (results.length) {
+          const result = JSON.parse(results.shift());
+          if (result.error) throw Error("Fixture failed on " + op + " " + result.error);
+          return result;
+        }
+        await sleep(50);
+      }
+      throw Error("Fixture timeout on " + op);
+    }
+    async function launch() {
+      await rm(path.join(home, "runtime-endpoint.json"), { force: true });
+      const now = await open(folder, () => {
+        const child = spawn(jdk("java"), [
+          "-Dprobe88.owner=" + owner, "-Xmx2G", "-Xms512m", "-Dfile.encoding=UTF-8",
+          "-Dgeminiovo.mcp.port=0", "-Dgeminiovo.home=" + home,
+          "-Xlog:class+load=info:file=classes.log", "@" + argsFile, "nogui"
+        ], { cwd: folder, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_FORGE_HOME: home } });
+        createInterface({ input: child.stdout }).on("line", line => {
+          if (line.includes("PROBE88=")) results.push(line.split("PROBE88=")[1].trim());
+        });
+        return child;
+      }, !!last);
+      if (last) check(now.world === last.world && now.instance !== last.instance, "reopened the same FTB save in a new process");
+      const flags = { ...ctx, dir: folder, home, probe, plain, launch, definitions: now.definitions };
+      const schema = Buffer.byteLength(JSON.stringify({ tools: now.definitions }));
+      if (plain) plainSchema = schema;
+      if (folder === base) check(schema > plainSchema, "first tool definitions in UTF-8",
+        { plainBytes: plainSchema, installedBytes: schema, addedBytes: schema - plainSchema });
+      if (!last) await beforeJoin(flags);
+      last = now;
+      await call("companion_join");
+      const status = await call("companion_status");
+      check(status.companion_present && status.alive && status.position, name + " joined");
+      return flags;
+    }
+    try {
+      if (plain || folder === base) {
+        await mkdir(mods);
+        if (!plain) {
+          for (const file of dependencies) await copyFile(path.join(source, "mods", file), path.join(mods, file));
+          await cp(path.join(fixture, "book"), path.join(folder, "config/ftbquests/quests"), { recursive: true });
+          await compileWitness(folder, argsFile, version);
+        }
+        await writeFile(path.join(mods, jar), release);
+      } else {
+        for (const file of ["mods", "config/ftbquests/quests", "world"])
+          await cp(path.join(base, file), path.join(folder, file), { recursive: true });
+      }
+      if (setup) await setup(folder);
+      const flags = await launch();
+      await journey(flags);
+    } finally {
+      try { await close(); } finally { await unlink(libs); }
+    }
+    const log = await readFile(path.join(folder, "classes.log"), "utf8");
+    check(log.includes("geminiovo.quest.QuestBook ") && /dev\.ftb\.mods\.ftbquests\./.test(log) === !plain,
+      name + " FTB class loading matches the installation");
+  }
+
+  await run("plain", plainJourney);
+  await run("book", smoke);
+  await run("facts", bookJourney);
+  for (const mode of ["full", "focused"]) await run(mode, ctx => measureSession(ctx, mode), alternateBook);
+  await run("initiative", async flags => {
+    await initiative(flags);
+    await verifyRevocation(flags);
+  });
+  const { continuity } = await import("./continuity.mjs");
+  await run("continuity", continuity);
+}
+
+const mentionsBook = value => /ftbquests|\bquest[s_]|任务书/i.test(JSON.stringify(value));
+async function beforeJoin({ definitions, plain, call, rpc, check }) {
+  const scopes = definitions.find(t => t.name === "observe").inputSchema.properties.scope.enum;
+  check(scopes.includes("quests") === !plain, "quest scope follows the installation");
+  if (plain) {
+    const r = await rpc("tools/call", { name: "observe", arguments: { scope: "quests" } });
+    check(!mentionsBook(definitions) && JSON.parse(r.content[0].text).error_code === "INVALID_PARAMS",
+      "no quest guidance, a forced quest request is rejected");
+  } else {
+    check((await call("observe", { scope: "quests" })).quests.status === "not_ready",
+      "an absent player is not an empty book");
+  }
+}
+
+async function smoke({ call, check }) {
+  const inventory = await call("observe", { scope: "inventory" });
+  check(!mentionsBook(inventory), "ordinary observations stay independent of the book");
+  const origin = (await call("companion_status")).position;
+  const dest = { ...origin, x: origin.x + 3 };
+  const result = await call("plan_submit", { request_id: "smoke", goal: "walk then turn", wait_s: 12,
+    budget: { max_ticks: 200, max_steps: 2, break_budget: 0, place_budget: 0 },
+    steps: [{ id: "go", type: "move_to", pos: dest, range: 0.6 }, { id: "turn", type: "look_at", pos: origin }] });
+  const query = await call("plan_query", { request_id: "smoke", detail: "summary" });
+  const now = await call("companion_status");
+  check(result.status === "completed" && query.status === "completed" && query.completed_steps === 2 &&
+    now.position.x === dest.x && now.position.z === dest.z, "ordinary plans still move and turn", { steps: 2 });
+}
+
+async function plainJourney(ctx) {
+  const { call, check, consoleCmd } = ctx;
+  const idle = (after, wait_s = 4) => call("get_events", { after, wait_s, wait_mode: "initiative", compact: true });
+  const scene = r => r.events.findLast(e => e.type === "idle_scene");
+  const status = async () => call("companion_status", { include_metrics: true });
+  const before = await status();
+  const first = await idle((await call("get_events")).cursor);
+  const quiet = await idle(first.cursor, 2);
+  const waiting = idle(quiet.cursor);
+  const { x, y, z } = before.position;
+  consoleCmd("summon minecraft:item " + [x + 6.5, y + 0.2, z + 0.5].join(" ") +
+    ' {Item:{id:"minecraft:clay_ball",Count:4b},PickupDelay:0s}');
+  const change = await waiting;
+  const after = await status();
+  check(scene(first)?.scene_id && !quiet.events.length && !quiet.brief_state &&
+    scene(change)?.drops?.["minecraft:clay_ball"] === 4 && !mentionsBook([before, first, quiet, change, after]) &&
+    after.metrics.timing.observe?.count === before.metrics.timing.observe?.count,
+    "plain idle waits stay quiet until a real change, with no observations");
+  await smoke(ctx);
+}

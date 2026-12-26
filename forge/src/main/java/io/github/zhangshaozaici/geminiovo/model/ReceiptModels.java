@@ -68,6 +68,7 @@ public final class ReceiptModels {
         BUDGET_EXHAUSTED("budget_exhausted"),
         DELIVERY_UNCONFIRMED("delivery_unconfirmed"),
         WORLD_INTERRUPTED("world_interrupted"),
+        DIRECTION_CHANGED("direction_changed"),
         AMBIGUOUS_SLOT("ambiguous_slot"),
         RECIPE_UNAVAILABLE("recipe_unavailable"),
         DANGER_RETREAT("danger_retreat");

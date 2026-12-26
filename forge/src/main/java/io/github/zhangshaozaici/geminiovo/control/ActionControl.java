@@ -62,6 +62,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 /**
  * Single authoritative execution controller bridging Kotlin PlanEngine and Java ActionExecutor.
@@ -291,6 +292,7 @@ public final class ActionControl {
 
     public static final class JobEntry {
         @Nullable private JobScope scope;
+        @Nullable private BooleanSupplier directionCurrent;
         private final BlockGoals goals = new BlockGoals();
         @Nullable private BlockInput blockInput;
         @Nullable private BlockGoals.Report blockGoals;
@@ -1155,7 +1157,7 @@ public final class ActionControl {
 
     public synchronized boolean isActiveJobClearAllowed() {
         PlanStepDto step = activeStepOrNull();
-        return step != null && Boolean.TRUE.equals(step.allowClear());
+        return step != null && Boolean.TRUE.equals(step.allowClear()) && directionCurrent(jobsById.get(activeJobId));
     }
 
     public synchronized int getActiveJobRemainingBreakBudget() {
@@ -1407,6 +1409,12 @@ public final class ActionControl {
 
     public SubmitOutcome submitPrepared(PreparedRequest request, boolean companionPresent, @Nullable CompanionPlayer companion,
                                         boolean currentContext, boolean hasPositionBatch, @Nullable PositionSets batches) {
+        return submitPrepared(request, companionPresent, companion, currentContext, hasPositionBatch, batches, null);
+    }
+
+    public SubmitOutcome submitPrepared(PreparedRequest request, boolean companionPresent, @Nullable CompanionPlayer companion,
+                                        boolean currentContext, boolean hasPositionBatch, @Nullable PositionSets batches,
+                                        @Nullable BooleanSupplier directionCurrent) {
         synchronized (this) {
             String requestId = request.requestId(), payloadHash = request.signature();
             RequestDedupIndex.LookupResult dup = dedupIndex.lookup(requestId, payloadHash);
@@ -1468,6 +1476,7 @@ public final class ActionControl {
                     .withSteps(plan.steps);
             }
             entry.batches = batches;
+            entry.directionCurrent = directionCurrent;
             if (objective != null) entry.objectiveMemory = new ObjectiveController.Memory();
             jobsById.put(jobId, entry);
             jobsByRequestId.put(requestId, entry);
@@ -1794,24 +1803,48 @@ public final class ActionControl {
         if (changed) notifyStateChanged();
     }
 
+    private void invalidateActive(JobEntry entry, PauseReason reason, String detail, String rule) {
+        var state = entry.state;
+        entry.state = state.recordDecision(JobStatus.INVALIDATED, reason, detail, state.getStepIndex(),
+            state.getCompletedSteps(), state.getExecutedActionCount(), state.getTicksElapsed(), false, -1L,
+            state.getSteps(), state.getLoopIterations(), rule);
+        entry.settledAtMs = System.currentTimeMillis();
+        lastCompletedTaskDurationMs = Math.max(1L, entry.settledAtMs - entry.submittedAtMs);
+        clearJobVolatileState(entry);
+        activeJobId = null;
+        clearLastExecStatus();
+        clearLocalWatch();
+        syncDedup(entry);
+        publishSettlement(entry);
+    }
+
+    private boolean directionCurrent(JobEntry entry) {
+        if (entry.directionCurrent == null) return true;
+        // Re-read the local authority before the scoped callback, including rescue and
+        // resumption. Ordinary jobs have no direction and never perform this extra I/O.
+        ownerRegistry.reload();
+        if (entry.directionCurrent.getAsBoolean()) return true;
+        // Once a check fails, restoring permissions or resuming a suspended step needs a fresh choice.
+        entry.directionCurrent = () -> false;
+        return false;
+    }
+
+    private boolean invalidateStaleDirection(JobEntry entry, @Nullable CompanionPlayer companion) {
+        if (directionCurrent(entry)) return false;
+        cleanupStepTransition(TransitionKind.CANCEL_OR_INVALIDATE, companion);
+        invalidateActive(entry, PauseReason.DIRECTION_CHANGED,
+            "Direction or access changed. Recheck current facts before choosing again.", "invalidate_direction");
+        promoteNextEligibleJob();
+        evictTerminalJobsIfNeeded();
+        return true;
+    }
+
     private boolean invalidateActiveAndQueuedJobs(String detail, long currentTick) {
         boolean changed = false;
         if (activeJobId != null) {
             JobEntry entry = jobsById.get(activeJobId);
             if (entry != null && !entry.state.getStatus().isTerminal()) {
-                entry.state = entry.state.recordDecision(
-                    JobStatus.INVALIDATED, PauseReason.WORLD_INTERRUPTED, detail,
-                    entry.state.getStepIndex(), entry.state.getCompletedSteps(),
-                    entry.state.getExecutedActionCount(), entry.state.getTicksElapsed(),
-                    false, -1L, entry.state.getSteps(), entry.state.getLoopIterations(),
-                    "invalidate_world_interrupt"
-                );
-                entry.settledAtMs = System.currentTimeMillis();
-                lastCompletedTaskDurationMs = Math.max(1L, entry.settledAtMs - entry.submittedAtMs);
-                clearJobVolatileState(entry);
-                activeJobId = null;
-                syncDedup(entry);
-                publishSettlement(entry);
+                invalidateActive(entry, PauseReason.WORLD_INTERRUPTED, detail, "invalidate_world_interrupt");
                 changed = true;
             }
             activeJobId = null;
@@ -1990,6 +2023,7 @@ public final class ActionControl {
 
             if (invalidateChangedScope(worldId, level, currentTick, companion)) return;
             if (!cancelling && executor.hasActiveStep() && ((companion != null && companion.isAlive()) || driverMode)) {
+                if (invalidateStaleDirection(entry, companion)) return;
                 ActionExecutor.TickOutcome out = driverMode
                     ? stepDriverForTest.tick(entry.jobId, entry.state.getPlanRev(), activeStepOrNull(), currentTick)
                     : executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
@@ -2006,6 +2040,8 @@ public final class ActionControl {
 
             for (int chainIter = 0; chainIter < maxChainIterations; chainIter++) {
                 if (invalidateChangedScope(worldId, level, currentTick, companion)) return;
+                // Let the planner account for a finished input before deciding whether to start the next.
+                if (lastExecStatus == StepExecutionStatus.IDLE && invalidateStaleDirection(entry, companion)) return;
                 PlanState curState = entry.state;
                 invalidateStaleStepOutputs(entry, companion, level, worldId);
                 // Objective actions have no from_step_ref. The journal alone owns their effects.
@@ -2787,6 +2823,7 @@ public final class ActionControl {
     }
 
     private void clearJobVolatileState(JobEntry entry) {
+        entry.directionCurrent = null;
         entry.objectiveMemory = null;
         entry.suspendedStep = null;
         entry.confirmedStepOutputs.clear();

@@ -2,13 +2,15 @@
 
 GeminiOVO 是一个 Minecraft Forge 模组，能让你常用的 AI 加入存档，和你一起玩生存。
 
-**[下载 2.1.0 版模组](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.1.0/geminiovo-1.20.1-2.1.0.jar)** · [更新说明](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.1.0) · [English](README_EN.md)
+**[下载 2.2.0 版模组](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.2.0/geminiovo-1.20.1-2.2.0.jar)** · [更新说明](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.2.0) · [English](README_EN.md)
 
 > 我来砍树。你帮我捡原木，做一张工作台，剩下的木头放进门口的箱子。
 
 伙伴有自己的背包。你在游戏里跟它说一声，就能看着它走过去捡东西、打开箱子。想让它停下？输入 `/geminiovo stop`，然后就能交代别的事。
 
-**2.1 新增了自主行动。** 比如你在矿洞里挖掉一块煤矿石，空闲的伙伴可以自己决定过去捡煤，不用等你开口。记得让 AI 客户端保持在线。
+**2.2 支持按任务书分工。** 装有兼容的 FTB Quests 时，保持 AI 客户端在线，伙伴就能查看可见任务和团队进度，空闲时挑一条支线接着做。伙伴只读任务书，不会替你交物或领奖。没装 FTB Quests 也能照常玩。
+
+伙伴还能记住自己动过哪些方块。一起搭平台时，它会核对你已经补好的位置，在授权和预算内选择绕路、清障或搭桥。
 
 ## 第一次一起玩
 
@@ -18,7 +20,7 @@ GeminiOVO 是一个 Minecraft Forge 模组，能让你常用的 AI 加入存档�
 
 **1. 安装模组**
 
-先退出游戏。从启动器打开你要玩的游戏或整合包的目录，把 `geminiovo-1.20.1-2.1.0.jar` 放进里面的 `mods` 文件夹。升级时移出旧版 JAR。
+先退出游戏。从启动器打开你要玩的游戏或整合包的目录，把 `geminiovo-1.20.1-2.2.0.jar` 放进里面的 `mods` 文件夹。升级时移出旧版 JAR。使用 stdio 的玩家请一并更新[桥接脚本](plugin/forge-mcp-bridge.mjs)。
 
 **2. 进入单人世界**
 

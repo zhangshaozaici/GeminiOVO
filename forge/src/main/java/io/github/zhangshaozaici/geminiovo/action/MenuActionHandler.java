@@ -575,6 +575,20 @@ final class MenuActionHandler {
         return handleCraftStepResult(companion, craftRes, currentTick);
     }
 
+    // No new clicks, menu reads or cleanup after revocation. Only the batch already in the
+    // grid is unresolved. Unstarted batches and pre-existing stock are not operation effects.
+    void settleInterruptedCraft(CraftingAndSmelting.PendingCraftState pending, long tick) {
+        var prepared = pending.prepared();
+        var lookup = prepared.lookup();
+        if (pending.confirmedOutput() > 0 && prepared.beforeSnapshot() != null) {
+            int count = pending.confirmedOutput();
+            exec.recordOp("craft", EffectsState.CONFIRMED, count, count,
+                "Verified output from " + pending.batchesCrafted() + " batch(es) before interruption", tick, lookup.outputItemId());
+        }
+        exec.recordOp("craft", EffectsState.UNKNOWN, lookup.outputCount() / lookup.batches(), 0,
+            "Grid filled, result not collected before interruption", tick, lookup.outputItemId());
+    }
+
     private TickOutcome handleCraftStepResult(
         CompanionPlayer companion, CraftingAndSmelting.CraftStepResult craftRes, long currentTick
     ) {

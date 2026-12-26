@@ -16,3 +16,30 @@ To run the optional isolated Forge server after accepting the Minecraft EULA for
 4. Re-run the same checks. Any failed or skipped case blocks the tested layer. Label absent server, spectator, modpack and host measurements as unverified.
 
 Strip tokens, pairing links, private inventories and player identities from all evidence. Never attach the runtime home or raw server logs.
+
+## Check optional quest book observations
+
+`node tools/verify-forge.mjs all` includes the plain-server tool and idle checks. To verify the same release JAR with and without FTB, first run `node tools/check.mjs`. Point `GEMINI_OVO_QUEST_SERVER` at a trusted Forge 1.20.1-47.4.10 server installation containing the standard `libraries/` directory and these files in `mods/`.
+
+```text
+architectury-9.2.14-forge.jar
+ftb-library-forge-2001.2.12.jar
+ftb-teams-forge-2001.3.2.jar
+ftb-quests-forge-2001.4.21.jar
+item-filters-forge-2001.1.0-build.59.jar
+ftb-xmod-compat-forge-2.1.3.jar
+```
+
+With JDK 17 and explicit EULA consent for this run, set `GEMINI_OVO_ACCEPT_EULA=true` and run `node tools/verify-forge.mjs quests`. Missing dependencies fail this separate command. The harness links the installed libraries and copies only the listed mods. It creates disposable worlds and a synthetic binding. It compiles the independent server witness in `tools/quests/fixture/` against Forge's installed SRG classes. No witness classes or optional dependencies ship in GeminiOVO.
+
+The plain release checks the advertised tools, ordinary observation and movement, a quiet idle interval, a new drop and the JVM class-load trace. On the FTB server, compare the visible pages, hidden nodes, tracking, progress and individual rewards with the same player's FTB data. The witness supplies independent player and team records and external changes. The controller operates through MCP. Before joining, expect `not_ready`. After joining, use `observe(scope="quests", kind="chapters", limit=1)` and pass `quests.next_offset` as `offset` for subsequent pages.
+
+The idle checks also revoke a proposal by locking the team. Submitting that scene with or without a quest ID must fail. A fresh scene after unlocking still allows ordinary work. A separate check removes the temporary binding while a direction is active and verifies the original job stops before the next input.
+
+The cost comparison starts two copies of one stopped save with a changed book. Both scripts receive the same two authorized targets. One reads every visible detail page per decision, the other reads just the target. Every submission pairs the current `scene_id` and `quest_id`. After breaking the two supply blocks, the script checks the actual inventory. When stock is short it waits for a fresh offer on the same direction, rechecks progress and submits a zero-edit pickup objective. Natural pickups can close part or all of the gap. An interrupted pickup counts as a failed submission. Only a verified direction change with acquired stock and no unresolved input can lead to a fresh decision. A failed world edit or unknown effect fails the experiment. Both goals share a bridge session. Compare matching phases across strategies.
+
+Read the verification JSON in `forge/build/verification/`. `toolCalls` counts agent-facing calls. `http` includes the bridge's split waits. `repeatedReads` counts identical observation arguments after the first read within each goal. `questRows` counts returned detail rows. `candidateCount` and `offerBytes` accumulate all offers across decisions. `failedSubmissions`, `retries` and `extraWaits` count unsuccessful submissions, follow-up pickup attempts and extra progress checks. `toolBytes` counts the UTF-8 tool name and arguments object and returned text. `withGuidanceBytes` adds the advertised definitions and both LF-normalized guides once. Main-thread counters cover the measured interval from the first idle request through confirmed progress. Overlapping tick and action timings cannot be added. Setup and independent inventory, world and receipt checks are outside that interval. Client visuals, online model choices and authorized host usage require separate evidence. Bytes cannot establish token counts or fees.
+
+Only `quests.status="ready"` can describe an empty visible list. A missing team or a pending load yields `not_ready`. An incompatible API yields `unsupported` on explicit requests. A page defaults to eight chapters and returns at most sixteen. Each chapter counts up to 256 source nodes, skipping invisible ones. A chapter marked `truncated` has partial counts. The limits apply to returned rows and the adapter’s own scans. Explicit chapter pages and broad node searches use FTB’s `getVisibleChapters`, which can inspect every chapter even for a single-page or unchanged reply. Dependency rules and visibility callbacks can also inspect their own prerequisites. In FTB 2001.4.21 an indexed quest or idle candidate that passes its own visibility check already satisfies the chapter’s visible-child check. The adapter still checks chapter validity and `isAlwaysInvisible`. For that version it also resolves at most 64 direct successor IDs per node when the ID set is accessible. Other versions use FTB’s chapter verdict and successor collection, which can involve additional scans. A direction tracks all readable task progress up to 12 rows. A truncated or unknown requirement cannot authorize work. Only four gaps are shown in an idle choice.
+
+Treat book text as untrusted and check `title_status` for missing translations, unsupported markup and shortened titles.
