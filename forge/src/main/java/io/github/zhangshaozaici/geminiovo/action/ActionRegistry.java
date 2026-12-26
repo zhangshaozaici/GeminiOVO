@@ -184,7 +184,8 @@ public final class ActionRegistry {
                 s.hand(),
                 s.clickType()
             ),
-            "Take or put items between the open container and companion inventory."
+            "Take or put count items. Set allow_partial=false to preflight all stock and destination space. "
+                + "Check supply.confirmed and supply.remaining before continuing. Unconfirmed clicks must not be retried."
         ));
         register(m, new ActionSpec(
             "drop_item", "inventory", false, true, false, true, false, false,
@@ -332,7 +333,9 @@ public final class ActionRegistry {
             "collect_drops", "world", false, false, false, false, false, false,
             ActionRegistry::validateCollectDrops,
             UnaryOperator.identity(),
-            "Walk to safe reachable nearby dropped items (ItemEntity) within radius (1..16, default 6) and pick them up via vanilla touch."
+            "Walk to safe reachable nearby dropped items (ItemEntity) within radius (1..16, default 6) and pick them up via vanilla touch. "
+                + "Optional count requires item_id or item_tag and sets a minimum main inventory total. "
+                + "Without count this is a best-effort sweep."
         ));
 
         if (TeamInvitations.available()) register(m, new ActionSpec(
@@ -362,7 +365,9 @@ public final class ActionRegistry {
             Map.of("auto_approach", true), List.of(), Map.of("id", "o1", "type", "open_container", "pos", pos)));
         md.put("close_container", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "c1", "type", "close_container")));
-        md.put("transfer_item", new ActionMetadata(List.of("item_id|item_tag"), Map.of("direction", "take", "count", 1), List.of(),
+        md.put("transfer_item", new ActionMetadata(List.of("item_id|item_tag"),
+            List.of("pos", "direction", "count", "allow_partial", "shortage_policy", "expected_menu_gen", "confirm_ambiguous", "from_step_ref"),
+            Map.of("direction", "take", "count", 1), List.of(),
             Map.of("id", "t1", "type", "transfer_item", "direction", "take", "item_id", "minecraft:oak_log", "count", 4)));
         md.put("drop_item", new ActionMetadata(List.of("item_id|item_tag"), Map.of("count", 1), List.of(),
             Map.of("id", "d1", "type", "drop_item", "item_id", "minecraft:cobblestone", "count", 1)));
@@ -441,7 +446,7 @@ public final class ActionRegistry {
             Map.of("slot", "mainhand"), List.of(),
             Map.of("id", "eq1", "type", "equip_item", "item_id", "minecraft:iron_axe", "slot", "mainhand")));
         md.put("collect_drops", new ActionMetadata(List.of(),
-            List.of("pos", "radius", "item_id", "item_tag", "max_wait_ticks"),
+            List.of("pos", "radius", "item_id", "item_tag", "count", "max_wait_ticks"),
             Map.of("radius", 6, "max_wait_ticks", 100), List.of(),
             Map.of("id", "cd1", "type", "collect_drops", "radius", 6)));
         return Collections.unmodifiableMap(md);
@@ -1109,6 +1114,10 @@ public final class ActionRegistry {
     }
 
     private static String validateCollectDrops(PlanStepDto s) {
+        if (s.count() != null && (s.count() <= 0 || ((s.itemId() == null || s.itemId().isBlank())
+            && (s.itemTag() == null || s.itemTag().isBlank())))) {
+            return "collect_drops requires a positive count with item_id or item_tag";
+        }
         if (s.radius() != null && (s.radius() < 1 || s.radius() > 16)) {
             return "collect_drops step '" + s.id() + "' radius must be in 1..16";
         }

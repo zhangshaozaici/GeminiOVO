@@ -304,6 +304,16 @@ public final class ReceiptModels {
         }
     }
 
+    /** Last supply decision. Pickup targets measure live main inventory, transfers measure verified moves. */
+    public record SupplyProgress(String stepId, String kind, String item, int target, int confirmed,
+                                 String state, String concreteItem) {
+        public SupplyProgress(String stepId, String kind, String item, int target, int confirmed, String state) {
+            this(stepId, kind, item, target, confirmed, state, "");
+        }
+
+        public int remaining() { return Math.max(0, target - confirmed); }
+    }
+
     public record JobReceiptView(
         EffectsState effects,
         EvidenceSource evidenceSource,
@@ -313,8 +323,16 @@ public final class ReceiptModels {
         int deliveredCount,
         int pendingUnknownCount,
         int deficitCount,
-        List<OperationReceiptView> operations
+        List<OperationReceiptView> operations,
+        @Nullable SupplyProgress supply
     ) {
+        public JobReceiptView(EffectsState effects, EvidenceSource evidenceSource, int takenCount, int putCount,
+                              int droppedCount, int deliveredCount, int pendingUnknownCount, int deficitCount,
+                              List<OperationReceiptView> operations) {
+            this(effects, evidenceSource, takenCount, putCount, droppedCount, deliveredCount, pendingUnknownCount,
+                deficitCount, operations, null);
+        }
+
         public JobReceiptView(
             EffectsState effects,
             EvidenceSource evidenceSource,

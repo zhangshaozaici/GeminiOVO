@@ -166,7 +166,7 @@ data class PlanState @JvmOverloads constructor(
         if (remaining == receipt.deficitCount()) return receipt
         return JobReceiptView(receipt.effects(), receipt.evidenceSource(), receipt.takenCount(),
             receipt.putCount(), receipt.droppedCount(), receipt.deliveredCount(),
-            receipt.pendingUnknownCount(), remaining, receipt.operations())
+            receipt.pendingUnknownCount(), remaining, receipt.operations(), receipt.supply())
     }
 
     fun deliveryGapOr(receipt: JobReceiptView): Int =

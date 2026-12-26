@@ -17,6 +17,14 @@ To run the optional isolated Forge server after accepting the Minecraft EULA for
 
 Strip tokens, pairing links, private inventories and player identities from all evidence. Never attach the runtime home or raw server logs.
 
+## Check pickup, transfer and delivery
+
+With the release JAR built and the EULA accepted for this run, point `GEMINI_OVO_VERIFY_SERVER` at a clean Forge 1.20.1-47.4.10 installation with `libraries/`. Run `node tools/verify-forge.mjs supply`. This uses a temporary world, synthetic players and a server-side witness. The witness checks both inventories, the cursor and actual pickups independently of the job.
+
+An uncounted `collect_drops` is a best-effort sweep. With `item_id` or `item_tag`, `count` sets a minimum main inventory total, including the hotbar. If the companion already holds two and needs three, it waits for one more within `max_wait_ticks` (default 100, capped at 400). A break alone proves no inventory gain.
+
+For `transfer_item`, `count` specifies how many to move. Use `allow_partial=false` to require enough source stock and matching destination space before clicking. Interruption can still leave confirmed moves. Check the latest `supply` in `plan_query` or the selected `job.supply` in `observe(scope="decision")`. Its `kind` distinguishes main stock (`inventory`) from net moves (`take` or `put`). Compare `target`, `confirmed` and `remaining` with the current inventory and `state`. A completed partial move can have a gap. For `unconfirmed`, inspect the current window, cursor and inventories before deciding anything. Only `delivery.received` counts pickups by the bound owner.
+
 ## Check optional quest book observations
 
 `node tools/verify-forge.mjs all` includes the plain-server tool and idle checks. To verify the same release JAR with and without FTB, first run `node tools/check.mjs`. Point `GEMINI_OVO_QUEST_SERVER` at a trusted Forge 1.20.1-47.4.10 server installation containing the standard `libraries/` directory and these files in `mods/`.

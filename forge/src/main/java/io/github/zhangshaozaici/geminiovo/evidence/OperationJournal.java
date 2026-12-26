@@ -3,6 +3,7 @@ package io.github.zhangshaozaici.geminiovo.evidence;
 import io.github.zhangshaozaici.geminiovo.model.BlockChange;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.SupplyProgress;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EvidenceSource;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobReceiptView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.OperationReceiptView;
@@ -47,6 +48,7 @@ public final class OperationJournal {
         boolean hasConfirmedOp = false;
         boolean hasUnknownOp = false;
         boolean historyTruncated = false;
+        @Nullable SupplyProgress supply;
         @Nullable JobReceiptView cachedReceipt = null;
     }
 
@@ -453,6 +455,13 @@ public final class OperationJournal {
         return state != null && state.historyTruncated;
     }
 
+    public synchronized void recordSupply(String jobId, SupplyProgress supply) {
+        var state = stateFor(jobId);
+        if (supply.equals(state.supply)) return;
+        state.supply = supply;
+        state.cachedReceipt = null;
+    }
+
     public synchronized JobReceiptView buildJobReceipt(String jobId) {
         if (jobId == null || jobId.isBlank()) {
             return EMPTY_RECEIPT;
@@ -476,7 +485,7 @@ public final class OperationJournal {
             state.deliveredCount,
             state.pendingDeliveries,
             state.deficitCount,
-            List.copyOf(state.recentOps)
+            List.copyOf(state.recentOps), state.supply
         );
         state.cachedReceipt = built;
         return built;
