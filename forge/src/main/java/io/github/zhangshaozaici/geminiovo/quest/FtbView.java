@@ -13,7 +13,12 @@ import java.util.stream.Collectors;
 
 /** A single game-thread read. Never keep these objects across reads or expose them to the planner. */
 record FtbView(Object file, Object team, ServerPlayer player, UUID viewer, Object definition, Access access) {
-    record Access(UUID teamId, String rank, int permission, boolean locked, boolean rewardsBlocked, String dimension) {}
+    record Access(UUID teamId, String rank, int permission, boolean locked, boolean rewardsBlocked, String dimension) {
+        boolean sameProgressAccess(Access other) {
+            return other != null && teamId.equals(other.teamId) && rank.equals(other.rank)
+                && permission == other.permission && locked == other.locked && dimension.equals(other.dimension);
+        }
+    }
 
     FtbView(Object file, Object team, ServerPlayer player) {
         this(file, team, player, player == null ? null : player.getUUID());

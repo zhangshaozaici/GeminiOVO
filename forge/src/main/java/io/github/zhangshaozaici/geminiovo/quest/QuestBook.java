@@ -27,6 +27,7 @@ public final class QuestBook {
     private final boolean installed;
     @Nullable private AccessIdentity previous;
     private long version;
+    private long directionVersion;
 
     // Weak identity checks neither retain an old world nor rely on a colliding identity hash.
     private record AccessIdentity(WeakReference<Object> file, WeakReference<Object> definition,
@@ -36,18 +37,28 @@ public final class QuestBook {
                 new WeakReference<>(view.team()), view.viewer(), view.access());
         }
 
-        boolean matches(FtbView view) {
+        boolean sameScope(FtbView view) {
             return file.refersTo(view.file()) && definition.refersTo(view.definition()) && team.refersTo(view.team())
-                && Objects.equals(viewer, view.viewer()) && Objects.equals(access, view.access());
+                && Objects.equals(viewer, view.viewer());
         }
     }
 
     long accessVersion(FtbView view) {
-        if (previous == null || !previous.matches(view)) {
+        boolean scopeChanged = previous == null || !previous.sameScope(view);
+        if (scopeChanged || !Objects.equals(previous.access, view.access())) {
+            // Claim restrictions invalidate reward reads but cannot interrupt unrelated work.
+            if (scopeChanged || previous.access == null || !previous.access.sameProgressAccess(view.access())) {
+                directionVersion++;
+            }
             previous = new AccessIdentity(view);
             version++;
         }
         return version;
+    }
+
+    long directionVersion(FtbView view) {
+        accessVersion(view);
+        return directionVersion;
     }
 
     public void invalidate() {

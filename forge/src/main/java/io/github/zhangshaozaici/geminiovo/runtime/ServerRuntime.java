@@ -2584,7 +2584,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         var batches = submission.batches().isEmpty() ? null :
             new PositionSets(historyScope(submission.dimension()), submission.batches());
         ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.request(), companionLifecycle.isAlive(),
-            companion, current, batches != null, batches);
+            companion, current, batches != null, batches, selection == null ? null :
+                () -> companionLifecycle.getCompanion() == companion && questCurrent(companion, selection));
         if (!res.ok()) {
             return error(res.errorCode(), res.message());
         }
