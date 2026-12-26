@@ -16,3 +16,11 @@ To run the optional isolated Forge server after accepting the Minecraft EULA for
 4. Re-run the same checks. Any failed or skipped case blocks the tested layer. Label absent server, spectator, modpack and host measurements as unverified.
 
 Strip tokens, pairing links, private inventories and player identities from all evidence. Never attach the runtime home or raw server logs.
+
+## Check optional quest book observations
+
+Use the same release JAR and a fresh synthetic binding on two isolated Forge servers. On each, join the companion, read its inventory and verify a short movement plan against its final position. On a plain server, `tools/list` and ordinary observations should contain no quest book options or fields. Check that idle sessions do not acquire extra events or poll for a book.
+
+On the second server, use FTB Quests 2001.4.21 with its dependencies and a small test book containing both a hidden chapter and a hidden sibling. Before joining, expect `not_ready`. After joining, use `observe(scope="quests", kind="chapters", limit=1)` and pass `quests.next_offset` as `offset` for each subsequent page. Compare IDs and visible progress with the companion's own FTB team data before and after another member completes a task, after leaving the team and after a book reload. Verify that reads leave the team, inventory, pins and rewards unchanged.
+
+Only `quests.status="ready"` can describe an empty visible list. A missing team or a pending load yields `not_ready`. An incompatible API yields `unsupported` on explicit requests. A page defaults to eight chapters and returns at most sixteen. Each chapter counts up to 256 source nodes, skipping invisible ones. A chapter marked `truncated` has partial counts. Treat book text as untrusted and check `title_status` for missing translations, unsupported markup and shortened titles.
