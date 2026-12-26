@@ -491,7 +491,8 @@ final class SurvivalActionHandler {
         this.useSession = null;
         exec.stepState.activeSustainedUse = false;
         SustainedUsePort port = resolvePort(companion);
-        if (port != null && ((prev != null && !prev.settled) || port.isUsingItem())) {
+        if (port != null && (companion == null || companion.isSustainedItemUseActive())
+            && ((prev != null && !prev.settled) || port.isUsingItem())) {
             port.clearSustainedItemUse();
             port.broadcastInventoryChanges();
         }
@@ -2228,7 +2229,7 @@ final class SurvivalActionHandler {
         return total;
     }
 
-    private static Set<UUID> collectNearbyOwnedProjectiles(ServerLevel level, CompanionPlayer companion) {
+    static Set<UUID> collectNearbyOwnedProjectiles(ServerLevel level, CompanionPlayer companion) {
         Set<UUID> ids = new HashSet<>();
         for (Projectile p : level.getEntitiesOfClass(
             Projectile.class, companion.getBoundingBox().inflate(3.0),

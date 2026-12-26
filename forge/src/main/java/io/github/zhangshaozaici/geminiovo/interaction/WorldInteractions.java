@@ -897,7 +897,7 @@ public final class WorldInteractions {
             return true;
         }
         return !(item instanceof BlockItem)
-            && held.getCapability(ForgeCapabilities.FLUID_HANDLER_ITEM).isPresent();
+            && (held.getUseDuration() > 0 || held.getCapability(ForgeCapabilities.FLUID_HANDLER_ITEM).isPresent());
     }
 
     @Nullable
@@ -1120,12 +1120,10 @@ public final class WorldInteractions {
 
         if (changes.isEmpty() && hasNewDrop(level, dropArea, dropsBefore)) changes.add("item_spawned");
 
-        // Vanilla parity: when useItemOn returns PASS with zero effect for fluid/surface items
-        // (empty/filled buckets, glass bottles, lily pads, boats, fluid containers), fall through
-        // once to Item.use() along the already-verified live crosshair (never double-clicking).
-        if (changes.isEmpty() && result == InteractionResult.PASS && canFallbackToItemUse) {
+        // PASS can itself start native use. Never press a second time after that transition.
+        if (changes.isEmpty() && !companion.isUsingItem() && result == InteractionResult.PASS && canFallbackToItemUse) {
             ItemStack currentHeld = companion.getItemInHand(effectiveHand);
-            if (!companion.isRemoved()
+            if (!companion.isRemoved() && currentHeld == held
                 && !currentHeld.isEmpty()
                 && PacketEvidenceBus.captureItemStack(-1, currentHeld).equals(handBefore)) {
                 result = companion.gameMode.useItem(companion, level, currentHeld, effectiveHand);
@@ -1152,7 +1150,7 @@ public final class WorldInteractions {
                 null
             );
         }
-        if (changes.isEmpty() && result.consumesAction()) {
+        if (changes.isEmpty() && (result.consumesAction() || companion.isUsingItem())) {
             // Vanilla accepted the input. No observed change can be credited to a repeat loop.
             return new ActionResult(Status.OK, "use_block accepted without a visible change at " + pos.key(),
                 check.beforeBlockId(), null);

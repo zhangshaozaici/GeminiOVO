@@ -48,7 +48,9 @@ export async function verifyReleaseServers(ctx) {
   const quests = ctx.mode === "quests" || teams;
   const env = quests ? "GEMINI_OVO_QUEST_SERVER" : "GEMINI_OVO_VERIFY_SERVER";
   const source = path.resolve(process.env[env]);
-  const required = quests ? dependencies : [];
+  const held = ctx.mode === "held";
+  const required = quests ? dependencies : held ?
+    ["Cucumber-1.20.1-7.0.16.jar", "MysticalAgriculture-1.20.1-7.0.23.jar"] : [];
   const witness = teams ? "Probe112" : quests ? "Probe88" : "Probe103";
   const prefix = witness.toUpperCase() + "=";
   const build = version("minecraft_version") + "-" + version("forge_version");
@@ -69,7 +71,7 @@ export async function verifyReleaseServers(ctx) {
   const base = path.join(dir, "book");
   let plainSchema;
   async function run(name, journey, setup) {
-    const plain = name === "plain";
+    const plain = name === "plain" || !quests;
     const teamsOnly = name === "teams";
     const folder = path.join(dir, name);
     const home = path.join(folder, "home");
@@ -130,7 +132,10 @@ export async function verifyReleaseServers(ctx) {
             await copyFile(path.join(source, "mods", file), path.join(mods, file));
           if (!teamsOnly) await cp(path.join(fixture, "book"), path.join(folder, "config/ftbquests/quests"), { recursive: true });
           await compileWitness(folder, argsFile, version, teams ? path.join(fixture, "teams") : fixture, witness);
-        } else if (ctx.mode === "owner") {
+        } else if (!quests) {
+          if (name === "modded") {
+            for (const file of required) await copyFile(path.join(source, "mods", file), path.join(mods, file));
+          }
           await compileWitness(folder, argsFile, version, fileURLToPath(new URL("../owner/", import.meta.url)), witness);
         }
         await writeFile(path.join(mods, jar), release);
@@ -154,6 +159,11 @@ export async function verifyReleaseServers(ctx) {
     await run("teams", verifyTeams);
     await run("plain", verifyTeams);
     return run("book", flags => verifyTeams(flags, true));
+  }
+  if (held) {
+    const { verifyHeld, verifyModded } = await import("../owner/held.mjs");
+    await run("plain", verifyHeld);
+    return run("modded", verifyModded);
   }
   if (ctx.mode === "owner") {
     const { verifyOwner } = await import("../owner/verify.mjs");

@@ -1232,7 +1232,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 "block_ids", Map.of("type", "array", "items", Map.of("type", "string")),
                 "max_blocks", Map.of("type", "integer", "minimum", 1, "maximum", HarvestLoopPlanner.MAX_BLOCKS_LIMIT),
                 "use_ticks", Map.of("type", "integer", "minimum", 0, "description",
-                    "use_item duration or use_block repeat window (one verified click per 4 ticks, stop on hand/target/menu change)"),
+                    "use_item or native use_block duration (block tap defaults to 1 tick). Other block clicks repeat every 4 ticks after verified changes."),
                 "on_fail", Map.of("type", "string", "enum", ActionRegistry.VALID_ON_FAIL)
             ));
         props.put("allow_clear", Map.of("type", "boolean", "description",
@@ -1241,6 +1241,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             "Allow route supports within place_budget on movement or auto-approach. Default false."));
         props.put("ensure", Map.of("type", "boolean", "description",
             "Optional final goal. place_block requires item_id and matches its block plus expect_state, break_block requires air. Skip matches and recheck at settlement. Omit for strict input."));
+        props.put("end_mode", Map.of("type", "string", "enum", List.of("release", "cancel", "hold"),
+            "description", "Native use ends by release (default) or cancel. Only use_item can hold across steps."));
         props.put("empty_hand", Map.of("type", "boolean", "description",
             "use_block only. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
         if (stepTypes.contains("accept_team_invite")) {
