@@ -125,6 +125,7 @@ public final class QuestBook {
 
     private static Map<String, Object> chapters(FtbView view, Page page, BitSet visibility) throws ReflectiveOperationException {
         List<?> visible = view.chapters();
+        var pins = QuestRewards.selfPins(view);
         List<Map<String, Object>> rows = new ArrayList<>();
         boolean partial = false;
         int index = page.offset();
@@ -135,6 +136,7 @@ public final class QuestBook {
             FtbView.readTitle(chapter).put(row, "title");
             int completed = 0, started = 0, remaining = 0;
             var quests = view.quests(chapter);
+            var tracked = new ArrayList<String>();
             if (quests.size() > MAX_NODES_PER_CHAPTER) {
                 row.put("truncated", true);
                 partial = true;
@@ -145,6 +147,11 @@ public final class QuestBook {
                 slot++;
                 if (!view.visible(quest)) continue;
                 visibility.set(slot);
+                if (pins != null && !pins.isEmpty() && pins.contains(FtbView.call(quest, "getId"))
+                    && QuestNodes.readable(view, quest)) {
+                    if (tracked.size() < 16) tracked.add(FtbView.id(quest));
+                    else row.put("tracked_truncated", true);
+                }
                 if (view.completed(quest)) completed++;
                 else if (view.started(quest)) started++;
                 else remaining++;
@@ -152,10 +159,12 @@ public final class QuestBook {
             row.put("completed", completed);
             row.put("in_progress", started);
             row.put("not_started", remaining);
+            row.put("tracked", Map.of("self", pins == null ? "unknown" : tracked));
             rows.add(row);
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("status", "ready");
+        out.put("progress_scope", "team");
         out.put("chapters", rows);
         out.put("truncated", partial || index < visible.size());
         if (index < visible.size()) out.put("next_offset", index);

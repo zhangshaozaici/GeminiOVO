@@ -99,7 +99,7 @@ final class QuestNodes {
         return !completed && !(boolean) call(view.team(), "isLocked") && (boolean) call(view.team(), "canStartTasks", quest);
     }
 
-    private static boolean readable(FtbView view, Object quest) throws ReflectiveOperationException {
+    static boolean readable(FtbView view, Object quest) throws ReflectiveOperationException {
         return !(boolean) call(quest, "hideDetailsUntilStartable") || (boolean) call(view.team(), "canStartTasks", quest);
     }
 
@@ -124,6 +124,7 @@ final class QuestNodes {
             return node;
         }
         QuestText.title(quest).put(node, "title");
+        QuestRewards.appendTracking(view, quest, node);
         if (full) detail(view, quest, node);
         return node;
     }
@@ -145,6 +146,7 @@ final class QuestNodes {
         links(view, quest, node, false);
         QuestText.describe(quest, node);
         QuestTasks.append(view, quest, node);
+        QuestRewards.append(view, quest, node);
     }
 
     static Object field(Object target, String name) {
