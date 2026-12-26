@@ -245,7 +245,7 @@ public final class ActionRegistry {
             "place_block", "world", false, true, true, true, false, true,
             ActionRegistry::validatePlaceBlock,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Place into pos using place_budget. Optional face plus aim {u,v,tolerance?,yaw?,yaw_tolerance?,pitch?,pitch_tolerance?} on support. expect_state is a map of property strings, checked before and after. ensure=true skips matching item_id block and properties, rechecks at settlement."
+            "Place into pos using place_budget. For a dry supported cell from observe(scope=space), use face=up and require_space=true. Optional face plus aim {u,v,tolerance?,yaw?,yaw_tolerance?,pitch?,pitch_tolerance?} on support. expect_state is a map of property strings, checked before and after. ensure=true skips matching item_id block and properties, rechecks at settlement."
         ));
         register(m, new ActionSpec(
             "use_block", "world", false, true, true, true, false, false,
@@ -398,9 +398,10 @@ public final class ActionRegistry {
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
             List.of(), Map.of("id", "bb1", "type", "break_block", "pos", pos)));
         md.put("place_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "aim", "expect_state", "ensure", "item_id", "hand", "sneak", "auto_approach", "auto_equip", "allow_clear", "allow_place"),
+            List.of("face", "aim", "expect_state", "ensure", "require_space", "item_id", "hand", "sneak", "auto_approach", "auto_equip", "allow_clear", "allow_place"),
             Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false),
-            List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand")));
+            List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand",
+                "face", "up", "require_space", true)));
         md.put("use_block", new ActionMetadata(List.of("pos"),
             List.of("face", "aim", "hand", "item_id", "empty_hand", "sneak", "auto_approach", "auto_equip", "allow_clear", "allow_place", "use_ticks", "end_mode"),
             Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false),
@@ -1011,6 +1012,11 @@ public final class ActionRegistry {
         }
         if (s.allowPlace() != null && !TRAVERSAL_ACTIONS.contains(type)) {
             return type + " step '" + s.id() + "' does not support allow_place";
+        }
+        if (s.rawExtras().containsKey("require_space")
+            && (!"place_block".equals(type) || !"up".equalsIgnoreCase(s.face())
+                || !(s.rawExtras().get("require_space") instanceof Boolean))) {
+            return "require_space needs a boolean on place_block with face=up";
         }
         if (s.rawExtras().containsKey("empty_hand")
             && (!"use_block".equals(type) || !(s.rawExtras().get("empty_hand") instanceof Boolean))) {

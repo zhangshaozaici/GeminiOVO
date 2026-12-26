@@ -6,6 +6,7 @@ import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
+import io.github.zhangshaozaici.geminiovo.perception.SpaceCheck;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -688,6 +689,17 @@ public final class WorldInteractions {
     }
 
     @Nullable
+    public static PrecheckResult spaceDenial(
+        ServerLevel level, AccessPolicy policy, CompanionPlayer companion, BlockPosDto pos
+    ) {
+        var current = SpaceCheck.inspect(level, policy, companion, pos, true);
+        if (current.usable()) return null;
+        var status = "protected".equals(current.state()) || "unreadable".equals(current.state())
+            ? Status.PROTECTION_DENIED : Status.FAILED;
+        return new PrecheckResult(status, "Placement space: " + current.state(), null, null);
+    }
+
+    @Nullable
     public static PrecheckResult placementHandDenial(ItemStack held, InteractionHand hand, @Nullable String expectedItemId) {
         if (held.isEmpty() || !(held.getItem() instanceof BlockItem)) {
             return new PrecheckResult(Status.FAILED, "No BlockItem held in " + hand.name(), null, null);
@@ -786,6 +798,16 @@ public final class WorldInteractions {
         @Nullable TargetReachPolicy.HitCandidate verifiedLookHit,
         Map<String,String> expected, boolean autoSecondaryUse
     ) {
+        return placeBlockWithHit(level, companion, accessPolicy, placePos, face, hand, remainingPlaceBudget,
+            expectedItemId, verifiedLookHit, expected, autoSecondaryUse, false);
+    }
+
+    public static ActionResult placeBlockWithHit(
+        ServerLevel level, CompanionPlayer companion, AccessPolicy accessPolicy, BlockPosDto placePos,
+        @Nullable Direction face, InteractionHand hand, int remainingPlaceBudget, @Nullable String expectedItemId,
+        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit, Map<String,String> expected,
+        boolean autoSecondaryUse, boolean requireSpace
+    ) {
         PlacePlan plan = planPlace(level, companion, accessPolicy, placePos, face, hand,
             remainingPlaceBudget, expectedItemId, verifiedLookHit);
         PrecheckResult check = plan.precheck();
@@ -807,7 +829,7 @@ public final class WorldInteractions {
         AbstractContainerMenu previousMenu = companion.containerMenu;
         try {
             if (autoSecondaryUse) companion.setShiftKeyDown(true);
-            if (!expected.isEmpty()) {
+            if (requireSpace || !expected.isEmpty()) {
                 BlockItem item = (BlockItem) held.getItem();
                 BlockPlaceContext context = item.updatePlacementContext(new BlockPlaceContext(companion, hand, held, hit));
                 if (context == null || !context.getClickedPos().equals(mcPos))
@@ -815,6 +837,10 @@ public final class WorldInteractions {
                 BlockState preview = item.getBlock().getStateForPlacement(context);
                 String mismatch = stateMismatch(preview, expected);
                 if (mismatch != null) return new ActionResult(Status.FAILED, "Placement preview: " + mismatch, null, null);
+            }
+            if (requireSpace) {
+                var denied = spaceDenial(level, accessPolicy, companion, placePos);
+                if (denied != null) return new ActionResult(denied.status(), denied.detail(), null, null);
             }
             result = companion.gameMode.useItemOn(companion, level, held, hand, hit);
         } finally {
