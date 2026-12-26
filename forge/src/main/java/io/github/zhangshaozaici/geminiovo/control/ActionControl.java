@@ -1525,6 +1525,7 @@ public final class ActionControl {
                 JobEntry prev = activeJobId != null ? jobsById.get(activeJobId) : null;
                 if (prev != null && !prev.state.getStatus().isSettled()) {
                     if (!canYield(companion)) {
+                        executor.interruptUseForPreemption(companion);
                         preemptedJobIds.addFirst(jobId);
                         updateQueueState(entry, QUEUED_REASON_DEFERRED_PREEMPT, NEXT_ACTION_WAIT_TURN);
                         outcomeMessage = "deferred_preempt_write_in_flight";
@@ -2280,7 +2281,8 @@ public final class ActionControl {
                 } else {
                     TransitionKind transitionKind = (decision instanceof PlanDecision.Complete)
                         ? TransitionKind.COMPLETE
-                        : (decision instanceof PlanDecision.Pause ? TransitionKind.YIELD : TransitionKind.CANCEL_OR_INVALIDATE);
+                        : (decision instanceof PlanDecision.Pause || decision instanceof PlanDecision.Fail
+                            ? TransitionKind.YIELD : TransitionKind.CANCEL_OR_INVALIDATE);
                     cleanupStepTransition(transitionKind, companion);
                     clearLastExecStatus();
                     clearLocalWatch();

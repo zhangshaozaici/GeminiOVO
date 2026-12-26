@@ -55,6 +55,9 @@ public final class WorldActionHandler {
     private int aimWaitTicks = 0;
     private int placeLeanTicks = 0;
     @Nullable private BlockRepeat repeat;
+    private record HeldClick(long until, PacketEvidenceBus.SlotItemSnapshot handAfterPress,
+                             String op, WorldInteractions.EffectOutcome effect) {}
+    @Nullable private HeldClick heldClick;
     private int supportRelocateTicks = 0;
     @Nullable private HarvestLoopPlanner.HarvestSession harvestSession = null;
     @Nullable private HarvestLoopPlanner.ScannedTarget activeHarvestTarget = null;
@@ -96,6 +99,7 @@ public final class WorldActionHandler {
         this.aimWaitTicks = 0;
         this.placeLeanTicks = 0;
         this.repeat = null;
+        this.heldClick = null;
         this.supportRelocateTicks = 0;
         this.harvestSession = null;
         this.activeHarvestTarget = null;
@@ -748,8 +752,9 @@ public final class WorldActionHandler {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 "Held click target changed"));
         }
-        if ((repeat != null || emptyHand) && (companion.isUsingItem() || companion.containerMenu != companion.inventoryMenu
-            || !companion.inventoryMenu.getCarried().isEmpty())) {
+        if (heldClick != null) return advanceHeldClick(level, companion, step, hand, face, currentTick, heldClick);
+        if (companion.isUsingItem() || ((repeat != null || emptyHand) && (companion.containerMenu != companion.inventoryMenu
+            || !companion.inventoryMenu.getCarried().isEmpty()))) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 "use_block interrupted by active item use, open menu or occupied cursor"));
         }
@@ -821,6 +826,20 @@ public final class WorldActionHandler {
             exec.recordPlaceUsed(1);
         }
         int remaining = repeat == null ? (step.useTicks() == null ? 0 : step.useTicks()) : repeat.remainingTicks();
+        if (companion.isUsingItem() && companion.getUsedItemHand() == hand) {
+            exec.stepState.activeSustainedUse = true;
+            if (res.ok()) {
+                companion.startSustainedItemUse(hand, 0, false);
+                companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+                exec.markWorldWrite(currentTick);
+                var effect = WorldInteractions.classifyActionEffect(res);
+                String op = exec.recordBlockOp("use_block", "target", effect, res.detail(), currentTick, res.change());
+                heldClick = new HeldClick(currentTick + Math.max(1, remaining),
+                    PacketEvidenceBus.captureItemStack(-1, companion.getUseItem()), op, effect.outcome());
+                repeat = null;
+                return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), op, effect.outcome());
+            }
+        }
         if (remaining > BlockRepeat.INTERVAL && res.status() == WorldInteractions.Status.COMPLETED_ACTION
             && !res.placedSideEffect() && previousMenu == companion.inventoryMenu && companion.containerMenu == previousMenu
             && !companion.isUsingItem() && (emptyHand || companion.getItemInHand(hand).getItem() == beforeItem)
@@ -834,6 +853,50 @@ public final class WorldActionHandler {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), op);
         }
         return settleUseBlockResult(exec, companion, res, currentTick);
+    }
+
+    private TickOutcome advanceHeldClick(ServerLevel level, CompanionPlayer player, PlanStepDto step, InteractionHand hand,
+                                         @Nullable Direction face, long tick, HeldClick press) {
+        var pos = step.targetPos();
+        var kind = TargetReachPolicy.ActionKind.USE_BLOCK;
+        boolean active = player.isUsingItem();
+        if (active && (player.getUsedItemHand() != hand || player.containerMenu != player.inventoryMenu
+            || !player.inventoryMenu.getCarried().isEmpty()
+            || exec.accessPolicy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED
+            || !TargetReachPolicy.resolveLookHitLive(level, player, kind, pos, null, face, null,
+                TargetReachPolicy.fluidModeForHeldItem(player.getUseItem(), kind), null, BlockAim.of(step)).reachable())) {
+            return exec.finishStep(player, new TickOutcome(StepExecutionStatus.FAILED,
+                "Held click hand or target changed", press.op(), press.effect()));
+        }
+        if (active && tick < press.until()) {
+            player.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Holding right click", press.op(), press.effect());
+        }
+        boolean launched = false;
+        boolean cancel = active && "cancel".equals(step.rawExtras().get("end_mode"));
+        if (cancel) {
+            player.clearSustainedItemUse();
+            player.inventoryMenu.broadcastChanges();
+        } else if (active) {
+            var before = SurvivalActionHandler.collectNearbyOwnedProjectiles(level, player);
+            player.releaseUsingItem();
+            player.inventoryMenu.broadcastChanges();
+            exec.markWorldWrite(tick);
+            launched = !before.containsAll(SurvivalActionHandler.collectNearbyOwnedProjectiles(level, player));
+        } else if (player.getLastItemUseOutcome() != CompanionPlayer.ItemUseOutcome.COMPLETED) {
+            return exec.finishStep(player, new TickOutcome(StepExecutionStatus.FAILED,
+                "Held click interrupted", press.op(), press.effect()));
+        }
+
+        String detail = cancel ? "Held click cancelled" : active ? "Held click released" : "Held click completed naturally";
+        var effect = press.effect();
+        boolean changed = !press.handAfterPress().equals(PacketEvidenceBus.captureItemStack(-1, player.getItemInHand(hand)));
+        if ((launched || changed) && effect == WorldInteractions.EffectOutcome.ACCEPTED_ONLY) {
+            effect = WorldInteractions.EffectOutcome.CONFIRMED_CHANGE;
+            detail += launched ? " (projectile_launched)" : " (hand_changed)";
+            if (exec.journal != null) exec.journal.confirmHeldClick(exec.stepState.activeJobId, press.op(), tick, detail);
+        }
+        return exec.finishStep(player, new TickOutcome(StepExecutionStatus.SUCCEEDED, detail, press.op(), effect));
     }
 
     /** Prepare once, then recheck the target, permissions and actual hand before the next click. */

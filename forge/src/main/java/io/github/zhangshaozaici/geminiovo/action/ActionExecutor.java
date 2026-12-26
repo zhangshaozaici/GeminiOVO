@@ -488,6 +488,13 @@ public final class ActionExecutor {
         return stepState.activeStep != null;
     }
 
+    /** End the native press now. The original step still owns its receipt and settles on its next tick. */
+    public void interruptUseForPreemption(@Nullable CompanionPlayer companion) {
+        if (stepState.activeSustainedUse && companion != null && companion.isSustainedItemUseActive()) {
+            companion.clearSustainedItemUse();
+        }
+    }
+
     public boolean hasHeldUse() {
         return survivalHandler.hasHeldUseSession();
     }
@@ -1141,7 +1148,7 @@ public final class ActionExecutor {
             if (releaseMovement) {
                 survivalHandler.clearHeldUse(companion);
             }
-            if (stopUse && (companion.isUsingItem() || companion.isSustainedItemUseActive())) {
+            if (stopUse && companion.isSustainedItemUseActive()) {
                 companion.clearSustainedItemUse();
             }
             if (releaseMovement) {
@@ -1172,6 +1179,12 @@ public final class ActionExecutor {
         PlanStepDto step = stepState.activeStep;
         if (step == null) {
             return new TickOutcome(StepExecutionStatus.IDLE, "");
+        }
+        if (companion.isUsingItem() && !companion.matchesSustainedUse()
+            && (stepState.activeSustainedUse || survivalHandler.hasActiveHeldUse()
+                || "use_item".equals(step.type()) || "eat".equals(step.type()))) {
+            survivalHandler.clearHeldUse(companion);
+            return finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Item use replaced or hand changed"));
         }
         if (shouldHoldSneakForStep(step) && !companion.isHeldSneak()) {
             companion.setHeldSneak(true);
