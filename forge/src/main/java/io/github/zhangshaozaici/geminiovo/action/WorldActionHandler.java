@@ -13,6 +13,7 @@ import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.SupplyProgress;
 import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
 import io.github.zhangshaozaici.geminiovo.perception.WorldObservation;
 import io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus;
@@ -84,7 +85,7 @@ public final class WorldActionHandler {
     }
 
     ActionExecutor.SuspendedStep suspend(StepExecutionState state) {
-        return new ActionExecutor.SuspendedStep(state.activeStep, state.stepDispatchedTick, harvestSession, harvestDimId, null, repeat);
+        return new ActionExecutor.SuspendedStep(state.activeStep, state.stepDispatchedTick, harvestSession, harvestDimId, null, repeat, state.transfer);
     }
 
     void resume(ActionExecutor.SuspendedStep saved) {
@@ -189,7 +190,7 @@ public final class WorldActionHandler {
         this.dropSweepCenter = center;
         this.dropSweepRadius = radius;
         this.dropSweepStartTick = currentTick;
-        this.dropSweepMaxTicks = Math.max(10, maxTicks);
+        this.dropSweepMaxTicks = Math.max(1, maxTicks);
         this.dropSweepOpId = preservedOpId;
         clearTrackedDropTarget();
         this.dropSweepCollectedCount = 0;
@@ -1346,6 +1347,14 @@ public final class WorldActionHandler {
         return null;
     }
 
+    private int matchingStock(CompanionPlayer companion, PlanStepDto step) {
+        int count = 0;
+        for (var stack : companion.getInventory().items) {
+            if (ActionExecutor.matchesDropFilter(stack, step.itemId(), step.itemTag())) count += stack.getCount();
+        }
+        return count;
+    }
+
     TickOutcome executeCollectDrops(
         ServerLevel level,
         CompanionPlayer companion,
@@ -1360,6 +1369,21 @@ public final class WorldActionHandler {
             double radius = step.radius() != null ? Math.max(1, Math.min(16, step.radius())) : 6.0;
             int maxTicks = step.maxWaitTicks() != null ? Math.max(1, Math.min(400, step.maxWaitTicks())) : 100;
             startDropSweep(companion, center, radius, maxTicks, currentTick, null);
+        }
+        if (step.count() != null) {
+            int stock = matchingStock(companion, step);
+            boolean expired = currentTick - exec.stepState.stepDispatchedTick >= this.dropSweepMaxTicks;
+            if (stock < step.count() && !expired) {
+                tickDropSweep(level, companion, step.itemId(), step.itemTag(), currentTick);
+                stock = matchingStock(companion, step);
+            }
+            boolean enough = stock >= step.count();
+            exec.journal.recordSupply(exec.stepState.activeJobId, new SupplyProgress(step.id(), "inventory",
+                ActionExecutor.supplyItem(step), step.count(), stock, enough ? "satisfied" : expired ? "source_short" : "waiting"));
+            String detail = "Main inventory " + stock + "/" + step.count() + " " + ActionExecutor.itemLabel(step);
+            if (!expired && !enough) return new TickOutcome(StepExecutionStatus.IN_PROGRESS, detail);
+            return exec.finishStep(companion, new TickOutcome(enough ? StepExecutionStatus.SUCCEEDED
+                : StepExecutionStatus.INSUFFICIENT_STOCK, detail));
         }
         StepExecutionStatus status = tickDropSweep(level, companion, step.itemId(), step.itemTag(), currentTick);
         if (status == StepExecutionStatus.IN_PROGRESS) {

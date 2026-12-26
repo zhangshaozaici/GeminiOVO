@@ -12,6 +12,7 @@ import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.SupplyProgress;
 import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
 import io.github.zhangshaozaici.geminiovo.planning.PlanEngine;
 import io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus;
@@ -185,7 +186,9 @@ final class MenuActionHandler {
     }
 
     TickOutcome executeTransferItem(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {
-        BlockPosDto pos = step.targetPos() != null ? step.targetPos() : exec.openContainerPos;
+        var previous = exec.stepState.transfer;
+        BlockPosDto pos = previous != null ? previous.pos()
+            : step.targetPos() != null ? step.targetPos() : exec.openContainerPos;
         int requestedCount = step.count() != null ? step.count() : 1;
         boolean allowPartial = PlanEngine.shouldAllowPartial(step);
         String dir = step.direction() != null ? step.direction().trim().toLowerCase(Locale.ROOT) : "take";
@@ -200,7 +203,8 @@ final class MenuActionHandler {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stopped before transfer_item"));
         }
         String curDim = AccessPolicy.dimensionIdOf(level);
-        if (step.dimensionId() != null && !step.dimensionId().isBlank() && !step.dimensionId().trim().equals(curDim)) {
+        if ((previous != null && !previous.dimension().equals(curDim))
+            || (step.dimensionId() != null && !step.dimensionId().isBlank() && !step.dimensionId().trim().equals(curDim))) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 "Dimension mismatch for transfer_item (expected=" + step.dimensionId() + ", current=" + curDim + ")"));
         }
@@ -219,15 +223,23 @@ final class MenuActionHandler {
             }
         }
         if (companion.containerMenu == companion.inventoryMenu || !pos.equals(exec.openContainerPos)) {
-            if (exec.openContainerIsEntity && (step.targetPos() == null || pos.equals(exec.openContainerPos))) {
+            if ((previous != null && previous.entityMenu())
+                || (exec.openContainerIsEntity && (step.targetPos() == null || pos.equals(exec.openContainerPos)))) {
                 clearStaleExternalMenuTracking(companion, level);
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                     "Entity-backed menu closed; reopen entity with use_entity before transfer_item"));
             }
+            String jobId = exec.stepState.activeJobId;
             TickOutcome approach = exec.maybeRunAtomicApproach(
                 level, companion, step, pos, TargetReachPolicy.ActionKind.CONTAINER, null, null
             );
-            if (approach != null) return approach;
+            if (approach != null) {
+                if (approach.status() == StepExecutionStatus.PATH_BLOCKED) {
+                    exec.journal.recordSupply(jobId, new SupplyProgress(step.id(), dir, ActionExecutor.supplyItem(step),
+                        requestedCount, previous == null ? 0 : previous.moved(), "unreachable"));
+                }
+                return approach;
+            }
             MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, pos, exec.evidenceBus);
             if (!openRes.ok()) {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, openRes.detail()));
@@ -265,104 +277,72 @@ final class MenuActionHandler {
         }
 
         boolean isTake = "take".equals(dir);
-        String label = ActionExecutor.itemLabel(step);
-        List<ConcreteAllocation> allocations;
-        if (isTake && allowPartial && step.itemId() != null && !step.itemId().isBlank()) {
-            allocations = List.of(new ConcreteAllocation(step.itemId().trim(), requestedCount));
-        } else {
-            Map<String, Integer> sourceCounts = new HashMap<>();
-            Map<String, Set<String>> sourceTags = new HashMap<>();
-            if (isTake) {
-                int containerSlots = MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion);
-                List<ItemStack> stacks = new ArrayList<>(containerSlots);
-                for (var slot : companion.containerMenu.slots) {
-                    if (!MenuTransfers.isPlayerInventorySlot(slot, companion)) stacks.add(slot.getItem());
-                }
-                ActionExecutor.collectCountsAndTags(stacks, sourceCounts, sourceTags);
-            } else {
-                ActionExecutor.collectCountsAndTags(companion.getInventory().items, sourceCounts, sourceTags);
-            }
-            allocations = ActionExecutor.resolveConcreteAllocations(
-                step.itemId(), step.itemTag(), sourceCounts, sourceTags, requestedCount
-            );
-            if (allocations.isEmpty()) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
-                    isTake ? "Container has 0 matching " + label : "Companion has 0 " + label + " to put"));
-            }
-            int avail = ActionExecutor.sumAllocations(allocations);
-            if (!allowPartial && avail < requestedCount) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
-                    (isTake ? "Container has only " : "Companion has only ") + avail + "/" + requestedCount + " " + label));
-            }
-        }
-
+        String label = ActionExecutor.supplyItem(step);
+        int moved = previous == null ? 0 : previous.moved();
+        int remaining = requestedCount - moved;
         BooleanSupplier revoked = menuRevoked(level, companion, pos, effectiveExpectedGen);
-        BooleanSupplier canContinue = () -> !revoked.getAsBoolean();
+        var room = MenuTransfers.transferRoom(companion, isTake, remaining,
+            stack -> ActionExecutor.matchesDropFilter(stack, step.itemId(), step.itemTag()));
+        String shortage = room.available() < remaining ? "source_short" : "capacity_short";
+        if (room.movable() == 0 || (!allowPartial && room.movable() < remaining)) {
+            exec.journal.recordSupply(exec.stepState.activeJobId,
+                new SupplyProgress(step.id(), dir, label, requestedCount, moved, shortage,
+                    previous == null ? "" : previous.concreteItem()));
+            exec.recordOp(dir, EffectsState.NONE, remaining, 0, shortage, currentTick, label);
+            return exec.finishStep(companion, new TickOutcome(allowPartial && moved > 0
+                ? StepExecutionStatus.SUCCEEDED : StepExecutionStatus.INSUFFICIENT_STOCK,
+                "Transferred " + moved + "/" + requestedCount + " " + label + " (" + shortage + ")",
+                previous == null ? null : previous.lastOp()));
+        }
 
-        int movedTotal = 0;
-        String lastOpId = null;
-        String lastDetail = "";
-        for (ConcreteAllocation alloc : allocations) {
-            MenuTransfers.ClickExecutionResult clickRes = isTake
-                ? MenuTransfers.executeTake(companion, alloc.itemId(), alloc.count(), expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue)
-                : MenuTransfers.executePut(companion, alloc.itemId(), alloc.count(), expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue);
-            if (clickRes.ambiguousSlot()) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT, clickRes.detail()));
-            }
-            if (clickRes.abortedBeforeClick()) {
-                if (exec.accessPolicy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED) {
-                    return exec.denyMenuAccess(companion, clickRes.detail());
-                }
-                if (clickRes.menuReplaced()) {
-                    clearStaleExternalMenuTracking(companion, level);
-                }
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, clickRes.detail()));
-            }
-            lastDetail = clickRes.detail();
-            MenuTransfers.ClickDiff diff = clickRes.diff();
-            int moved = clickRes.netMoved();
-            if (clickRes.menuReplaced()) {
-                clearStaleExternalMenuTracking(companion, level);
-                lastOpId = exec.recordOp(dir, clickRes.clicked() ? EffectsState.UNKNOWN : EffectsState.NONE,
-                    alloc.count(), 0, clickRes.detail(), currentTick, alloc.itemId());
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                    "Menu closed or replaced during transfer; reacquire baseline (" + lastDetail + ")", lastOpId));
-            }
-            boolean hasMutation = diff != null && diff.hasAnyMutation();
-            boolean hasCarriedGain = diff != null && diff.hasCarriedGain();
-            boolean reconciled = diff == null || diff.reconciled();
-            if (clickRes.abortedMidTransfer()) {
-                EffectsState abortState = (hasCarriedGain || !reconciled || (moved == 0 && hasMutation))
-                    ? EffectsState.UNKNOWN
-                    : (moved > 0 ? EffectsState.CONFIRMED : EffectsState.NONE);
-                lastOpId = exec.recordOp(dir, abortState, alloc.count(), moved, clickRes.detail(), currentTick, alloc.itemId());
-                movedTotal += moved;
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                    "Transfer interrupted after moving " + movedTotal + "/" + requestedCount + " " + label + " (" + lastDetail + ")",
-                    lastOpId));
-            }
-            if (moved > 0) {
-                EffectsState state = (reconciled && !hasCarriedGain) ? EffectsState.CONFIRMED : EffectsState.UNKNOWN;
-                lastOpId = exec.recordOp(dir, state, alloc.count(), moved, clickRes.detail(), currentTick, alloc.itemId());
-                movedTotal += moved;
-                if (state == EffectsState.UNKNOWN) {
-                    return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                        "Transfer left unreconciled or cursor-held items (" + lastDetail + ")", lastOpId));
-                }
-            } else if (hasMutation) {
-                lastOpId = exec.recordOp(dir, EffectsState.UNKNOWN, alloc.count(), 0, clickRes.detail(), currentTick, alloc.itemId());
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                    "Transfer mutated menu slots/cursor without net transfer (" + lastDetail + ")", lastOpId));
-            } else {
-                lastOpId = exec.recordOp(dir, EffectsState.NONE, alloc.count(), 0, clickRes.detail(), currentTick, alloc.itemId());
-            }
+        // Keep a split stack and its cursor return atomic. Yield before touching the next source.
+        String item = room.firstItem();
+        int batch = room.firstCount();
+        BooleanSupplier canContinue = () -> !revoked.getAsBoolean();
+        var click = isTake
+            ? MenuTransfers.executeTake(companion, item, batch, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue)
+            : MenuTransfers.executePut(companion, item, batch, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue);
+        if (click.ambiguousSlot()) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT, click.detail()));
         }
-        if (movedTotal == 0 || (!allowPartial && movedTotal < requestedCount)) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
-                "Moved only " + movedTotal + "/" + requestedCount + " " + label + " (" + lastDetail + ")", lastOpId));
+        if (click.menuReplaced()) clearStaleExternalMenuTracking(companion, level);
+        if (click.abortedBeforeClick()) {
+            if (exec.accessPolicy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED) {
+                return exec.denyMenuAccess(companion, click.detail());
+            }
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, click.detail()));
         }
-        return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED,
-            "Transferred " + movedTotal + " " + label + " (" + dir + ")", lastOpId));
+        var diff = click.diff();
+        boolean verified = !click.menuReplaced() && diff != null && diff.reconciled() && !diff.hasCarriedGain()
+            && click.netMoved() > 0 && click.netMoved() <= batch;
+        if (!verified) {
+            String op = exec.recordOp(dir, click.clicked() ? EffectsState.UNKNOWN : EffectsState.NONE,
+                batch, 0, click.detail(), currentTick, item);
+            exec.journal.recordSupply(exec.stepState.activeJobId,
+                new SupplyProgress(step.id(), dir, label, requestedCount, moved, "unconfirmed"));
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                "Unconfirmed transfer. Inspect the menu before continuing (" + click.detail() + ")", op));
+        }
+
+        int delta = click.netMoved();
+        moved += delta;
+        boolean done = moved >= requestedCount;
+        boolean partial = !done && room.movable() == delta;
+        String op = exec.recordOp(dir, EffectsState.CONFIRMED, partial ? remaining : delta, delta, click.detail(), currentTick, item);
+        String state = click.abortedMidTransfer() ? "interrupted" : done ? "satisfied" : partial ? shortage : "moving";
+        String concrete = previous == null || item.equals(previous.concreteItem()) ? item : "";
+        exec.journal.recordSupply(exec.stepState.activeJobId,
+            new SupplyProgress(step.id(), dir, label, requestedCount, moved, state, concrete));
+        String detail = "Transferred " + moved + "/" + requestedCount + " " + label + " (" + dir + ", " + state + ")";
+        if (click.abortedMidTransfer()) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, detail, op));
+        }
+        if (done || partial) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, detail, op));
+        }
+        exec.stepState.transfer = new ActionExecutor.TransferProgress(pos, curDim, exec.openContainerIsEntity,
+            moved, op, concrete);
+        return new TickOutcome(StepExecutionStatus.IN_PROGRESS, detail, op);
     }
 
     TickOutcome executeMenuClick(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {
