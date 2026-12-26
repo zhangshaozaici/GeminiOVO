@@ -31,7 +31,8 @@ public final class QuestDirections {
             return new Offer(scope, accessVersion, candidates, selection == null ? null : selection.questId());
         }
 
-        @Nullable public Selection select(String questId) {
+        @Nullable public Selection select(@Nullable String questId) {
+            if (questId == null) return null;
             for (var row : candidates) {
                 if (questId.equals(row.get("quest_id"))) return new Selection(scope, accessVersion, requirements(row));
             }

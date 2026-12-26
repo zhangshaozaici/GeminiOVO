@@ -14,6 +14,7 @@ class QuestSceneExpiryTest {
             idle.options(q.directions, null, q.scope, facts))
         val original = refresh(1)!!["scene_id"] as String
         assertNotNull(idle.offer(original)?.select(q.target.codeString))
+        assertNull(idle.offer(original)?.select(null))
         assertTrue(idle.current(original, q.owner, 1, facts))
         q.team.locked = true
         assertNull(refresh(21))
