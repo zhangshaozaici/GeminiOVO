@@ -642,7 +642,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             && !player.isUsingItem() && !player.isSleeping() && !player.isPassenger();
     }
 
-    private void refreshQuestBinding() {
+    private void refreshBinding() {
         UUID previous = ownerRegistry.getOwnerUuid();
         ownerRegistry.reload();
         if (!Objects.equals(previous, ownerRegistry.getOwnerUuid())) idleScene.invalidate();
@@ -651,7 +651,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private void publishIdleScene() {
         var player = companionLifecycle.getCompanion();
         if (questDirections != null && player != null && actionControl.getActiveJobId() == null
-            && (ownerRegistry.isBound() || serverTickCount % 20 == 0)) refreshQuestBinding();
+            && (ownerRegistry.isBound() || serverTickCount % 20 == 0)) refreshBinding();
         if (!canChooseGoal(player)) return;
         var facts = IdleScene.inspect(player, findBoundOwner(), actionControl.inventorySnapshot(player));
         var options = questDirections == null ? null : idleScene.options(questDirections, player, questScope(player), facts);
@@ -675,7 +675,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             if (!(events.get(index) instanceof Map<?, ?> event) || !"idle_scene".equals(event.get("type"))
                 || !(event.get("scene_id") instanceof String scene)) continue;
             var quests = runOnServerThread(() -> {
-                refreshQuestBinding();
+                refreshBinding();
                 var player = companionLifecycle.getCompanion();
                 var offer = idleScene.offer(scene);
                 return offer == null || !canChooseGoal(player) ? Map.of()
@@ -877,11 +877,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public void handleIncomingPlayerChat(UUID senderUuid, String senderName, String text) {
         if (text == null) return;
+        refreshBinding();
         boolean trustedOwner = ownerRegistry.isBoundOwner(senderUuid);
+        boolean stop = trustedOwner && isOwnerStopPhrase(text);
         if (trustedOwner) idleScene.invalidate();
 
         // Cancel active inputs before forwarding the bound owner’s stop message to the controller.
-        if (trustedOwner && isOwnerStopPhrase(text)) {
+        if (stop) {
             CompanionPlayer comp = companionLifecycle.getCompanion();
             actionControl.triggerStop("owner_chat_stop", serverTickCount, comp);
             if (comp != null && !comp.isRemoved()) {
@@ -897,6 +899,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         fields.put("sender_name", senderName);
         fields.put("text", text);
         fields.put("trusted_owner", trustedOwner);
+        if (trustedOwner) fields.put("intent", stop ? "stop" : "reconsider");
         eventCursor.publish(trustedOwner ? "owner_chat" : "player_chat", serverTickCount, fields);
     }
 
@@ -1245,7 +1248,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "watch_items", watch,
                     "compact", Map.of("type", "boolean"),
                     "wait_s", Map.of("type", "number", "minimum", 0, "maximum", 45),
-                    "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed event cursor. Defaults to the cursor just before submission."),
+                    "after", Map.of("type", "integer", "minimum", 0, "description", "Pass the last processed event cursor. On STALE_INTENT read owner messages and confirmed progress before choosing again. Defaults to request arrival."),
                     "objective", Map.of("type", "object", "additionalProperties", false,
                         "description", "Instead of steps, require final main inventory counts, held item and/or feet cell. Only allow_craft permits spending materials. pickup_radius enables filtered nearby pickups.",
                         "properties", Map.of("inventory", Map.of("type", "object", "additionalProperties", integer),
@@ -1263,6 +1266,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             toolDef("plan_modify", "Modify unstarted tail steps of a plan with optimistic revision check (expected_rev); preserves completed work.",
                 Map.of(
                     "job_id", Map.of("type", "string"),
+                    "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed event cursor, as for plan_submit."),
                     "expected_rev", Map.of("type", "integer"),
                     "tail_steps", stepArraySchema
                 ), List.of("job_id", "expected_rev", "tail_steps")),
@@ -1416,6 +1420,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private Map<String, Object> dispatchOnGameThread(String toolName, JsonObject args, @Nullable Submission submission,
                                                       @Nullable CompanionConnection.Pending pending) {
         long enqueued = System.nanoTime();
+        long modifyReceivedAt = "plan_modify".equals(toolName) ? eventCursor.currentCursor() : 0;
         return runOnServerThread(() -> {
             timings.queue.record(enqueued, serverTickCount);
             long started = System.nanoTime();
@@ -1457,7 +1462,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     case "observe" -> handleObserve(args);
                     case "plan_submit" -> handlePlanSubmit(submission);
                     case "plan_query" -> handlePlanQuery(args);
-                    case "plan_modify" -> handlePlanModify(args);
+                    case "plan_modify" -> handlePlanModify(args, modifyReceivedAt);
                     case "stop" -> handleStop(args);
                     case "say" -> handleSay(args);
                     case "protection" -> handleProtection(args);
@@ -2520,10 +2525,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return id;
     }
 
-    private record Submission(ActionControl.PreparedRequest request, long epoch, String dimension, String owner, String sceneId,
+    private record Submission(ActionControl.PreparedRequest request, long epoch, long processedThrough, String dimension, String owner, String sceneId,
                               String questId, List<PositionSets.Batch> batches) {}
 
+    private static long decisionCursor(JsonObject args, long receivedAt) {
+        long processed = args.has("after") && !args.get("after").isJsonNull() ? eventOffset(args.get("after")) : receivedAt;
+        // A cursor ahead of the request cannot authorize a message that arrives while it waits.
+        return processed <= receivedAt ? processed : -1;
+    }
+
     private Map<String, Object> prepareAndSubmit(JsonObject args) {
+        long receivedAt = eventCursor.currentCursor();
         long epoch = actionControl.submissionEpoch();
         String owner = (String) cachedStatusSnapshot.get("owner_uuid");
         String dimension = (String) cachedBriefStateSnapshot.get("dimension");
@@ -2560,7 +2572,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             });
             if (signature == null && questId != null) request = new ActionControl.PreparedRequest(requestId,
                 request.signature() + ":quest:" + questId, request.plan());
-            submission = new Submission(request, epoch, dimension, owner, scene, questId, batches);
+            submission = new Submission(request, epoch, decisionCursor(args, receivedAt),
+                dimension, owner, scene, questId, batches);
         } catch (PositionSets.Unavailable expired) {
             return error("POSITION_REF_EXPIRED", expired.getMessage());
         } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException invalid) {
@@ -2594,9 +2607,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
         var batches = submission.batches().isEmpty() ? null :
             new PositionSets(historyScope(submission.dimension()), submission.batches());
+        long processed = submission.processedThrough();
         ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.request(), companionLifecycle.isAlive(),
             companion, current, batches != null, batches, selection == null ? null :
-                () -> companionLifecycle.getCompanion() == companion && questCurrent(companion, selection));
+                () -> companionLifecycle.getCompanion() == companion && questCurrent(companion, selection),
+            () -> eventCursor.ownerIntentCurrent(processed));
         if (!res.ok()) {
             return error(res.errorCode(), res.message());
         }
@@ -3006,7 +3021,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         sb.append(value.length()).append(':').append(value).append('|');
     }
 
-    private Map<String, Object> handlePlanModify(JsonObject args) {
+    private Map<String, Object> handlePlanModify(JsonObject args, long receivedAt) {
         if (!args.has("job_id") || !args.has("expected_rev") || !args.has("tail_steps")) {
             return error("INVALID_PARAMS", "plan_modify requires job_id, expected_rev, tail_steps");
         }
@@ -3015,6 +3030,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (!args.get("tail_steps").isJsonArray()) return error("INVALID_PARAMS", "tail_steps must be an array");
         List<PlanStepDto> tail;
         try {
+            if (!eventCursor.ownerIntentCurrent(decisionCursor(args, receivedAt))) {
+                return error("STALE_INTENT", "Read owner messages and check confirmed progress before changing the plan.");
+            }
             tail = parseSteps(args.getAsJsonArray("tail_steps"));
         } catch (IllegalArgumentException invalid) {
             return error("INVALID_PARAMS", invalid.getMessage());

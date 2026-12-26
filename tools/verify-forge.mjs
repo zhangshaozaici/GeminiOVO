@@ -13,7 +13,9 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner"].includes(mode)) throw Error("Unknown feature");
+if (mode === "owner" && !process.env.GEMINI_OVO_VERIFY_SERVER)
+  throw Error("Set GEMINI_OVO_VERIFY_SERVER to an installed Forge server.");
 if (mode === "quests" && !process.env.GEMINI_OVO_QUEST_SERVER)
   throw Error("Set GEMINI_OVO_QUEST_SERVER to an installed Forge server with the test dependencies.");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
@@ -954,9 +956,9 @@ async function cleanup() {
 }
 try {
   await seed();
-  if (mode === "quests") {
-    const { verifyQuestServers } = await import("./quests/release.mjs");
-    await verifyQuestServers({ root, dir, version, call, rpc, switchSession, check, sleep,
+  if (mode === "quests" || mode === "owner") {
+    const { verifyReleaseServers } = await import("./quests/release.mjs");
+    await verifyReleaseServers({ root, dir, mode, version, call, rpc, switchSession, check, sleep,
       consoleCmd: line => child.stdin.write(line + "\n"),
       failedSample: data => { proof.failedSample = data; },
       async close() {

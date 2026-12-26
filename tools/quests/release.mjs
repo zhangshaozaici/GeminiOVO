@@ -17,7 +17,7 @@ const dependencies = [
   "ftb-quests-forge-2001.4.21", "item-filters-forge-2001.1.0-build.59", "ftb-xmod-compat-forge-2.1.3"
 ].map(name => name + ".jar");
 
-async function compileWitness(dir, argsFile, version) {
+async function compileWitness(dir, argsFile, version, folder, witness) {
   const options = await readFile(path.join(dir, argsFile), "utf8");
   const legacy = options.match(/^-DlegacyClassPath=(.+)$/m)?.[1].trim();
   const mappings = options.match(/^--fml.mcpVersion (.+)$/m)?.[1].trim();
@@ -30,31 +30,36 @@ async function compileWitness(dir, argsFile, version) {
       "libraries/net/minecraftforge/" + name + "/" + build + "/*")
   ].join(path.delimiter);
   await mkdir(path.join(dir, "witness", "META-INF"), { recursive: true });
-  await copyFile(path.join(fixture, "mods.toml"), path.join(dir, "witness", "META-INF", "mods.toml"));
+  await copyFile(path.join(folder, "mods.toml"), path.join(dir, "witness", "META-INF", "mods.toml"));
   await writeFile(path.join(dir, "witness", "pack.mcmeta"),
-    JSON.stringify({ pack: { pack_format: 15, description: "Disposable quest witness" } }));
+    JSON.stringify({ pack: { pack_format: 15, description: "Disposable verification witness" } }));
   const settings = { cwd: dir, windowsHide: true, stdio: "inherit" };
   execFileSync(jdk("javac"), ["-cp", classes, "-proc:none", "-encoding", "UTF-8",
-    "-d", "witness", path.join(fixture, "Probe88.java")], settings);
-  execFileSync(jdk("jar"), ["cf", "mods/probe88.jar", "-C", "witness", "."], settings);
+    "-d", "witness", path.join(folder, witness + ".java")], settings);
+  execFileSync(jdk("jar"), ["cf", "mods/" + witness.toLowerCase() + ".jar", "-C", "witness", "."], settings);
 }
 
-export async function verifyQuestServers(ctx) {
+export async function verifyReleaseServers(ctx) {
   const { root, dir, version, check, open, close, call, consoleCmd, sleep } = ctx;
   if (!process.env.JAVA_HOME || !/^javac 17\./.test(execFileSync(jdk("javac"), ["-version"], { windowsHide: true })))
     throw Error("Set JAVA_HOME to a JDK 17 installation");
-  const source = path.resolve(process.env.GEMINI_OVO_QUEST_SERVER);
+  const quests = ctx.mode === "quests";
+  const env = quests ? "GEMINI_OVO_QUEST_SERVER" : "GEMINI_OVO_VERIFY_SERVER";
+  const source = path.resolve(process.env[env]);
+  const required = quests ? dependencies : [];
+  const witness = quests ? "Probe88" : "Probe103";
+  const prefix = witness.toUpperCase() + "=";
   const build = version("minecraft_version") + "-" + version("forge_version");
   const argsFile = "libraries/net/minecraftforge/forge/" + build + "/" + (win ? "win" : "unix") + "_args.txt";
   const jar = [version("mod_id"), version("minecraft_version"), version("mod_version")].join("-") + ".jar";
   const release = await readFile(path.join(root, "build", "libs", jar)).catch(() => {
     throw Error("Build the release JAR with node tools/check.mjs first");
   });
-  for (const file of [argsFile, ...dependencies.map(name => "mods/" + name)]) {
-    await access(path.join(source, file)).catch(() => { throw Error("Missing GEMINI_OVO_QUEST_SERVER/" + file); });
+  for (const file of [argsFile, ...required.map(name => "mods/" + name)]) {
+    await access(path.join(source, file)).catch(() => { throw Error("Missing " + env + "/" + file); });
   }
-  check(true, "one packaged build for both environments", {
-    sha256: createHash("sha256").update(release).digest("hex"), dependencies,
+  check(true, "one packaged build for verification", {
+    sha256: createHash("sha256").update(release).digest("hex"), dependencies: required,
     onlineAgent: "unmeasured", clientView: "unmeasured", hostUsage: "unmeasured"
   });
 
@@ -77,7 +82,7 @@ export async function verifyQuestServers(ctx) {
     let last;
     const results = [];
     async function probe(op = "inspect") {
-      consoleCmd("probe88 " + op);
+      consoleCmd(witness.toLowerCase() + " " + op);
       for (let i = 0; i < 200; i++) {
         if (results.length) {
           const result = JSON.parse(results.shift());
@@ -92,12 +97,12 @@ export async function verifyQuestServers(ctx) {
       await rm(path.join(home, "runtime-endpoint.json"), { force: true });
       const now = await open(folder, () => {
         const child = spawn(jdk("java"), [
-          "-Dprobe88.owner=" + owner, "-Xmx2G", "-Xms512m", "-Dfile.encoding=UTF-8",
+          "-D" + witness.toLowerCase() + ".owner=" + owner, "-Xmx2G", "-Xms512m", "-Dfile.encoding=UTF-8",
           "-Dgeminiovo.mcp.port=0", "-Dgeminiovo.home=" + home,
           "-Xlog:class+load=info:file=classes.log", "@" + argsFile, "nogui"
         ], { cwd: folder, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_FORGE_HOME: home } });
         createInterface({ input: child.stdout }).on("line", line => {
-          if (line.includes("PROBE88=")) results.push(line.split("PROBE88=")[1].trim());
+          if (line.includes(prefix)) results.push(line.split(prefix)[1].trim());
         });
         return child;
       }, !!last);
@@ -120,7 +125,9 @@ export async function verifyQuestServers(ctx) {
         if (!plain) {
           for (const file of dependencies) await copyFile(path.join(source, "mods", file), path.join(mods, file));
           await cp(path.join(fixture, "book"), path.join(folder, "config/ftbquests/quests"), { recursive: true });
-          await compileWitness(folder, argsFile, version);
+          await compileWitness(folder, argsFile, version, fixture, witness);
+        } else if (ctx.mode === "owner") {
+          await compileWitness(folder, argsFile, version, fileURLToPath(new URL("../owner/", import.meta.url)), witness);
         }
         await writeFile(path.join(mods, jar), release);
       } else {
@@ -138,6 +145,10 @@ export async function verifyQuestServers(ctx) {
       name + " FTB class loading matches the installation");
   }
 
+  if (ctx.mode === "owner") {
+    const { verifyOwner } = await import("../owner/verify.mjs");
+    return run("plain", verifyOwner);
+  }
   await run("plain", plainJourney);
   await run("book", smoke);
   await run("facts", bookJourney);
