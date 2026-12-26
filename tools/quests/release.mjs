@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { bookJourney } from "./book.mjs";
 import { initiative } from "./initiative.mjs";
+import { verifyRevocation } from "./revocation.mjs";
 import { alternateBook, measureSession } from "./session.mjs";
 
 const fixture = fileURLToPath(new URL("./fixture/", import.meta.url));
@@ -141,7 +142,10 @@ export async function verifyQuestServers(ctx) {
   await run("book", smoke);
   await run("facts", bookJourney);
   for (const mode of ["full", "focused"]) await run(mode, ctx => measureSession(ctx, mode), alternateBook);
-  await run("initiative", initiative);
+  await run("initiative", async flags => {
+    await initiative(flags);
+    await verifyRevocation(flags);
+  });
   const { continuity } = await import("./continuity.mjs");
   await run("continuity", continuity);
 }
