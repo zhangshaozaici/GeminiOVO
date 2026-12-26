@@ -19,40 +19,52 @@ public final class QuestDirections {
     }
 
     public record Scope(BlockHistory.Scope identity, long policyVersion, long epoch, long intentVersion) {}
-    public record Selection(Scope scope, long accessVersion, Map<String, Object> candidate) {
-        public String questId() {
-            return (String) candidate.get("quest_id");
+    public record TaskProgress(String id, String type, boolean optional, boolean completed, long progress, long required) {}
+
+    // The definition and team are scoped by accessVersion. Never key work by a translated
+    // title, pin, example item or the four rows chosen for display.
+    public record Requirements(String questId, String chapterId, boolean sequential, boolean dependenciesMet,
+                               List<TaskProgress> tasks) {
+        static Requirements from(Map<String, Object> facts) {
+            var progress = taskRows(facts).stream().map(row -> new TaskProgress(
+                (String) row.get("task_id"), (String) row.get("type"), (boolean) row.get("optional"),
+                (boolean) row.get("completed"), (long) row.get("progress"), (long) row.get("required"))).toList();
+            return new Requirements((String) facts.get("quest_id"), (String) facts.get("chapter_id"),
+                (boolean) facts.get("sequential"), (boolean) facts.get("dependencies_met"), progress);
         }
     }
 
-    public record Offer(Scope scope, long accessVersion, List<Map<String, Object>> candidates,
-                        @Nullable String direction) {
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> taskRows(Map<String, Object> facts) {
+        return (List<Map<String, Object>>) facts.get("tasks");
+    }
+
+    public record Selection(Scope scope, long accessVersion, Requirements candidate) {
+        public String questId() {
+            return candidate.questId();
+        }
+    }
+
+    public record Offer(Scope scope, long accessVersion, List<Requirements> candidates, @Nullable String direction) {
         public Offer continuing(@Nullable Selection selection) {
             return new Offer(scope, accessVersion, candidates, selection == null ? null : selection.questId());
         }
 
         @Nullable public Selection select(@Nullable String questId) {
-            if (questId == null) return null;
             for (var row : candidates) {
-                if (questId.equals(row.get("quest_id"))) return new Selection(scope, accessVersion, requirements(row));
+                if (row.questId().equals(questId)) return new Selection(scope, accessVersion, row);
             }
             return null;
         }
-    }
-
-    // A pin helps pick a route but does not change the work that remains.
-    private static Map<String, Object> requirements(Map<String, Object> row) {
-        var required = new LinkedHashMap<>(row);
-        required.remove("tracking");
-        return Map.copyOf(required);
     }
 
     public boolean current(ServerPlayer player, Scope scope, Selection selection) {
         if (!selection.scope.equals(scope)) return false;
         try {
             var view = book.open(player);
-            return view != null && book.directionVersion(view) == selection.accessVersion
-                && selection.candidate.equals(requirements(QuestNodes.candidate(view, selection.questId())));
+            if (view == null || book.directionVersion(view) != selection.accessVersion) return false;
+            var facts = QuestNodes.candidate(view, selection.questId());
+            return !facts.isEmpty() && selection.candidate.equals(Requirements.from(facts));
         } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailable) {
             return false;
         }
@@ -63,27 +75,28 @@ public final class QuestDirections {
             var view = book.open(player);
             if (view == null) return null;
             long access = book.directionVersion(view);
-            var options = new LinkedHashMap<String, Map<String, Object>>();
+            var options = new LinkedHashMap<String, Requirements>();
             String direction = null;
             if (previous != null && scope.equals(previous.scope) && previous.accessVersion == access
                 && previous.direction != null) {
                 var target = QuestNodes.candidate(view, previous.direction);
                 if (!target.isEmpty()) {
                     // While waiting after a fruitless attempt, recheck only this target.
-                    if (sameScene && previous.candidates.contains(target)) return previous;
+                    var required = Requirements.from(target);
+                    if (sameScene && previous.candidates.contains(required)) return previous;
                     direction = previous.direction;
-                    options.put(direction, target);
+                    options.put(direction, required);
                 }
             }
             for (long id : QuestRewards.pinnedIds(view)) {
                 var choice = QuestNodes.candidate(view, "%016X".formatted(id));
                 if (!choice.isEmpty()) {
-                    options.put((String) choice.get("quest_id"), choice);
+                    options.put((String) choice.get("quest_id"), Requirements.from(choice));
                     break;
                 }
             }
             for (var choice : QuestNodes.candidates(view, LIMIT)) {
-                options.putIfAbsent((String) choice.get("quest_id"), choice);
+                options.putIfAbsent((String) choice.get("quest_id"), Requirements.from(choice));
                 if (options.size() == LIMIT) break;
             }
             return options.isEmpty() ? null : new Offer(scope, access, List.copyOf(options.values()), direction);
@@ -100,7 +113,8 @@ public final class QuestDirections {
             if (view == null || book.directionVersion(view) != offer.accessVersion) return Map.of();
             var visible = new ArrayList<Map<String, Object>>();
             for (var row : offer.candidates) {
-                if (row.equals(QuestNodes.candidate(view, (String) row.get("quest_id")))) visible.add(row);
+                var current = QuestNodes.project(view, row);
+                if (!current.isEmpty()) visible.add(current);
             }
             if (visible.isEmpty()) return Map.of();
             if (offer.direction != null && visible.stream().anyMatch(row -> offer.direction.equals(row.get("quest_id"))))

@@ -234,7 +234,8 @@ final class QuestNodes {
         return results;
     }
 
-    // Current, single-target recheck. No page scan, description, neighbours, rewards or inventory guesses.
+    // A local read keeps every visible task, including completed tasks. Only the controller
+    // projection needs labels, pins or a short list of gaps.
     static Map<String, Object> candidate(FtbView view, String questId) throws ReflectiveOperationException {
         if (questId == null || !questId.matches("[0-9a-fA-F]{16}")) return Map.of();
         Object quest = find(view, questId);
@@ -244,22 +245,32 @@ final class QuestNodes {
     private static Map<String, Object> candidate(FtbView view, Object quest) throws ReflectiveOperationException {
         if (!canProgress(view, quest, view.completed(quest))) return Map.of();
         var node = new LinkedHashMap<String, Object>();
-        var gaps = QuestTasks.append(view, quest, node).stream()
-            .filter(row -> Boolean.FALSE.equals(row.get("completed"))
-                && row.get("remaining") instanceof Long count && count > 0)
-            .toList();
-        if (gaps.size() > 4) {
-            node.put("tasks_truncated", true);
-            gaps = gaps.subList(0, 4);
-        }
-        if (gaps.stream().noneMatch(row -> !"unknown".equals(row.get("condition"))
-            && !"manual".equals(row.get("condition")))) return Map.of();
-        node.put("tasks", gaps);
+        var tasks = QuestTasks.append(view, quest, node);
+        if (node.containsKey("tasks_truncated") || tasks.stream().anyMatch(row ->
+            !row.containsKey("remaining") || "unknown".equals(row.get("condition")))) return Map.of();
+        if (tasks.stream().filter(QuestNodes::missing).limit(4)
+            .noneMatch(row -> !"manual".equals(row.get("condition")))) return Map.of();
         node.put("quest_id", id(quest));
         node.put("chapter_id", id(call(quest, "getQuestChapter")));
-        QuestText.title(quest).put(node, "title");
         node.put("dependencies_met", call(view.team(), "areDependenciesComplete", quest));
         node.put("can_progress", true);
+        return node;
+    }
+
+    private static boolean missing(Map<String, Object> row) {
+        return Boolean.FALSE.equals(row.get("completed")) && row.get("remaining") instanceof Long count && count > 0;
+    }
+
+    static Map<String, Object> project(FtbView view, QuestDirections.Requirements expected)
+        throws ReflectiveOperationException {
+        Object quest = find(view, expected.questId());
+        if (quest == null) return Map.of();
+        var node = candidate(view, quest);
+        if (node.isEmpty() || !expected.equals(QuestDirections.Requirements.from(node))) return Map.of();
+        var gaps = QuestDirections.taskRows(node).stream().filter(QuestNodes::missing).toList();
+        if (gaps.size() > 4) node.put("tasks_truncated", true);
+        node.put("tasks", gaps.subList(0, Math.min(4, gaps.size())));
+        QuestText.title(quest).put(node, "title");
         QuestRewards.appendTracking(view, quest, node);
         return node;
     }
