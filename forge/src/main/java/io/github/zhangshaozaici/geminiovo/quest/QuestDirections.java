@@ -19,16 +19,18 @@ public final class QuestDirections {
     }
 
     public record Scope(BlockHistory.Scope identity, long policyVersion, long epoch, long intentVersion) {}
-    public record TaskProgress(String id, String type, boolean optional, boolean completed, long progress, long required) {}
+    public record TaskProgress(String id, String type, boolean optional, boolean completed, long progress, long required,
+                               Map<String, Object> condition) {}
 
-    // The definition and team are scoped by accessVersion. Never key work by a translated
-    // title, pin, example item or the four rows chosen for display.
+    // FTB can edit a task in place without changing the file's identity. Compare actual
+    // predicates as well as progress, independently of titles, pins and display examples.
     public record Requirements(String questId, String chapterId, boolean sequential, boolean dependenciesMet,
                                List<TaskProgress> tasks) {
         static Requirements from(Map<String, Object> facts) {
             var progress = taskRows(facts).stream().map(row -> new TaskProgress(
                 (String) row.get("task_id"), (String) row.get("type"), (boolean) row.get("optional"),
-                (boolean) row.get("completed"), (long) row.get("progress"), (long) row.get("required"))).toList();
+                (boolean) row.get("completed"), (long) row.get("progress"), (long) row.get("required"),
+                QuestTasks.predicate(row))).toList();
             return new Requirements((String) facts.get("quest_id"), (String) facts.get("chapter_id"),
                 (boolean) facts.get("sequential"), (boolean) facts.get("dependencies_met"), progress);
         }

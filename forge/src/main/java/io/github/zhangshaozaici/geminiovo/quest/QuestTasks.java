@@ -16,6 +16,25 @@ import static io.github.zhangshaozaici.geminiovo.quest.FtbView.call;
 import static io.github.zhangshaozaici.geminiovo.quest.QuestNodes.field;
 
 final class QuestTasks {
+    private static final List<String> PREDICATE_FIELDS = List.of("condition", "item_id", "tag", "entity_id",
+        "dimension", "advancement", "criterion", "craft_only", "screen_only", "consumes_resources", "nbt_required");
+
+    static Map<String, Object> predicate(Map<String, Object> task) {
+        var values = new LinkedHashMap<String, Object>();
+        for (String key : PREDICATE_FIELDS) if (task.containsKey(key)) values.put(key, task.get(key));
+        // A tag's examples are only a preview. For a plain OR filter the complete set
+        // of matching IDs is itself the condition. Incomplete sets cannot drive work.
+        if ("any_of".equals(task.get("condition")) && !task.containsKey("tag")) {
+            values.put("accepted_items", java.util.Set.copyOf((List<?>) task.get("alternatives")));
+        }
+        return Map.copyOf(values);
+    }
+
+    static boolean verifiable(Map<String, Object> task) {
+        return task.containsKey("remaining") && !"unknown".equals(task.get("condition"))
+            && (task.containsKey("tag") || !task.containsKey("alternatives_truncated"));
+    }
+
     static List<Map<String, Object>> append(FtbView view, Object quest, Map<String, Object> node)
         throws ReflectiveOperationException {
         boolean sequential = (boolean) call(quest, "getRequireSequentialTasks");
@@ -115,7 +134,9 @@ final class QuestTasks {
                 for (int i = 0; i < Math.min(16, items.size()); i++) {
                     var option = (ItemStack) items.get(i);
                     if (!option.isEmpty() && !(boolean) call(matching, "isItemFilter", option)) {
+                        int matched = alternatives.size();
                         addExample(task, new ItemStack(option.getItem()), alternatives);
+                        if (option.hasTag() || alternatives.size() == matched) row.put("alternatives_truncated", true);
                     } else if (!option.isEmpty()) row.put("alternatives_truncated", true);
                 }
                 if (items.size() > 16) row.put("alternatives_truncated", true);

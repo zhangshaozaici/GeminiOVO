@@ -18,7 +18,7 @@ class QuestReadBoundTest {
     @Suppress("UNUSED_PARAMETER")
     class Entry {
         val codeString = "000000000000F001"
-        val entity = net.minecraft.resources.ResourceLocation.tryParse("minecraft:zombie")
+        var entity = net.minecraft.resources.ResourceLocation.tryParse("minecraft:zombie")
         val maxProgress = 3L
         var progress = 0L
         fun getType() = this
@@ -75,6 +75,24 @@ class QuestReadBoundTest {
         }
         fun getChapterGroups() = listOf(this)
         fun getQuest(id: Long) = target.takeIf { it.codeString.toLong(16) == id }
+    }
+
+    @Test fun `same task and count cannot retain a direction after an in-place target edit`() {
+        val chapter = Chapter()
+        val target = Quest(chapter, "000000000000F100", false)
+        chapter.quests += target
+        val file = File(listOf(chapter), target)
+        val progress = Progress()
+        val directions = QuestDirections(QuestBook { FtbView(file, progress, it, null, file, null, true) })
+        val scope = OfferedQuest().scope
+        val initial = directions.offer(null, scope, null, false)!!
+        val chosen = initial.select(target.codeString)!!
+        assertTrue(directions.current(null, scope, chosen))
+        target.tasksAsList.single().entity = net.minecraft.resources.ResourceLocation.tryParse("minecraft:skeleton")
+        assertFalse(directions.current(null, scope, chosen))
+        assertTrue(directions.visible(null, scope, initial).isEmpty())
+        val next = directions.offer(null, scope, initial.continuing(chosen), true)!!
+        assertTrue(directions.visible(null, scope, next).toString().contains("minecraft:skeleton"))
     }
 
     @Test fun `a large successor set is read lazily and each exposed edge is visible`() {

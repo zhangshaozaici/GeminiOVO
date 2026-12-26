@@ -243,8 +243,7 @@ final class QuestNodes {
         if (!canProgress(view, quest, view.completed(quest))) return Map.of();
         var node = new LinkedHashMap<String, Object>();
         var tasks = QuestTasks.append(view, quest, node);
-        if (node.containsKey("tasks_truncated") || tasks.stream().anyMatch(row ->
-            !row.containsKey("remaining") || "unknown".equals(row.get("condition")))) return Map.of();
+        if (node.containsKey("tasks_truncated") || !tasks.stream().allMatch(QuestTasks::verifiable)) return Map.of();
         if (tasks.stream().filter(QuestNodes::missing).limit(4)
             .noneMatch(row -> !"manual".equals(row.get("condition")))) return Map.of();
         node.put("quest_id", id(quest));
