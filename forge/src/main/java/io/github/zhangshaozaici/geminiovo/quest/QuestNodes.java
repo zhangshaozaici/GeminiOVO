@@ -89,7 +89,7 @@ final class QuestNodes {
         return quest != null && view.visible(call(quest, "getQuestChapter")) && view.visible(quest) ? quest : null;
     }
 
-    private static boolean readable(FtbView view, Object quest) throws ReflectiveOperationException {
+    static boolean readable(FtbView view, Object quest) throws ReflectiveOperationException {
         return !(boolean) call(quest, "hideDetailsUntilStartable") || (boolean) call(view.team(), "canStartTasks", quest);
     }
 
@@ -115,6 +115,7 @@ final class QuestNodes {
             return node;
         }
         QuestText.title(quest).put(node, "title");
+        QuestRewards.appendTracking(view, quest, node);
         if (full) detail(view, quest, node);
         return node;
     }

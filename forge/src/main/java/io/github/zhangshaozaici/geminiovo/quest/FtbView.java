@@ -12,7 +12,11 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 /** A single game-thread read. Never keep these objects across reads or expose them to the planner. */
-record FtbView(Object file, Object team, ServerPlayer player) {
+record FtbView(Object file, Object team, ServerPlayer player, UUID viewer) {
+    FtbView(Object file, Object team, ServerPlayer player) {
+        this(file, team, player, player == null ? null : player.getUUID());
+    }
+
     static QuestBook.Source connect() throws ReflectiveOperationException {
         // Probe the read-only contract once, without initializing an optional mod or retaining world data.
         var loader = FtbView.class.getClassLoader();
