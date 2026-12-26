@@ -1,0 +1,13 @@
+modLoader="javafml"
+loaderVersion="[47,)"
+license="All Rights Reserved"
+[[mods]]
+modId="probe88"
+version="1.0"
+displayName="Quest fixture witness"
+[[dependencies.probe88]]
+modId="ftbquests"
+mandatory=true
+versionRange="[2001.4.21]"
+ordering="AFTER"
+side="SERVER"

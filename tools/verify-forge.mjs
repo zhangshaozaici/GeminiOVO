@@ -13,7 +13,9 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests"].includes(mode)) throw Error("Unknown feature");
+if (mode === "quests" && !process.env.GEMINI_OVO_QUEST_SERVER)
+  throw Error("Set GEMINI_OVO_QUEST_SERVER to an installed Forge server with the test dependencies.");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
   throw Error("Observer opens Minecraft and may capture the mouse. Run only on an available desktop with --open-game-window.");
@@ -68,7 +70,7 @@ async function seed() {
   await writeFile(path.join(home, "binding.json"), JSON.stringify({ owner_uuid: randomUUID(), owner_name: "TestHost" }));
 }
 
-async function launch(runDir = dir) {
+async function launch(runDir = dir, startRelease) {
   const runHome = path.join(runDir, "home");
   endpointFile = path.join(runHome, "runtime-endpoint.json");
   endpoint = session = undefined;
@@ -77,7 +79,7 @@ async function launch(runDir = dir) {
   lastError = "";
   const win = process.platform === "win32";
   const flags = ["--console=plain", "--no-daemon", "-x", "downloadAssets", ...(process.argv.includes("--offline") ? ["--offline"] : []), "runServer"];
-  child = spawn(win ? "cmd.exe" : "./gradlew", win ? ["/d", "/c", "gradlew.bat", ...flags] : flags, {
+  child = startRelease ? startRelease() : spawn(win ? "cmd.exe" : "./gradlew", win ? ["/d", "/c", "gradlew.bat", ...flags] : flags, {
     cwd: root, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_VERIFY_DIR: runDir, GEMINI_OVO_FORGE_HOME: runHome,
       GEMINI_OVO_VERIFY_REFRESH: refresh ?? "hybrid",
       GEMINI_OVO_VERIFY_JFR: String(mode === "profile" && !process.argv.includes("--no-jfr")) },
@@ -106,7 +108,9 @@ async function doctor(restarted = false) {
   check(!closed && endpoint.url === "http://127.0.0.1:" + endpoint.port + "/mcp" &&
     endpoint.forge_version === proof.forge && endpoint.mod_version === proof.mod, "isolated Forge endpoint and build");
   await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "verify-geminiovo", version: "1" } });
-  const tools = (await rpc("tools/list")).tools.map(t => t.name);
+  const definitions = (await rpc("tools/list")).tools;
+  const tools = definitions.map(t => t.name);
+  if (mode === "all") check(!/ftbquests|\bquest[s_]|任务书/i.test(JSON.stringify(definitions)), "plain tools contain no quest guidance");
   let status = await call("companion_status");
   for (let i = 0; !status.world_ready && i < 50; i++) {
     await sleep(100);
@@ -115,6 +119,7 @@ async function doctor(restarted = false) {
   check(session && status.world_ready && status.instance_id === endpoint.instance_id &&
     status.owner_bound && !status.stopped && !status.active_job_id && (restarted || !status.companion_present) &&
     ["observe", "plan_submit", "get_events", "stop"].every(t => tools.includes(t)), restarted ? "restart has no active task or stop lock" : "authenticated clean world and tools");
+  return definitions;
 }
 async function drive() {
   if (mode === "profile") {
@@ -519,6 +524,7 @@ async function drive() {
     const initial = await idle((await call("get_events")).cursor);
     const scene = response => response.events.findLast(e => e.type === "idle_scene");
     check(scene(initial)?.scene_id && initial.brief_state.position.y === y, "idle context before any instruction");
+    if (mode === "all") check(!/\bquest[s_]|任务书/i.test(JSON.stringify(initial)), "ordinary idle scene contains no quest fields");
     const still = await idle(initial.cursor, 1.2);
     check(!scene(still) && !still.brief_state, "unchanged surroundings do not resend a scene or state");
     const waiting = idle(still.cursor);
@@ -948,9 +954,26 @@ async function cleanup() {
 }
 try {
   await seed();
-  await launch();
-  await doctor();
-  if (mode !== "doctor") await drive();
+  if (mode === "quests") {
+    const { verifyQuestServers } = await import("./quests/release.mjs");
+    await verifyQuestServers({ root, dir, version, call, rpc, switchSession, check, sleep,
+      consoleCmd: line => child.stdin.write(line + "\n"),
+      failedSample: data => { proof.failedSample = data; },
+      async close() {
+        await shutdown();
+        child = endpoint = undefined;
+      },
+      async open(folder, start, restarted) {
+        await launch(folder, start);
+        const definitions = await doctor(restarted);
+        return { definitions, world: endpoint.world_id, instance: endpoint.instance_id };
+      }
+    });
+  } else {
+    await launch();
+    await doctor();
+    if (mode !== "doctor") await drive();
+  }
   if (mode === "journey" || mode === "all") {
     const { verifyJourney } = await import("./verify-journey.mjs");
     const world = endpoint.world_id;

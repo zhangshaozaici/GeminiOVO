@@ -1,0 +1,10 @@
+{
+ default_autoclaim_rewards: "disabled"
+ default_consume_items: false
+ default_reward_team: false
+ detection_delay: 10
+ disable_gui: false
+ progression_mode: "linear"
+ title: "Isolated quest fixture"
+ version: 13
+}

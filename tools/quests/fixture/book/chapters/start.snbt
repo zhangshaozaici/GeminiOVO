@@ -1,0 +1,50 @@
+{
+ id: "000000000000A000"
+ filename: "start"
+ title: "Fieldwork"
+ order_index: 0
+ quests: [
+  {
+   id: "000000000000A100"
+   title: "Gather logs"
+   description: ["Replica text. {quest:000000000000A400}"]
+   tasks: [{ id: "000000000000A101", type: "item", item: "minecraft:oak_log", count: 2L }]
+   rewards: [
+    { id: "000000000000A111", type: "item", item: "minecraft:emerald", team_reward: false }
+    { id: "000000000000A113", type: "choice", team_reward: false, table_data: { rewards: [{ type: "item", item: "minecraft:diamond" },{ type: "item", item: "minecraft:iron_ingot" }] } }
+    { id: "000000000000A114", type: "xp", xp: 5, team_reward: false, auto: "enabled" }
+    { id: "000000000000A115", type: "xp", xp: 2, team_reward: false, auto: "invisible" }
+    { id: "000000000000A112", type: "item", item: "minecraft:gold_ingot", team_reward: true }
+   ]
+   x: 0.0d
+   y: 0.0d
+  }
+  {
+   id: "000000000000A200"
+   title: "Branch"
+   can_repeat: true
+   repeat_cooldown: 180
+   rewards: [{ id: "000000000000A212", type: "item", item: "minecraft:paper", team_reward: true }]
+   tasks: [{ id: "000000000000A201", type: "item", item: "minecraft:cobblestone", count: 3L }]
+   x: 1.0d
+   y: 0.0d
+  }
+  {
+   id: "000000000000A300"
+   title: "Manual check"
+   dependencies: ["000000000000A100"]
+   tasks: [{ id: "000000000000A301", type: "checkmark" }]
+   x: 0.0d
+   y: 1.0d
+  }
+  {
+   id: "000000000000A400"
+   title: "Secret sibling"
+   dependencies: ["000000000000A300"]
+   hide_until_deps_complete: true
+   tasks: [{ id: "000000000000A401", type: "item", item: "minecraft:diamond" }]
+   x: 0.0d
+   y: 2.0d
+  }
+ ]
+}

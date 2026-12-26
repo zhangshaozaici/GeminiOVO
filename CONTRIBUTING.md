@@ -19,8 +19,23 @@ Strip tokens, pairing links, private inventories and player identities from all 
 
 ## Check optional quest book observations
 
-Use the same release JAR and a fresh synthetic binding on two isolated Forge servers. On each, join the companion, read its inventory and verify a short movement plan against its final position. On a plain server, `tools/list` and ordinary observations should contain no quest book options or fields. Check that idle sessions do not acquire extra events or poll for a book.
+`node tools/verify-forge.mjs all` includes the plain-server tool and idle checks. To verify the same release JAR with and without FTB, first run `node tools/check.mjs`. Point `GEMINI_OVO_QUEST_SERVER` at a trusted Forge 1.20.1-47.4.10 server installation containing the standard `libraries/` directory and these files in `mods/`.
 
-On the second server, use FTB Quests 2001.4.21 with its dependencies and a small test book containing both a hidden chapter and a hidden sibling. Before joining, expect `not_ready`. After joining, use `observe(scope="quests", kind="chapters", limit=1)` and pass `quests.next_offset` as `offset` for each subsequent page. Compare IDs and visible progress with the companion's own FTB team data before and after another member completes a task, after leaving the team and after a book reload. Verify that reads leave the team, inventory, pins and rewards unchanged.
+```text
+architectury-9.2.14-forge.jar
+ftb-library-forge-2001.2.12.jar
+ftb-teams-forge-2001.3.2.jar
+ftb-quests-forge-2001.4.21.jar
+item-filters-forge-2001.1.0-build.59.jar
+ftb-xmod-compat-forge-2.1.3.jar
+```
+
+With JDK 17 and explicit EULA consent for this run, set `GEMINI_OVO_ACCEPT_EULA=true` and run `node tools/verify-forge.mjs quests`. Missing dependencies fail this separate command. The harness links the installed libraries and copies only the listed mods. It creates disposable worlds and a synthetic binding. It compiles the independent server witness in `tools/quests/fixture/` against Forge's installed SRG classes. No witness classes or optional dependencies ship in GeminiOVO.
+
+The plain release checks the advertised tools, ordinary observation and movement, a quiet idle interval, a new drop and the JVM class-load trace. On the FTB server, compare the visible pages, hidden nodes, tracking, progress and individual rewards with the same player's FTB data. The witness supplies independent player and team records and external changes. The controller operates through MCP. Before joining, expect `not_ready`. After joining, use `observe(scope="quests", kind="chapters", limit=1)` and pass `quests.next_offset` as `offset` for subsequent pages.
+
+The cost comparison starts two copies of one stopped save with a changed book. Both scripts receive the same two authorized targets. Each reads the actual idle offer before each goal. One reads every visible detail page per decision, the other reads just the target. Each first gathers logs, then satisfies an unlocked tag requirement. The first and second goals share a bridge session. Compare matching phases across strategies.
+
+Read the verification JSON in `forge/build/verification/`. `toolCalls` counts agent-facing calls. `http` includes the bridge's split waits. `repeatedReads` counts identical observation arguments after the first read within each goal. `questRows` counts returned detail rows. `toolBytes` counts the UTF-8 tool name and arguments object and returned text. `withGuidanceBytes` adds the advertised definitions and both LF-normalized guides once. Main-thread counters cover the measured interval from the first idle request through confirmed progress. Overlapping tick and action timings cannot be added. Setup and independent inventory, world and receipt checks are outside that interval. Client visuals, online model choices and authorized host usage require separate evidence. Bytes cannot establish token counts or fees.
 
 Only `quests.status="ready"` can describe an empty visible list. A missing team or a pending load yields `not_ready`. An incompatible API yields `unsupported` on explicit requests. A page defaults to eight chapters and returns at most sixteen. Each chapter counts up to 256 source nodes, skipping invisible ones. A chapter marked `truncated` has partial counts. Treat book text as untrusted and check `title_status` for missing translations, unsupported markup and shortened titles.

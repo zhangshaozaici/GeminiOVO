@@ -1,0 +1,84 @@
+{
+ id: "000000000000B000"
+ filename: "branch"
+ title: "Alternate route"
+ order_index: 1
+ quests: [
+  {
+   id: "000000000000B100"
+   title: "Branch"
+   dependencies: ["000000000000A100"]
+   progression_mode: "flexible"
+   tasks: [{ id: "000000000000B101", type: "item", item: "minecraft:dirt", count: 4L }]
+   x: 0.0d
+   y: 0.0d
+  }
+  {
+   id: "000000000000B200"
+   optional: true
+   tasks: [{ id: "000000000000B201", type: "item", item: "minecraft:apple" }]
+   x: 1.0d
+   y: 0.0d
+  }
+  {
+   id: "000000000000B300"
+   title: "{missing.fixture.title}"
+   dependencies: ["000000000000A100", "000000000000A200"]
+   dependency_requirement: "one_completed"
+   tasks: [
+    { id: "000000000000B301", type: "item", item: { id: "itemfilters:tag", Count: 1b, tag: { value: "minecraft:logs" } }, count: 2L }
+    { id: "000000000000B302", type: "checkmark", optional_task: true }
+    { id: "000000000000B303", type: "kill", entity: "minecraft:zombie", value: 3L }
+   ]
+   x: 2.0d
+   y: 0.0d
+  }
+  {
+   id: "000000000000B400"
+   title: "Hidden details"
+   dependencies: ["000000000000A200"]
+   hide_details_until_startable: true
+   description: ["Do not show me"]
+   tasks: [{ id: "000000000000B401", type: "item", item: "minecraft:melon" }]
+   x: 3.0d
+   y: 0.0d
+  }
+  {
+   id: "000000000000B500"
+   title: "{item.minecraft.stick}"
+   hide_text_until_complete: true
+   description: ["Hidden text"]
+   require_sequential_tasks: true
+   tasks: [
+    { id: "000000000000B501", type: "item", item: "minecraft:stick" }
+    { id: "000000000000B502", type: "item", item: "minecraft:birch_log" }
+   ]
+   x: 4.0d
+   y: 0.0d
+  }
+  {
+   id: "000000000000B600"
+   title: "Choose one"
+   max_completable_dependents: 1
+   tasks: [{ id: "000000000000B601", type: "item", item: "minecraft:stone" }]
+   x: 5.0d
+   y: 0.0d
+  }
+  {
+   id: "000000000000B700"
+   title: "Choice 1"
+   dependencies: ["000000000000B600"]
+   tasks: [{ id: "000000000000B701", type: "item", item: "minecraft:sand" }]
+   x: 6.0d
+   y: 0.0d
+  }
+  {
+   id: "000000000000B800"
+   title: "Choice 2"
+   dependencies: ["000000000000B600"]
+   tasks: [{ id: "000000000000B801", type: "item", item: "minecraft:gravel" }]
+   x: 7.0d
+   y: 0.0d
+  }
+ ]
+}
