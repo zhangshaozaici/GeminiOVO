@@ -2,13 +2,15 @@
 
 GeminiOVO 是一个 Minecraft Forge 模组，能让你常用的 AI 加入存档，和你一起玩生存。
 
-**[下载 2.2.0 版模组](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.2.0/geminiovo-1.20.1-2.2.0.jar)** · [更新说明](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.2.0) · [English](README_EN.md)
+**[下载 2.3.0 版模组](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.3.0/geminiovo-1.20.1-2.3.0.jar)** · [更新说明](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.3.0) · [English](README_EN.md)
 
 > 我来砍树。你帮我捡原木，做一张工作台，剩下的木头放进门口的箱子。
 
 伙伴有自己的背包。你在游戏里跟它说一声，就能看着它走过去捡东西、打开箱子。想让它停下？输入 `/geminiovo stop`，然后就能交代别的事。
 
-**2.2 支持按任务书分工。** 装有兼容的 FTB Quests 时，保持 AI 客户端在线，伙伴就能查看可见任务和团队进度，空闲时挑一条支线接着做。伙伴只读任务书，不会替你交物或领奖。没装 FTB Quests 也能照常玩。
+**2.3 支持断线后接着做。** 在同一次游戏中重新连接，AI 可以先查清伙伴做了什么、还缺多少，再决定下一步。伙伴现在也能对准方块点一下左键就松开。
+
+装有兼容的 FTB Teams 时，你可以邀请伙伴加入自己的队伍，再明确让它接受邀请。入队可能合并任务进度或影响领地配额。装有 FTB Quests 时，伙伴还能查看可见任务和团队进度，空闲时挑一条支线接着做。伙伴不会替你交任务或领奖，两个模组都可选。
 
 伙伴还能记住自己动过哪些方块。一起搭平台时，它会核对你已经补好的位置，在授权和预算内选择绕路、清障或搭桥。
 
@@ -20,7 +22,7 @@ GeminiOVO 是一个 Minecraft Forge 模组，能让你常用的 AI 加入存档�
 
 **1. 安装模组**
 
-先退出游戏。从启动器打开你要玩的游戏或整合包的目录，把 `geminiovo-1.20.1-2.2.0.jar` 放进里面的 `mods` 文件夹。升级时移出旧版 JAR。
+先退出游戏。从启动器打开你要玩的游戏或整合包的目录，把 `geminiovo-1.20.1-2.3.0.jar` 放进里面的 `mods` 文件夹。升级时移出旧版 JAR。
 
 **2. 进入单人世界**
 

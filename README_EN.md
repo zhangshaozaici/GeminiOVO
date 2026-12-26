@@ -2,13 +2,15 @@
 
 GeminiOVO is a Forge mod that lets your AI join your Minecraft world as a survival companion.
 
-**[Download the 2.2.0 mod](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.2.0/geminiovo-1.20.1-2.2.0.jar)** · [Release notes](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.2.0) · [简体中文](README.md)
+**[Download the 2.3.0 mod](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.3.0/geminiovo-1.20.1-2.3.0.jar)** · [Release notes](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.3.0) · [简体中文](README.md)
 
 > I'll chop the trees. Can you pick up the logs, make a crafting table and put the rest in the chest by the door?
 
 Your companion has its own inventory. Ask in game chat and you can watch it collect the logs and put them away. Changed your mind? Type `/geminiovo stop` and give it a new job.
 
-**New in 2.2** · With a compatible version of FTB Quests and your AI client connected, your companion can check visible quests and team progress, then pick a branch to work on while idle. Quest book access is read-only. Your companion won't turn in items or claim rewards for you. FTB Quests is optional.
+**New in 2.3** · Reconnect during the same game session and your AI can check what your companion has already done and what it still needs. Your companion can also tap the left mouse button on a block without continuing to mine it.
+
+With a compatible version of FTB Teams, invite your companion to your team and explicitly ask it to accept. Joining may merge quest progress or affect claim limits. With FTB Quests, your companion can check visible quests and team progress and pick a branch to work on while idle. It won't turn in items or claim rewards for you. Both mods are optional.
 
 Your companion also remembers the blocks it changed. When you build a platform together, it can check the spots you've already filled and choose a detour, clear a path or bridge a gap within the permissions and limits you set.
 
@@ -20,7 +22,7 @@ Use an AI client that supports local **Streamable HTTP MCP** on the computer run
 
 **1. Install the mod**
 
-Close Minecraft. Put `geminiovo-1.20.1-2.2.0.jar` in the `mods` folder of the instance you play. Playing a modpack? Your launcher can open the game directory for that specific pack. Remove older GeminiOVO JARs.
+Close Minecraft. Put `geminiovo-1.20.1-2.3.0.jar` in the `mods` folder of the instance you play. Playing a modpack? Your launcher can open the game directory for that specific pack. Remove older GeminiOVO JARs.
 
 **2. Open a singleplayer world**
 
