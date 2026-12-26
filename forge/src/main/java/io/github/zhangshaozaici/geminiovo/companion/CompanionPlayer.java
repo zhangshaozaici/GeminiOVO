@@ -718,14 +718,36 @@ public final class CompanionPlayer extends ServerPlayer {
         this.inputState.facing.lockForTick(this.tickCount, this.getYRot(), this.getXRot(), owner);
     }
 
+    // A native stop followed by a new start can reuse both the hand and the exact same stack.
+    // Only the initiating step can claim that uninterrupted use.
+    private ItemStack sustainedStack = ItemStack.EMPTY;
+
+    @Override
+    public void stopUsingItem() {
+        super.stopUsingItem();
+        sustainedStack = ItemStack.EMPTY;
+        if (inputState.sustainedUseActive) {
+            inputState.sustainedUseActive = false;
+            inputState.sustainedUseTicksRemaining = 0;
+            inputState.releaseWhenTicksElapsed = false;
+            inputState.lastItemUseOutcome = ItemUseOutcome.CANCELLED;
+        }
+    }
+
+    public boolean matchesSustainedUse() {
+        return inputState.sustainedUseActive && isUsingItem() && getUseItem() == sustainedStack
+            && getItemInHand(getUsedItemHand()) == sustainedStack;
+    }
+
     public boolean startSustainedItemUse(InteractionHand hand, int maxUseTicks, boolean releaseOnTimeout) {
-        this.startUsingItem(hand);
+        if (!this.isUsingItem()) this.startUsingItem(hand);
         if (!this.isUsingItem()) {
             this.inputState.sustainedUseActive = false;
             this.inputState.sustainedUseTicksRemaining = 0;
             this.inputState.releaseWhenTicksElapsed = false;
             return false;
         }
+        sustainedStack = getUseItem();
         this.inputState.beginSustainedUse(maxUseTicks, releaseOnTimeout);
         return true;
     }

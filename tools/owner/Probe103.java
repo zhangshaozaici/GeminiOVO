@@ -11,7 +11,10 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.ServerChatEvent;
+import net.minecraftforge.event.entity.EntityJoinLevelEvent;
+import net.minecraftforge.event.entity.living.LivingEntityUseItemEvent;
 import net.minecraftforge.fml.common.Mod;
+import net.minecraft.world.entity.projectile.AbstractArrow;
 
 import java.util.List;
 import java.util.UUID;
@@ -21,14 +24,22 @@ import java.util.UUID;
 public final class Probe103 {
     private static final UUID OWNER = UUID.fromString(System.getProperty("probe103.owner"));
 
+    private static int starts, launches;
+
     public Probe103() {
+        MinecraftForge.EVENT_BUS.addListener((LivingEntityUseItemEvent.Start event) -> {
+            if (event.getEntity() instanceof ServerPlayer) starts++;
+        });
+        MinecraftForge.EVENT_BUS.addListener((EntityJoinLevelEvent event) -> {
+            if (event.getEntity() instanceof AbstractArrow arrow && arrow.m_19749_() instanceof ServerPlayer) launches++;
+        });
         MinecraftForge.EVENT_BUS.addListener(this::register);
     }
 
     private void register(RegisterCommandsEvent event) {
         var command = LiteralArgumentBuilder.<CommandSourceStack>literal("probe103")
             .requires(c -> c.m_81373_() == null && c.m_6761_(4));
-        for (var op : List.of("message", "during", "spoof", "stop", "inspect", "sources")) {
+        for (var op : List.of("message", "during", "spoof", "stop", "inspect", "sources", "hand", "replace", "end", "overflow")) {
             command.then(LiteralArgumentBuilder.<CommandSourceStack>literal(op).executes(c -> {
                 try {
                     act(c.getSource().m_81377_(), op);
@@ -43,6 +54,24 @@ public final class Probe103 {
     }
 
     private static void act(MinecraftServer server, String op) throws InterruptedException {
+        if (op.equals("hand") || op.equals("replace") || op.equals("end")) {
+            var player = server.m_6846_().m_11314_().get(0);
+            if (!op.equals("hand")) {
+                player.m_5810_();
+                if (op.equals("replace")) player.m_6672_(net.minecraft.world.InteractionHand.MAIN_HAND);
+            }
+            var result = new JsonObject();
+            result.addProperty("active", player.m_6117_());
+            result.addProperty("starts", starts);
+            result.addProperty("launches", launches);
+            result.addProperty("hand", player.m_7655_().name());
+            result.addProperty("ticks", player.m_21252_());
+            result.addProperty("arrows", player.m_21206_().m_41613_());
+            result.addProperty("count", player.m_21205_().m_41613_());
+            result.addProperty("item", player.m_21211_().m_41720_().toString());
+            System.out.println("PROBE103=" + result);
+            return;
+        }
         if (op.equals("sources")) {
             var result = new JsonObject();
             result.addProperty("marker", server.m_129783_().m_8055_(new BlockPos(-3, -60, 0)).m_60734_().toString());
@@ -63,7 +92,7 @@ public final class Probe103 {
             System.out.println("PROBE103=" + result);
             return;
         }
-        boolean spoof = op.equals("spoof");
+        boolean spoof = op.equals("spoof") || op.equals("overflow");
         var host = new ServerPlayer(server, server.m_129783_(),
             new GameProfile(spoof ? UUID.randomUUID() : OWNER, "TestHost"));
         if (op.equals("during")) {
@@ -72,7 +101,10 @@ public final class Probe103 {
             Thread.sleep(1000);
         }
         String message = spoof || op.equals("stop") ? "stop" : "Change of plan";
-        MinecraftForge.EVENT_BUS.post(new ServerChatEvent(host, message, Component.m_237113_(message)));
+        int count = op.equals("overflow") ? 520 : 1;
+        for (int i = 0; i < count; i++) {
+            MinecraftForge.EVENT_BUS.post(new ServerChatEvent(host, message, Component.m_237113_(message)));
+        }
         if (!op.equals("during")) System.out.println("PROBE103=" + new JsonObject());
     }
 }

@@ -42,6 +42,10 @@ public final class EventCursor {
         return type != null && (ATTENTION_TYPES.contains(type) || SETTLED_PLAN_TYPES.contains(type));
     }
 
+    static boolean isSettlement(String type) {
+        return type != null && SETTLED_PLAN_TYPES.contains(type);
+    }
+
     public static boolean isAttentionEvent(@Nullable EventItem item) {
         if (item == null) {
             return false;

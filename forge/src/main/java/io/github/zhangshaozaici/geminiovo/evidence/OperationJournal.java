@@ -212,6 +212,22 @@ public final class OperationJournal {
         return opId;
     }
 
+    /** Upgrade the original accepted click, preserving its identity, issue tick and any budget debit. */
+    public synchronized void confirmHeldClick(String jobId, String opId, long tick, String detail) {
+        JobState state = jobs.get(jobId);
+        if (state == null) return;
+        for (var op : state.recentOps) {
+            if (!op.opId().equals(opId) || !"use_block".equals(op.kind()) || op.effects() != EffectsState.NONE) continue;
+            replaceOrAppendRecent(state, new OperationReceiptView(opId, op.stepId(), op.kind(), op.itemId(),
+                op.requestedCount(), op.takenCount(), op.putCount(), op.droppedCount(), op.deliveredCount(),
+                op.pendingUnknownCount(), op.deficitCount(), EffectsState.CONFIRMED, EvidenceSource.SERVER_DIRECT,
+                false, op.issuedAtTick(), tick, detail, op.changedCell()));
+            state.hasConfirmedOp = true;
+            state.cachedReceipt = null;
+            return;
+        }
+    }
+
     public synchronized String beginDeliveryOp(
         String jobId,
         String stepId,
