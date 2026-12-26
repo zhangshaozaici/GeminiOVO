@@ -1079,7 +1079,7 @@ public final class WorldObservation {
             ItemView itemView = (stack == null || stack.isEmpty()) ? null : StorageViews.item(i, stack);
             int maxStack = (stack == null || stack.isEmpty()) ? slot.getMaxStackSize() : slot.getMaxStackSize(stack);
             boolean mayPickup = slot.mayPickup(companion);
-            boolean swapAllowed = carriedEmpty && slot.container == companion.getInventory() && mayPickup;
+            boolean swapAllowed = carriedEmpty && MenuTransfers.isPlayerInventorySlot(slot, companion) && mayPickup;
             mainSlots.add(new SelfMenuSlotView(
                 i, "main", null, itemView, maxStack, mayPickup, swapAllowed, slot.getClass().getSimpleName()
             ));
@@ -1090,7 +1090,7 @@ public final class WorldObservation {
             ItemView itemView = (stack == null || stack.isEmpty()) ? null : StorageViews.item(i, stack);
             int maxStack = (stack == null || stack.isEmpty()) ? slot.getMaxStackSize() : slot.getMaxStackSize(stack);
             boolean mayPickup = slot.mayPickup(companion);
-            boolean swapAllowed = carriedEmpty && slot.container == companion.getInventory() && mayPickup;
+            boolean swapAllowed = carriedEmpty && MenuTransfers.isPlayerInventorySlot(slot, companion) && mayPickup;
             hotbarSlots.add(new SelfMenuSlotView(
                 i, "hotbar", i - 36, itemView, maxStack, mayPickup, swapAllowed, slot.getClass().getSimpleName()
             ));
@@ -1151,12 +1151,13 @@ public final class WorldObservation {
     ) {
         List<MenuSlotObservation> slots = new ArrayList<>(menu.slots.size());
         CompanionPlayer cp = (companion instanceof CompanionPlayer c) ? c : null;
+        boolean safeStorage = cp != null && MenuTransfers.isStructurallySafeStorageMenu(menu, cp);
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
-            String ownerKind = (slot.container == companionInventory) ? "player" : "container";
+            String ownerKind = MenuTransfers.ownerOf(slot, companionInventory).name().toLowerCase(Locale.ROOT);
             ItemStack stack = slot.getItem();
             ItemView itemView = stack.isEmpty() ? null : StorageViews.item(i, stack);
-            int maxStackSize = stack.isEmpty() ? slot.getMaxStackSize() : slot.getMaxStackSize(stack);
+            int maxStackSize = MenuTransfers.slotLimit(slot, stack);
             boolean mayPickup = companion != null && slot.mayPickup(companion);
             // may_place_carried / may_place_held apply strictly to the live carried / main-hand stack.
             boolean mayPlaceCarried = carried != null && !carried.isEmpty() && slot.mayPlace(carried);
@@ -1164,7 +1165,7 @@ public final class WorldObservation {
             Map<String, String> reasonsByType = new LinkedHashMap<>();
             if (cp != null) {
                 for (ClickType ct : EXTERNAL_CONFIRM_CLICK_TYPES) {
-                    String reason = MenuTransfers.classifyExternalSlotGateReason(cp, menu, i, ct);
+                    String reason = MenuTransfers.classifyExternalSlotGateReason(cp, menu, i, ct, safeStorage);
                     if (reason != null) {
                         reasonsByType.put(ct.name(), reason);
                     }

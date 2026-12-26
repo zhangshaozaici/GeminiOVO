@@ -106,6 +106,35 @@ final class MenuActionHandler {
         return exec.maybeRunAtomicApproach(level, companion, step, target, TargetReachPolicy.ActionKind.CONTAINER, null, null);
     }
 
+    @Nullable
+    private TickOutcome checkTransferSlots(CompanionPlayer companion) {
+        var menu = companion.containerMenu;
+        if (!menu.getCarried().isEmpty()) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                "Cursor is non-empty. Inspect the menu before moving items."));
+        }
+        String issue = MenuTransfers.ownershipIssue(menu, companion);
+        return issue == null ? null : exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT, issue));
+    }
+
+    // One workstation operation can issue several native clicks. Recheck the live generation
+    // and origin between them, including while returning the cursor remainder.
+    private BooleanSupplier menuRevoked(ServerLevel level, CompanionPlayer companion,
+                                               @Nullable BlockPosDto pos, long generation) {
+        var menu = companion.containerMenu;
+        var slots = List.copyOf(menu.slots);
+        return () -> {
+            if (exec.isStoppedSupplier.getAsBoolean() || !companion.isAlive() || companion.isRemoved()
+                || companion.containerMenu != menu || slots.size() != menu.slots.size()) return true;
+            for (int i = 0; i < slots.size(); i++) {
+                if (slots.get(i) != menu.slots.get(i)) return true;
+            }
+            if (pos == null) return menu != companion.inventoryMenu;
+            return menu == companion.inventoryMenu || !menu.stillValid(companion)
+                || !exec.isOpenMenuAuthorizedForClick(level, companion, pos, generation);
+        };
+    }
+
     private TickOutcome handleWorkstationFailure(CompanionPlayer companion, CraftingAndSmelting.CraftPrepareResult prepared) {
         if (prepared.status() == CraftingAndSmelting.ResultStatus.NEEDS_ALIGNMENT && prepared.workstationPos() != null) {
             // Resolve an implicit workstation once, then move and aim without repeating the recipe lookup every tick.
@@ -219,6 +248,8 @@ final class MenuActionHandler {
                 "Open container menu at " + pos.key() + " was closed or replaced; reacquire baseline before transfer"));
         }
 
+        TickOutcome blocked = checkTransferSlots(companion);
+        if (blocked != null) return blocked;
         long currentMenuGen = exec.evidenceBus != null ? exec.evidenceBus.getCurrentMenuGeneration() : 0L;
         boolean confirmAmbiguous = Boolean.TRUE.equals(step.confirmAmbiguous());
         if (!MenuTransfers.isStructurallySafeStorageMenu(companion.containerMenu, companion)) {
@@ -265,14 +296,8 @@ final class MenuActionHandler {
             }
         }
 
-        AbstractContainerMenu expectedMenu = companion.containerMenu;
-        int expectedContainerId = expectedMenu.containerId;
-        BooleanSupplier canContinue = () -> !exec.isStoppedSupplier.getAsBoolean()
-            && companion.isAlive() && !companion.isRemoved()
-            && companion.containerMenu == expectedMenu
-            && expectedMenu.containerId == expectedContainerId
-            && companion.containerMenu != companion.inventoryMenu
-            && exec.isOpenMenuAuthorizedForClick(level, companion, pos, effectiveExpectedGen);
+        BooleanSupplier revoked = menuRevoked(level, companion, pos, effectiveExpectedGen);
+        BooleanSupplier canContinue = () -> !revoked.getAsBoolean();
 
         int movedTotal = 0;
         String lastOpId = null;
@@ -438,14 +463,8 @@ final class MenuActionHandler {
         if (!gate.allowed()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, gate.detail()));
         }
-        AbstractContainerMenu expectedMenu = companion.containerMenu;
-        int expectedContainerId = expectedMenu.containerId;
-        BooleanSupplier canContinue = () -> !exec.isStoppedSupplier.getAsBoolean()
-            && companion.isAlive() && !companion.isRemoved()
-            && companion.containerMenu == expectedMenu
-            && expectedMenu.containerId == expectedContainerId
-            && companion.containerMenu != companion.inventoryMenu
-            && exec.isOpenMenuAuthorizedForClick(level, companion, exec.openContainerPos, effectiveExpectedGen);
+        BooleanSupplier revoked = menuRevoked(level, companion, exec.openContainerPos, effectiveExpectedGen);
+        BooleanSupplier canContinue = () -> !revoked.getAsBoolean();
         MenuTransfers.ClickExecutionResult clickRes = MenuTransfers.executeMenuClick(
             companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue
         );
@@ -531,8 +550,11 @@ final class MenuActionHandler {
                         "Crafting menu closed or replaced while awaiting deferred result; reacquire baseline"));
                 }
             }
+            TickOutcome blocked = checkTransferSlots(companion);
+            if (blocked != null) return blocked;
             CraftingAndSmelting.CraftStepResult craftRes = CraftingAndSmelting.completePendingCraft(
-                level, companion, exec.accessPolicy, st.pendingCraft, exec.isStoppedSupplier
+                level, companion, exec.accessPolicy, st.pendingCraft,
+                menuRevoked(level, companion, pendingPrep.workstationPos(), pendingPrep.menuGeneration())
             );
             return handleCraftStepResult(companion, craftRes, currentTick);
         }
@@ -568,9 +590,12 @@ final class MenuActionHandler {
         if (!prepared.usesInventory2x2() && !exec.isOpenMenuAuthorizedForClick(level, companion, prepared.workstationPos(), expectedGen)) {
             return exec.denyMenuAccess(companion, "Crafting workstation is no longer authorized");
         }
+        TickOutcome blocked = checkTransferSlots(companion);
+        if (blocked != null) return blocked;
         st.actionIssued = true;
         CraftingAndSmelting.CraftStepResult craftRes = CraftingAndSmelting.startPreparedCraft(
-            level, companion, exec.accessPolicy, prepared, exec.isStoppedSupplier, liveCounts
+            level, companion, exec.accessPolicy, prepared,
+            menuRevoked(level, companion, prepared.workstationPos(), expectedGen), liveCounts
         );
         return handleCraftStepResult(companion, craftRes, currentTick);
     }
@@ -651,6 +676,8 @@ final class MenuActionHandler {
             if (!exec.isOpenMenuAuthorizedForClick(level, companion, prepared.workstationPos(), expectedGen)) {
                 return exec.denyMenuAccess(companion, "Furnace menu is no longer authorized");
             }
+            TickOutcome blocked = checkTransferSlots(companion);
+            if (blocked != null) return blocked;
             st.expectedSmeltOutputItemId = prepared.lookup().outputItemId();
             int cookTime = Math.max(20, prepared.lookup().cookingTime() > 0 ? prepared.lookup().cookingTime() : 200);
             int batches = Math.max(1, requestedCount);
@@ -683,7 +710,8 @@ final class MenuActionHandler {
             }
 
             CraftingAndSmelting.MenuDeltaExecutionResult load = CraftingAndSmelting.executeSmeltLoadClicks(
-                level, companion, exec.accessPolicy, prepared, step.fuelItemId(), inputTargetCount, exec.isStoppedSupplier, liveCounts
+                level, companion, exec.accessPolicy, prepared, step.fuelItemId(), inputTargetCount,
+                menuRevoked(level, companion, prepared.workstationPos(), expectedGen), liveCounts
             );
             boolean changed = !load.changedSlots().isEmpty() || load.carriedChanged();
             if (load.status() == CraftingAndSmelting.ResultStatus.ABORTED
@@ -752,6 +780,8 @@ final class MenuActionHandler {
             if (!exec.isOpenMenuAuthorizedForClick(level, companion, st.activeSmeltPos, reopenedGen)) {
                 return exec.denyMenuAccess(companion, "Reopened furnace menu is not authorized");
             }
+            TickOutcome blocked = checkTransferSlots(companion);
+            if (blocked != null) return blocked;
             CraftingAndSmelting.SmeltingLayout reopenedLayout = resolveSmeltLayoutForCurrentWindow(companion, reopenedGen, null);
             CraftingAndSmelting.FurnaceStatusSnapshot reopenedSnap = CraftingAndSmelting.inspectFurnace(companion, reopenedLayout);
             if (reopenedLayout == null || reopenedSnap == null) {
@@ -809,6 +839,8 @@ final class MenuActionHandler {
             }
             return exec.denyMenuAccess(companion, "Furnace is no longer authorized");
         }
+        TickOutcome blocked = checkTransferSlots(companion);
+        if (blocked != null) return blocked;
         CraftingAndSmelting.SmeltingLayout layout = resolveSmeltLayoutForCurrentWindow(companion, currentMenuGen, null);
         CraftingAndSmelting.FurnaceStatusSnapshot status = CraftingAndSmelting.inspectFurnace(companion, layout);
         if (layout == null || status == null) {
@@ -828,8 +860,9 @@ final class MenuActionHandler {
         if (readyToCollect) {
             return issueSmeltCollect(level, companion, step, layout, status, requestedCount, allowPartial, currentMenuGen, currentTick);
         }
-        // Only trigger fuel refill / out-of-fuel logic when the furnace actually has a fuel slot (fuelSlot >= 0).
-        if (layout.fuelSlot() >= 0 && status.inputCount() > 0 && !status.isLit() && status.fuelCount() == 0) {
+        // An empty fuel slot can mean the machine has just consumed the fuel. Only refill on known burnout.
+        if (status.progressKnown() && layout.fuelSlot() >= 0 && status.inputCount() > 0
+            && !status.isLit() && status.fuelCount() == 0) {
             if (!st.smeltNoFuelWarned && st.smeltFuelRefillAttempts < 16) {
                 st.smeltFuelRefillAttempts++;
                 st.smeltPhase = "load";
@@ -884,7 +917,8 @@ final class MenuActionHandler {
         CraftingAndSmelting.MenuDeltaExecutionResult collect = CraftingAndSmelting.executeSmeltCollectClick(
             level, companion, exec.accessPolicy, st.activeSmeltPos,
             expectedCollectGen,
-            currentMenuGen, st.expectedSmeltOutputItemId, remainingNeeded, exec.isStoppedSupplier
+            currentMenuGen, st.expectedSmeltOutputItemId, remainingNeeded,
+            menuRevoked(level, companion, st.activeSmeltPos, currentMenuGen)
         );
         if (collect.status() == CraftingAndSmelting.ResultStatus.NO_OP) {
             String opId = exec.recordOp("smelt_collect", EffectsState.NONE, requestedCount, 0, collect.detail(), currentTick);

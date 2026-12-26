@@ -1864,12 +1864,16 @@ public final class CraftingAndSmelting {
         int dstSlot,
         BooleanSupplier canContinue
     ) {
-        if (!canContinue.getAsBoolean() || companion.containerMenu != menu) return false;
-        ItemStack srcStack = menu.slots.get(srcSlot).getItem();
-        if (srcStack.isEmpty() || !menu.slots.get(dstSlot).mayPlace(srcStack)) return false;
+        if (!canContinue.getAsBoolean() || companion.containerMenu != menu || !menu.getCarried().isEmpty()) return false;
+        Slot source = menu.slots.get(srcSlot);
+        Slot destination = menu.slots.get(dstSlot);
+        ItemStack srcStack = source.getItem().copy();
+        if (!MenuTransfers.isPlayerInventorySlot(source, companion) || !source.isActive() || !source.mayPickup(companion)
+            || srcStack.isEmpty() || !destination.isActive() || !destination.mayPlace(srcStack)
+            || !canContinue.getAsBoolean()) return false;
         menu.clicked(srcSlot, 0, ClickType.PICKUP, companion);
         if (!canContinue.getAsBoolean() || companion.containerMenu != menu) return false;
-        if (menu.getCarried().isEmpty()) return false;
+        if (menu.getCarried().isEmpty() || !ItemStack.isSameItemSameTags(menu.getCarried(), srcStack)) return false;
         int carriedBefore = menu.getCarried().getCount();
         menu.clicked(dstSlot, 1, ClickType.PICKUP, companion);
         if (!canContinue.getAsBoolean() || companion.containerMenu != menu) return false;
@@ -1879,7 +1883,8 @@ public final class CraftingAndSmelting {
             Slot orig = menu.slots.get(srcSlot);
             ItemStack origStack = orig.getItem();
             ItemStack carried = menu.getCarried();
-            if (orig.mayPlace(carried) && (origStack.isEmpty() || ItemStack.isSameItemSameTags(origStack, carried))) {
+            if (orig.mayPlace(carried) && (origStack.isEmpty() || ItemStack.isSameItemSameTags(origStack, carried))
+                && canContinue.getAsBoolean()) {
                 menu.clicked(srcSlot, 0, ClickType.PICKUP, companion);
             }
             returnCarriedToInventory(menu, companion, canContinue);
@@ -1920,7 +1925,7 @@ public final class CraftingAndSmelting {
                 Slot slot = menu.slots.get(i);
                 if (!MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
                 ItemStack st = slot.getItem();
-                int cap = Math.min(carried.getMaxStackSize(), slot.getMaxStackSize(carried));
+                int cap = Math.min(carried.getMaxStackSize(), MenuTransfers.slotLimit(slot, carried));
                 if (!st.isEmpty() && slot.mayPlace(carried)
                     && ItemStack.isSameItemSameTags(st, carried) && st.getCount() < cap) {
                     target = i;
@@ -1937,7 +1942,7 @@ public final class CraftingAndSmelting {
                     }
                 }
             }
-            if (target < 0) break;
+            if (target < 0 || !canContinue.getAsBoolean()) break;
             int before = carried.getCount();
             menu.clicked(target, 0, ClickType.PICKUP, companion);
             if (companion.containerMenu != menu) break;
