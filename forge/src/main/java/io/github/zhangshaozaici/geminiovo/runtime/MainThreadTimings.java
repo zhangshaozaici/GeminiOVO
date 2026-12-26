@@ -37,16 +37,18 @@ final class MainThreadTimings {
     }
 
     static final class Window {
-        private final long[] samples = new long[2048];
+        private long[] samples;
         private long count, total, peak, peakTick, over50, over100, over200, excess, consecutive, longest;
 
         long record(long start, long tick) {
+            if (start == 0L) return 0L;
             long elapsed = System.nanoTime() - start;
             add(elapsed, tick);
             return elapsed;
         }
 
         synchronized void add(long ns, long tick) {
+            if (samples == null) samples = new long[2048];
             samples[(int) (count++ % samples.length)] = ns;
             total += ns;
             if (ns > peak) { peak = ns; peakTick = tick; }

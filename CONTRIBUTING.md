@@ -17,6 +17,14 @@ To run the optional isolated Forge server after accepting the Minecraft EULA for
 
 Strip tokens, pairing links, private inventories and player identities from all evidence. Never attach the runtime home or raw server logs.
 
+## Check the release JAR over local HTTP
+
+Build the release as above. With JDK 17 and EULA consent for this run, set `GEMINI_OVO_ACCEPT_EULA=true` and point `GEMINI_OVO_VERIFY_SERVER` at a clean Forge 1.20.1-47.4.10 server installation containing `libraries/`. Run `node tools/verify-forge.mjs direct`. Node drives the external test client. The disposable server gets only the packaged JAR, a synthetic dedicated-server binding and a Java-only search path. It starts without a bridge, recorder, witness, profiling flag or development server.
+
+This check covers invalid and valid pairing, initialization, tool discovery, join, movement, query and stop. The vanilla server supplies independent player coordinates. It also checks the local files before and after shutdown and verifies that requesting `companion_status(include_metrics=true)` leaves timing samples empty. It does not exercise the singleplayer chat buttons, graphics or a live model.
+
+Run `node tools/verify-forge.mjs diagnostics` separately to check the existing read-only recorder protocol. A connected recorder enables in-memory timing until its session ends or expires. An ordinary controller or generic read-only session does not enable it. Profiling suites use `-Dgeminiovo.diagnostics=true` on the isolated JVM to collect timings from startup. This switch is unnecessary for play. Model usage, fees, recording and replay stay in external tools. Without an authorized usage export, report host usage as unmeasured.
+
 ## Check pickup, transfer and delivery
 
 With the release JAR built and the EULA accepted for this run, point `GEMINI_OVO_VERIFY_SERVER` at a clean Forge 1.20.1-47.4.10 installation with `libraries/`. Run `node tools/verify-forge.mjs supply`. This uses a temporary world, synthetic players and a server-side witness. The witness checks both inventories, the cursor and actual pickups independently of the job.

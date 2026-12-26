@@ -13,8 +13,8 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "session", "cursor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner", "teams", "held", "slots", "supply", "space"].includes(mode)) throw Error("Unknown feature");
-if (["owner", "held", "slots", "supply", "space"].includes(mode) && !process.env.GEMINI_OVO_VERIFY_SERVER)
+if (!["all", "doctor", "session", "cursor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner", "teams", "held", "slots", "supply", "space", "direct", "diagnostics"].includes(mode)) throw Error("Unknown feature");
+if (["owner", "held", "slots", "supply", "space", "direct", "diagnostics"].includes(mode) && !process.env.GEMINI_OVO_VERIFY_SERVER)
   throw Error("Set GEMINI_OVO_VERIFY_SERVER to an installed Forge server.");
 if (["quests", "teams"].includes(mode) && !process.env.GEMINI_OVO_QUEST_SERVER)
   throw Error("Set GEMINI_OVO_QUEST_SERVER to an installed Forge server with the test dependencies.");
@@ -57,12 +57,13 @@ async function call(name, args = {}) {
   if (!body.ok) throw Error(name + " rejected " + String(body.error_code).replace(/[^A-Z_]/g, ""));
   return body;
 }
-async function switchSession(name) {
+async function switchSession(name, readOnly = false) {
   const response = await fetch(endpoint.url, { method: "DELETE", signal: AbortSignal.timeout(3000),
     headers: { Authorization: "Bearer " + endpoint.token, "MCP-Session-Id": session } });
   if (!response.ok) throw Error("Unable to release isolated MCP controller");
   session = undefined;
-  await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name, version: "1" } });
+  await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name, version: "1" },
+    ...(readOnly && { read_only: true }) });
   check((await call("companion_status")).instance_id === endpoint.instance_id, "new session checked the current world");
 }
 async function seed() {
@@ -110,7 +111,26 @@ async function launch(runDir = dir, startRelease) {
 async function doctor(restarted = false) {
   check(!closed && endpoint.url === "http://127.0.0.1:" + endpoint.port + "/mcp" &&
     endpoint.forge_version === proof.forge && endpoint.mod_version === proof.mod, "isolated Forge endpoint and build");
-  await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "verify-geminiovo", version: "1" } });
+  if (mode === "direct") {
+    const request = (url, method, params, id) => fetch(url, {
+      method: "POST", signal: AbortSignal.timeout(5000),
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+        ...(session && { "MCP-Session-Id": session }) },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params })
+    }).catch(() => { throw Error("Local pairing request failed"); });
+    const pair = endpoint.url + "/" + endpoint.token;
+    const params = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "local-client", version: "1" } };
+    const denied = await request(pair + "x", "initialize", params, 1);
+    check(denied.status === 401 && !(await denied.text()).includes(endpoint.token), "invalid pairing rejected privately");
+    const reply = await request(pair, "initialize", params, 2);
+    session = reply.headers.get("mcp-session-id");
+    const init = (await reply.json()).result;
+    check(session && init?.capabilities?.tools && init.instructions.includes("companion_status") &&
+      init.instructions.includes("plan_query") && !init.instructions.includes(endpoint.token) &&
+      (await request(pair, "notifications/initialized", {})).status === 202, "pairing opened one Streamable HTTP session");
+  } else {
+    await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "verify-geminiovo", version: "1" } });
+  }
   const definitions = (await rpc("tools/list")).tools;
   const tools = definitions.map(t => t.name);
   if (mode === "all") check(!/ftbquests|\bquest[s_]|任务书/i.test(JSON.stringify(definitions)), "plain tools contain no quest guidance");
@@ -980,7 +1000,7 @@ async function cleanup() {
 }
 try {
   await seed();
-  if (["quests", "owner", "teams", "held", "slots", "supply", "space"].includes(mode)) {
+  if (["quests", "owner", "teams", "held", "slots", "supply", "space", "direct", "diagnostics"].includes(mode)) {
     const { verifyReleaseServers } = await import("./quests/release.mjs");
     await verifyReleaseServers({ root, dir, mode, version, call, rpc, switchSession, check, sleep,
       consoleCmd: line => child.stdin.write(line + "\n"),
