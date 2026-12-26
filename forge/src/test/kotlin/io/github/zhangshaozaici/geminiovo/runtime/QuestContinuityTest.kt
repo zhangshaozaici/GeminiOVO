@@ -103,4 +103,46 @@ class QuestContinuityTest {
         assertEquals(JobStatus.INVALIDATED, query(chosen).status())
         assertEquals(JobStatus.COMPLETED, query(owner).status())
     }
+
+    @Test fun `the last movement settles before an obsolete same tick follow-up can issue`() {
+        var needed = true
+        val started = mutableListOf<String>()
+        control.setStepDriverForTest { _, _, step, _ ->
+            started += step!!.id()
+            executor.clearStep(null)
+            needed = false
+            TickOutcome(StepExecutionStatus.SUCCEEDED, "arrived")
+        }
+        val chosen = submit("approach",
+            """$move,{"id":"dig","type":"break_block","pos":{"x":13,"y":64,"z":3}}""") { needed }
+        tick(1)
+        assertEquals(listOf("walk"), started)
+        assertEquals(1, query(chosen).completedSteps())
+        assertEquals(JobStatus.INVALIDATED, query(chosen).status())
+        assertEquals(2, query(chosen).balance()!!.remainingBreak())
+    }
+
+    @Test fun `a stale repeat keeps the actual charge and unresolved input without retrying`() {
+        var needed = true
+        var issued = 0
+        control.setStepDriverForTest { job, _, step, tick ->
+            issued++
+            journal.recordBreakUsed(job, 1)
+            val op = journal.recordCompletedOp(job, step!!.id(), "break_block", EffectsState.UNKNOWN, 1, 0, "unknown", tick)
+            TickOutcome(StepExecutionStatus.IN_PROGRESS, "issued", op)
+        }
+        val harvest = """{"id":"dig","type":"harvest_blocks","pos":{"x":2,"y":64,"z":3},"radius":2,
+            "block_ids":["minecraft:stone"],"max_blocks":2}"""
+        val chosen = submit("harvest", harvest) { needed }
+        tick(1)
+        needed = false
+        tick(2)
+        assertEquals(chosen, submit("harvest", harvest) { true })
+        tick(3)
+        assertEquals(1, issued)
+        val end = query(chosen)
+        assertEquals(JobStatus.INVALIDATED, end.status())
+        assertEquals(1, end.balance()!!.remainingBreak())
+        assertEquals(EffectsState.UNKNOWN, end.receipt().operations().single().effects())
+    }
 }
