@@ -435,6 +435,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     void invalidateRecipeIndexes() {
         actionControl.invalidateRecipes();
+        if (questBook.available()) questBook.invalidate();
         worldObservation.invalidateStaticCaches();
         observationStore.invalidateSameTickReads();
     }
@@ -1623,7 +1624,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             return error("INVALID_PARAMS", invalid.getMessage());
         }
         Map<String, Object> fullPayload;
-        if (!shouldCacheSameTickObserveScope(scope)) {
+        QuestBook.Read questRead = null;
+        if ("quests".equals(scope)) {
+            ownerRegistry.reload();
+            boolean current = running && stateLoaded && ownerRegistry.isBound()
+                && comp != null && comp.serverLevel() == targetLevel;
+            questRead = questBook.read(current ? comp : null, args);
+            fullPayload = observationHeader(targetDimId);
+            fullPayload.put("quests", questRead.payload());
+        } else if (!shouldCacheSameTickObserveScope(scope)) {
             fullPayload = computeObserve(scope, args, comp, targetLevel, targetDimId, center, requestedDim, blockPos, itemFilter, radius);
         } else {
             long invalidationVersion = observationStore.currentSameTickEpoch();
@@ -1653,7 +1662,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ownerId,
             compId,
             observationStore.currentVersion(),
-            buildDeltaExtraEpoch(scope, args, comp)
+            questRead == null ? buildDeltaExtraEpoch(scope, args, comp) : questRead.deltaEpoch()
         );
         return observationStore.encodeIncrementalResponse(identity, serverTickCount, baseId, wantDelta, fullPayload);
     }
@@ -1919,6 +1928,16 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         "type", "half", "waterlogged", "facing", "axis", "open", "powered", "level", "age", "lit", "shape"
     );
 
+    private Map<String, Object> observationHeader(String targetDimId) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("world_id", worldId);
+        out.put("dimension", targetDimId);
+        out.put("observed_at_tick", serverTickCount);
+        out.put("snapshot_version", observationStore.currentVersion());
+        return out;
+    }
+
     private Map<String, Object> computeObserve(
         String scope,
         JsonObject args,
@@ -1931,19 +1950,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         @Nullable String itemFilter,
         int radius
     ) {
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("ok", true);
-        out.put("world_id", worldId);
-        out.put("dimension", targetDimId);
-        out.put("observed_at_tick", serverTickCount);
-        out.put("snapshot_version", observationStore.currentVersion());
-
-        if ("quests".equals(scope)) {
-            boolean current = running && stateLoaded && ownerRegistry.isBound()
-                && comp != null && comp.serverLevel() == targetLevel;
-            out.put("quests", questBook.observe(current ? comp : null, args));
-            return out;
-        }
+        Map<String, Object> out = observationHeader(targetDimId);
 
         if (args.has("block_positions")) {
             List<Map<String, Object>> containers = new ArrayList<>();
