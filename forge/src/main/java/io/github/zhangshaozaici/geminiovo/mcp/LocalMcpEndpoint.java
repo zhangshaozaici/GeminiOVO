@@ -315,7 +315,7 @@ public final class LocalMcpEndpoint {
         result.put("instructions", "Join with companion_join, then companion_status. " + PLAY_GUIDANCE
             + " plan_submit(request_id,budget,wait_s=30,after,compact=true,watch_items) 一次交目标 objective 或连续 steps。"
             + "用 branch/loop 就地判断，空手右键用 empty_hand=true。读 events、brief_state.job.delivery 和 inventory_counts。"
-            + "运行中按 job_id 续等 attention，勿重发。observe 可带 after 省去空轮询，同范围复查用 base_id=上次 snapshot_id。");
+            + "有同任务有效摘要就直接决策。等待加 want_delta=true 后从 brief_state.job 取任务号，续等 attention 用该任务号和 base_id=brief_state.snapshot_id。未知效果勿重发。observe 可带 after，只查缺项。");
         sendJson(ex, 200, jsonRpcResult(idEl, result));
     }
 

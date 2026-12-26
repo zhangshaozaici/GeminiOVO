@@ -8,7 +8,7 @@ import java.util.Map;
 final class MainThreadTimings {
     private final Map<String, Window> stages = new LinkedHashMap<>();
     final Window tick = stage("forge_tick"), tickEnd = stage("companion_tick_end"),
-        plan = stage("action_control"), physics = stage("physics"), publish = stage("publish"),
+        spatial = stage("spatial_refresh"), plan = stage("action_control"), physics = stage("physics"), publish = stage("publish"),
         queue = stage("mcp_queue"), observe = stage("observe"), submit = stage("submit"),
         join = stage("join"), other = stage("other_tools");
 

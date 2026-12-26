@@ -259,6 +259,11 @@ public final class ReceiptModels {
             );
         }
 
+        public boolean ensureBlock() {
+            return Boolean.TRUE.equals(rawExtras.get("ensure"))
+                && ("place_block".equals(type) || "break_block".equals(type));
+        }
+
         public PlanStepDto {
             thenSteps = thenSteps == null ? List.of() : List.copyOf(thenSteps);
             elseSteps = elseSteps == null ? List.of() : List.copyOf(elseSteps);
@@ -285,8 +290,18 @@ public final class ReceiptModels {
         boolean lateEvidenceApplied,
         long issuedAtTick,
         long settledAtTick,
-        String detail
-    ) {}
+        String detail,
+        @Nullable BlockPosDto changedCell
+    ) {
+        public OperationReceiptView(String opId, String stepId, String kind, String itemId,
+            int requestedCount, int takenCount, int putCount, int droppedCount, int deliveredCount,
+            int pendingUnknownCount, int deficitCount, EffectsState effects, EvidenceSource evidenceSource,
+            boolean lateEvidenceApplied, long issuedAtTick, long settledAtTick, String detail) {
+            this(opId, stepId, kind, itemId, requestedCount, takenCount, putCount, droppedCount,
+                deliveredCount, pendingUnknownCount, deficitCount, effects, evidenceSource, lateEvidenceApplied,
+                issuedAtTick, settledAtTick, detail, null);
+        }
+    }
 
     public record JobReceiptView(
         EffectsState effects,

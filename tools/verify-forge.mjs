@@ -3,7 +3,7 @@
 import { loopbackPort, startWitness } from "./observer/witness.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,10 +13,13 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey"].includes(mode)) throw Error("Unknown feature");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
   throw Error("Observer opens Minecraft and may capture the mouse. Run only on an available desktop with --open-game-window.");
+const refresh = process.argv.find(arg => arg.startsWith("--refresh="))?.slice(10);
+if (refresh !== undefined && (mode !== "dynamic" || !["events", "recheck", "hybrid"].includes(refresh)))
+  throw Error("Use --refresh=events|recheck|hybrid only with dynamic");
 const gamePort = mode === "observer" ? await loopbackPort() : 0;
 let witness;
 const dir = await mkdtemp(path.join(tmpdir(), "geminiovo-verify-"));
@@ -24,7 +27,7 @@ const home = path.join(dir, "home");
 const evidence = path.join(root, "build", "verification", path.basename(dir) + ".json");
 const proof = { feature: mode, forge: version("forge_version"), mod: version("mod_version"), checks: [] };
 let child, ended, exit, closed = false, lastError = "", endpoint, session, seq = 0;
-const endpointFile = path.join(home, "runtime-endpoint.json");
+let endpointFile;
 function check(value, label, data = {}) {
   if (!value) throw Error(label);
   proof.checks.push({ label, ...data });
@@ -50,6 +53,13 @@ async function call(name, args = {}) {
   if (!body.ok) throw Error(name + " rejected " + String(body.error_code).replace(/[^A-Z_]/g, ""));
   return body;
 }
+async function switchSession(name) {
+  const response = await fetch(endpoint.url, { method: "DELETE", signal: AbortSignal.timeout(3000),
+    headers: { Authorization: "Bearer " + endpoint.token, "MCP-Session-Id": session } });
+  if (!response.ok) throw Error("Unable to release isolated MCP controller");
+  session = undefined;
+  await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name, version: "1" } });
+}
 async function seed() {
   await mkdir(home);
   await writeFile(path.join(dir, "eula.txt"), "eula=true\n");
@@ -58,7 +68,9 @@ async function seed() {
   await writeFile(path.join(home, "binding.json"), JSON.stringify({ owner_uuid: randomUUID(), owner_name: "TestHost" }));
 }
 
-async function launch() {
+async function launch(runDir = dir) {
+  const runHome = path.join(runDir, "home");
+  endpointFile = path.join(runHome, "runtime-endpoint.json");
   endpoint = session = undefined;
   closed = false;
   exit = undefined;
@@ -66,7 +78,8 @@ async function launch() {
   const win = process.platform === "win32";
   const flags = ["--console=plain", "--no-daemon", "-x", "downloadAssets", ...(process.argv.includes("--offline") ? ["--offline"] : []), "runServer"];
   child = spawn(win ? "cmd.exe" : "./gradlew", win ? ["/d", "/c", "gradlew.bat", ...flags] : flags, {
-    cwd: root, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_VERIFY_DIR: dir, GEMINI_OVO_FORGE_HOME: home,
+    cwd: root, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_VERIFY_DIR: runDir, GEMINI_OVO_FORGE_HOME: runHome,
+      GEMINI_OVO_VERIFY_REFRESH: refresh ?? "hybrid",
       GEMINI_OVO_VERIFY_JFR: String(mode === "profile" && !process.argv.includes("--no-jfr")) },
   });
   child.stdin.on("error", () => {});
@@ -248,6 +261,10 @@ async function drive() {
     console.log("Placement status", query.status, "displacement", now.position.x - start.x);
     check(query.status === "failed" && /occupied/.test(query.detail) && now.position.x === start.x &&
       now.position.z === start.z && await ground(), "occupied placement fails before movement and preserves block");
+  }
+  if (mode === "all" || mode === "goals" || mode === "journey") {
+    const { verifyGoals } = await import("./verify-goals.mjs");
+    await verifyGoals({ call, check, command: line => child.stdin.write(line + "\n") });
   }
   if (mode === "all" || mode === "batch") {
     const start = (await call("companion_status")).position;
@@ -463,6 +480,29 @@ async function drive() {
       (await call("plan_query", { job_id: interrupted.job_id, detail: "summary" })).status === "stopped",
       "stop cancels unfinished objective and accepts a new one");
     origin = (await call("companion_status")).position;
+  }
+  // The objective journey listens from cursor zero. Run fixtures that publish global
+  // stop or protection events afterwards so their history cannot wake its wait.
+  if (mode === "all" || mode === "feedback") {
+    if (mode === "all") {
+      // Earlier mining can leave dirt in the inventory. Feedback uses dirt as its absent-item control.
+      const dirt = async () => (await call("observe", { scope: "inventory", item_filter: "minecraft:dirt" }))
+        .inventory.reduce((sum, stack) => sum + stack.count, 0);
+      const carried = await dirt();
+      if (carried) child.stdin.write("clear @a minecraft:dirt\n");
+      for (let i = 0; i < 40 && await dirt(); i++) await sleep(50);
+      check(await dirt() === 0, "no dirt carried into the feedback fixture", { carried });
+    }
+    const { verifyFeedback } = await import("./verify-feedback.mjs");
+    await verifyFeedback({ call, check, command: line => child.stdin.write(line + "\n"), home, switchSession });
+  }
+  if (mode === "all" || mode === "positions") {
+    const { verifyPositions } = await import("./verify-positions.mjs");
+    await verifyPositions({ call, check, command: line => child.stdin.write(line + "\n") });
+  }
+  if (mode === "all" || mode === "refs") {
+    const { verifyRefs } = await import("./verify-refs.mjs");
+    await verifyRefs({ call, check, command: line => child.stdin.write(line + "\n") });
   }
   if (mode === "all" || mode === "initiative") {
     const { x, y: base, z } = (await call("companion_status")).position;
@@ -718,9 +758,113 @@ async function drive() {
     check(after.x < x && after.y >= y && (await read("lever", lever))?.properties.powered === "true" &&
       await read("farmland", at(2, 0, -2)) && await read("wheat", at(2, 1, -2)),
       "approach from a partial floor reaches the lever with the crossing intact");
-    origin = after;
+    const { verifyArrival } = await import("./verify-arrival.mjs");
+    origin = await verifyArrival({ call, check, child });
   }
-  if (mode === "all" || mode === "stop") {
+  if (mode === "all" || mode === "scaffold") {
+    const { verifyScaffold } = await import("./verify-scaffold.mjs");
+    origin = await verifyScaffold({ call, check, child });
+  }
+  if (mode === "all" || mode === "mixed") {
+    const { verifyMixed } = await import("./verify-mixed.mjs");
+    origin = await verifyMixed({ call, check, child });
+  }
+  let supportAfterRestart;
+  if (mode === "all" || mode === "routecost") {
+    const { verifyRouteCost } = await import("./verify-routecost.mjs");
+    origin = await verifyRouteCost({ call, check, command: line => child.stdin.write(line + "\n") });
+  }
+  if (mode === "all" || mode === "dynamic") {
+    const { verifyDynamic } = await import("./verify-dynamic.mjs");
+    await verifyDynamic({ call, check, strategy: refresh ?? "hybrid", command: line => child.stdin.write(line + "\n") });
+    origin = (await call("companion_status")).position;
+  }
+  if (mode === "all" || mode === "memory") {
+    const { x, y: base, z } = (await call("companion_status")).position;
+    const y = base + 10;
+    const target = { x: x + 2, y, z };
+    const stock = async id => (await call("observe", { scope: "inventory", item_filter: "minecraft:" + id }))
+      .inventory.reduce((sum, entry) => sum + entry.count, 0);
+    const read = async (name, pos) => (await call("observe", { scope: "blocks", block_pos: pos,
+      radius: 1, vertical_radius: 1, detail: "full", item_filter: "minecraft:" + name })).blocks.blocks
+      .find(b => b.pos.x === pos.x && b.pos.y === pos.y && b.pos.z === pos.z);
+    const history = async args => (await call("observe", { scope: "spatial", ...args })).spatial;
+    child.stdin.write("clear @a\nfill " + [x-1,y-1,z-1,x+2,y-1,z+1].join(" ") + " stone\n" +
+      "tp @a " + [x+0.5,y,z+0.5].join(" ") + "\ngive @a birch_log 1\n");
+    for (let i = 0; i < 40 && await stock("birch_log") !== 1; i++) await sleep(100);
+    check(await stock("birch_log") === 1 && (await call("companion_status")).position.y === y, "memory fixture ready");
+    const place = { request_id: "memory-place", wait_s: 10, steps: [
+      { id: "log", type: "place_block", pos: target, item_id: "minecraft:birch_log", auto_equip: true, face: "up" }],
+      budget: { max_ticks: 160, max_steps: 1, place_budget: 1, break_budget: 0 } };
+    const placed = await call("plan_submit", place);
+    check(placed.status === "completed" && await stock("birch_log") === 0 &&
+      (await read("birch_log", target))?.properties.axis === "y", "one upright log placed and consumed");
+    const remembered = await history({ block_pos: target });
+    check(remembered?.entries.length === 1 && remembered.entries[0].source === "place_block" &&
+      remembered.entries[0].after.block_id === "minecraft:birch_log" && remembered.entries[0].after.properties.axis === "y",
+      "one confirmed placement is retrievable by target including actual properties");
+    const receiptMatches = async (job, entry, source) => {
+      const { receipt } = await call("plan_query", { job_id: job.job_id });
+      const ops = receipt.operations.filter(op => op.kind === source && op.effects === "confirmed");
+      return ops.length === 1 && entry?.source === source && entry.job_id === job.job_id &&
+        entry.step_id === ops[0].step_id && entry.op_id === ops[0].op_id && entry.tick === ops[0].settled_at_tick;
+    };
+    check(await receiptMatches(placed, remembered.entries[0], "place_block"), "history links to the settled placement");
+    const denied = await call("plan_submit", { ...place, request_id: "memory-conflict", steps: [
+      { ...place.steps[0], item_id: "minecraft:cobblestone" }] });
+    check(denied.status === "failed" && (await history({ block_pos: target })).entries.length === 1,
+      "failed placement does not credit another write");
+    const removed = await call("plan_submit", { request_id: "memory-break", wait_s: 12, steps: [
+      { id: "remove", type: "break_block", pos: target }],
+      budget: { max_ticks: 200, max_steps: 1, break_budget: 1, place_budget: 0 } });
+    check(removed.status === "completed" && !await read("birch_log", target), "log actually removed");
+    const duplicate = await call("plan_submit", { ...place, wait_s: 0 });
+    const changes = (await history({ block_pos: target })).entries;
+    check(duplicate.deduplicated && duplicate.job_id === placed.job_id && changes.length === 2 &&
+      await receiptMatches(removed, changes[0], "break_block") && changes[0].before.properties.axis === "y" &&
+      changes[0].after.block_id === "minecraft:air" && await receiptMatches(placed, changes[1], "place_block") &&
+      changes[1].after.block_id === "minecraft:birch_log" && changes[1].current.block_id === "minecraft:air" &&
+      changes[1].stale === true && changes[0].stale === false,
+      "replaying the first request after removal preserves history separately from current air");
+    const bridge = { x, y: y - 1, z: z - 2 };
+    child.stdin.write("setblock " + [x,y-1,z-3].join(" ") + " stone\ngive @a cobblestone 1\n");
+    for (let i = 0; i < 40 && await stock("cobblestone") !== 1; i++) await sleep(100);
+    check(await stock("cobblestone") === 1 && !await read("cobblestone", bridge), "one scaffold for an unsupported destination");
+    const moved = await call("plan_submit", { request_id: "memory-bridge", wait_s: 15, steps: [
+      { id: "move", type: "move_to", pos: { ...bridge, y }, range: 0.5, allow_place: true }],
+      budget: { max_ticks: 260, max_steps: 1, break_budget: 0, place_budget: 1 } });
+    const position = (await call("companion_status")).position;
+    check(moved.status === "completed" && position.x === bridge.x && position.z === bridge.z && position.y === y &&
+      await stock("cobblestone") === 0 && await read("cobblestone", bridge), "navigation spends one block on the exact missing support");
+    const supports = (await history({ block_pos: bridge })).entries;
+    check(supports.length === 1 && supports[0].purpose === "bridge" && supports[0].after.block_id === "minecraft:cobblestone" &&
+      await receiptMatches(moved, supports[0], "path_scaffold"), "navigation writes one separately attributed support");
+    const idle = await call("plan_submit", { request_id: "memory-stop", steps: [{ id: "idle", type: "wait", ticks: 160 }] });
+    await call("stop");
+    const nearby = { block_pos: target, radius: 2, vertical_radius: 1 };
+    const page = await history({ ...nearby, limit: 2 });
+    const logs = await history({ ...nearby, item_filter: "minecraft:birch_log" });
+    const own = await history({ source: "path_scaffold", job_id: moved.job_id });
+    check((await call("plan_query", { job_id: idle.job_id })).status === "stopped" &&
+      page.truncated === true && page.entries.length === 2 && page.entries[0].op_id === supports[0].op_id &&
+      logs.truncated === false && logs.entries.length === 2 && own.entries.length === 1 &&
+      own.entries[0].op_id === supports[0].op_id && (await history({ job_id: denied.job_id })).entries.length === 0 &&
+      (await history({ job_id: idle.job_id })).entries.length === 0,
+      "after stop the bounded range, block, source and job filters return only confirmed writes");
+    await call("protection", { action: "set_zone", name: "memory", min: target, max: target });
+    const hidden = await history({ block_pos: target });
+    check(hidden.unreadable && !hidden.entries.length && (await history(nearby)).entries.length === 1,
+      "protecting a cell hides both writes while preserving unrelated supports");
+    supportAfterRestart = { ...supports[0], protectedCell: target };
+    origin = (await call("companion_status")).position;
+  }
+  let checkRouteAfterRestart;
+  if (mode === "all" || mode === "reroute" || mode === "journey") {
+    const { verifyReroute } = await import("./verify-reroute.mjs");
+    checkRouteAfterRestart = await verifyReroute({ call, check, child });
+    origin = (await call("companion_status")).position;
+  }
+  if (mode === "all" || mode === "stop" || mode === "memory" || mode === "reroute" || mode === "journey") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });
     await call("stop");
     const state = await call("companion_status");
@@ -743,6 +887,18 @@ async function drive() {
     check(instance !== endpoint.instance_id && world === endpoint.world_id, "same saved world in a new server process");
     await call("companion_join");
     check((await nextPlan("after-restart")).status === "completed", "fresh work runs after restart without resume");
+    if (checkRouteAfterRestart) await checkRouteAfterRestart();
+    if (supportAfterRestart) {
+      const { spatial } = await call("observe", { scope: "spatial", job_id: supportAfterRestart.job_id });
+      check(spatial.entries.length === 1 && spatial.entries[0].op_id === supportAfterRestart.op_id &&
+        spatial.entries[0].purpose === "bridge" && spatial.entries[0].after.block_id === "minecraft:cobblestone" &&
+        !(await call("companion_status")).active_job_id, "only historical evidence survives a clean restart");
+      const query = { scope: "spatial", block_pos: supportAfterRestart.protectedCell };
+      const hidden = (await call("observe", query)).spatial;
+      check(hidden.unreadable && !hidden.entries.length, "memory protection survives restart");
+      await call("protection", { action: "remove_zone", name: "memory" });
+      check(!(await call("observe", query)).spatial.unreadable, "release only the memory fixture zone before copying the save");
+    }
   }
 }
 async function measure(phase, run) {
@@ -795,6 +951,28 @@ try {
   await launch();
   await doctor();
   if (mode !== "doctor") await drive();
+  if (mode === "journey" || mode === "all") {
+    const { verifyJourney } = await import("./verify-journey.mjs");
+    const world = endpoint.world_id;
+    await verifyJourney({ call, check, switchSession, command: line => child.stdin.write(line + "\n"),
+      async restartCopy(name) {
+        const previous = endpoint.instance_id;
+        await shutdown();
+        await rm(endpointFile, { force: true });
+        const copy = path.join(dir, name);
+        const copyHome = path.join(copy, "home");
+        await mkdir(copyHome, { recursive: true });
+        await copyFile(path.join(home, "binding.json"), path.join(copyHome, "binding.json"));
+        for (const file of ["world", "server.properties", "eula.txt"])
+          await cp(path.join(dir, file), path.join(copy, file), { recursive: true });
+        await launch(copy);
+        await doctor(true);
+        check(world === endpoint.world_id && previous !== endpoint.instance_id, "new process on a copy of the stopped save");
+        await call("companion_join");
+        return copyHome;
+      }
+    });
+  }
   proof.passed = true;
 } catch (error) {
   proof.passed = false;

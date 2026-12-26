@@ -7,6 +7,7 @@ import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting;
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
+import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions.EffectOutcome;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.DecisionTraceView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
@@ -17,6 +18,7 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PauseReason;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.TaskMetricsView;
+import io.github.zhangshaozaici.geminiovo.perception.BlockHistory;
 import io.github.zhangshaozaici.geminiovo.perception.ObservationStore;
 import io.github.zhangshaozaici.geminiovo.perception.WorldObservation;
 import io.github.zhangshaozaici.geminiovo.planning.PlanDecision;
@@ -288,6 +290,12 @@ public final class ActionControl {
     public void invalidateRecipes() { objectives.invalidate(); }
 
     public static final class JobEntry {
+        @Nullable private JobScope scope;
+        private final BlockGoals goals = new BlockGoals();
+        @Nullable private BlockInput blockInput;
+        @Nullable private BlockGoals.Report blockGoals;
+        @Nullable private PositionSets batches;
+        private Map<String, PositionSets.Published> positionSets = Map.of();
         private ObjectiveController.Memory objectiveMemory;
         public final String jobId;
         public final String requestId;
@@ -387,6 +395,24 @@ public final class ActionControl {
         int preservedCompletedSteps
     ) {}
 
+    /** One occurrence, even when a loop reuses a step name. Navigation and hand swaps are separate operations. */
+    public record BlockInput(int index, PlanStepDto step, String state, @Nullable String opId, @Nullable String actualBlock) {}
+
+    /** Immutable admission identity and cells. HTTP readers must not consult a live level. */
+    public record JobScope(BlockHistory.Scope identity, List<BlockPosDto> targets, List<BlockPosDto> sources) {
+        JobScope withSteps(List<PlanStepDto> steps) {
+            return new JobScope(identity, steps.stream().map(PlanStepDto::targetPos)
+                .filter(Objects::nonNull).distinct().toList(), sources);
+        }
+
+        boolean matches(String world, String dimension, @Nullable UUID owner, @Nullable CompanionPlayer player) {
+            return identity.world().equals(world) && identity.dimension().equals(dimension)
+                && Objects.equals(identity.owner(), owner)
+                && (player == null || identity.companion().equals(player.getUUID())
+                    && identity.dimension().equals(AccessPolicy.dimensionIdOf(player.serverLevel())));
+        }
+    }
+
     public record JobQuerySnapshot(
         String jobId,
         String requestId,
@@ -405,7 +431,12 @@ public final class ActionControl {
         @Nullable HarvestLoopPlanner.HarvestSummary harvestSummary,
         @Nullable String stepId,
         long capturedAtTick,
-        long receiptVersion
+        long receiptVersion,
+        @Nullable BlockGoals.Report blockGoals,
+        Map<String, PositionSets.Published> positionSets,
+        @Nullable BlockInput blockInput,
+        @Nullable JobScope scope,
+        @Nullable OperationJournal.BudgetBalance balance
     ) {
         public JobQuerySnapshot(
             String jobId,
@@ -428,7 +459,7 @@ public final class ActionControl {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
                 completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, harvestSummary, stepId,
-                -1L, 0L
+                -1L, 0L, null, Map.of(), null, null, null
             );
         }
 
@@ -450,7 +481,7 @@ public final class ActionControl {
         ) {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
-                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of(), null, null, null
             );
         }
 
@@ -473,7 +504,7 @@ public final class ActionControl {
                 queueStatus == null ? null : queueStatus.queuedReason(),
                 queueStatus == null ? List.of() : queueStatus.blockingOps(),
                 queueStatus == null ? null : queueStatus.nextAction(),
-                null, null, -1L, 0L
+                null, null, -1L, 0L, null, Map.of(), null, null, null
             );
         }
     }
@@ -707,11 +738,29 @@ public final class ActionControl {
     @Nullable private String lastExecOpId = null;
     private long lastExecStatusTick = Long.MIN_VALUE;
 
-    private void setLastExecOutcome(ActionExecutor.TickOutcome outcome, long currentTick) {
+    private void setLastExecOutcome(JobEntry entry, ActionExecutor.TickOutcome outcome, long currentTick) {
         this.lastExecStatus = outcome.status();
         this.lastExecDetail = outcome.detail();
         this.lastExecOpId = outcome.opId();
         this.lastExecStatusTick = currentTick;
+        int index = entry.state.getStepIndex();
+        var input = entry.blockInput;
+        if (input == null || input.index() != index) return;
+        if (outcome.blockEffect() == EffectOutcome.DELAYED_IN_PROGRESS) {
+            entry.blockInput = new BlockInput(index, input.step(), "in_progress", null, null);
+        } else if (outcome.observedBlock() != null) {
+            entry.blockInput = new BlockInput(index, input.step(), "not_issued", null, outcome.observedBlock());
+        }
+        if (lastExecOpId != null) {
+            var op = findReceiptOp(journal.buildJobReceipt(entry.jobId), lastExecOpId);
+            if (op != null && input.step().id().equals(op.stepId()) && input.step().type().equals(op.kind())) {
+                String state = op.effects().wire();
+                if (outcome.blockEffect() == EffectOutcome.ACCEPTED_ONLY) state = "accepted";
+                if (outcome.blockEffect() == EffectOutcome.NOT_ISSUED) state = "not_issued";
+                entry.blockInput = new BlockInput(index, input.step(), state, op.opId(), null);
+                if (input.step().ensureBlock()) entry.goals.record(index, op);
+            }
+        }
     }
 
     private void clearLastExecStatus() {
@@ -747,6 +796,7 @@ public final class ActionControl {
         this.dedupIndex = new RequestDedupIndex(maxDedupEntries);
         this.journal.setDeliveryListener(this::onDeliveryChanged);
         this.executor.setBudgetSupplier(this::remainingBreakBudgetForActive, this::remainingPlaceBudgetForActive);
+        this.executor.setPendingSteps(this::pendingStepsForActive);
         this.accessPolicy.addChangeListener(this::onLocalWatchPolicyChanged);
     }
 
@@ -936,6 +986,14 @@ public final class ActionControl {
         if (durable) notifyStateChanged();
     }
 
+    private synchronized List<PlanStepDto> pendingStepsForActive() {
+        JobEntry entry = activeJobId == null ? null : jobsById.get(activeJobId);
+        if (entry == null) return List.of();
+        var steps = entry.state.getSteps();
+        int next = entry.state.getStepIndex() + 1;
+        return next >= steps.size() ? List.of() : steps.subList(next, steps.size());
+    }
+
     private synchronized int remainingBreakBudgetForActive() {
         if (activeJobId == null) return 0;
         JobEntry entry = jobsById.get(activeJobId);
@@ -989,6 +1047,13 @@ public final class ActionControl {
         }
     }
 
+    public synchronized BlockHistory.Scope recordBatchWrite(BlockHistory.Scope current, OperationJournal.BlockWrite write) {
+        JobEntry entry = jobsById.get(write.jobId());
+        var scope = entry != null && entry.scope != null ? entry.scope.identity() : current;
+        if (entry != null && entry.batches != null) entry.batches.record(scope, write);
+        return scope;
+    }
+
     private void publishJobSnapshot(@Nullable JobEntry entry) {
         if (entry == null) return;
         long durationMs = (entry.settledAtMs > 0 ? entry.settledAtMs : System.currentTimeMillis()) - entry.submittedAtMs;
@@ -997,6 +1062,10 @@ public final class ActionControl {
         );
         JobReceiptView receipt = entry.state.taskReceipt(journal.buildJobReceipt(entry.jobId));
         long receiptVersion = computeReceiptVersion(entry.jobId, receipt);
+        if (entry.batches != null && entry.state.getStatus().isSettled() && entry.positionSets.isEmpty()) {
+            entry.positionSets = entry.batches.publish(entry.jobId, entry.state.getPlanRev(), entry.blockGoals);
+            entry.batches = null;
+        }
         JobQuerySnapshot snap = new JobQuerySnapshot(
             entry.jobId,
             entry.requestId,
@@ -1016,7 +1085,10 @@ public final class ActionControl {
             entry.state.getStepIndex() >= 0 && entry.state.getStepIndex() < entry.state.getSteps().size()
                 ? entry.state.getSteps().get(entry.state.getStepIndex()).id() : null,
             lastServerTick,
-            receiptVersion
+            receiptVersion,
+            entry.blockGoals, entry.positionSets, entry.blockInput, entry.scope,
+            journal.budgetBalance(entry.jobId, entry.state.getBudget().breakBudget() - entry.pathClearBlocksUsed,
+                entry.state.getBudget().placeBudget())
         );
         publishedJobSnapshots.put(entry.jobId, snap);
         if (snap.receipt().pendingUnknownCount() > 0) {
@@ -1031,6 +1103,16 @@ public final class ActionControl {
     }
 
     private void syncDedup(JobEntry entry) {
+        // Out-of-band cancellation can interrupt the gap between the native call and
+        // the next planning tick. Retain confirmed operations but make no live-state
+        // claims after the world has gone away or the owner has stopped the job.
+        if (entry.blockGoals == null && (entry.state.getStatus() == JobStatus.STOPPED
+            || entry.state.getStatus() == JobStatus.INVALIDATED)) {
+            var budget = entry.state.getBudget();
+            entry.blockGoals = entry.goals.review(entry.state.getSteps(), null, accessPolicy,
+                Math.max(0, budget.breakBudget() - journal.getBreakBudgetUsed(entry.jobId) - entry.pathClearBlocksUsed),
+                Math.max(0, budget.placeBudget() - journal.getPlaceBudgetUsed(entry.jobId)));
+        }
         dedupIndex.updateStatus(entry.requestId, entry.state.getPlanRev(), entry.state.getStatus());
         publishJobSnapshot(entry);
     }
@@ -1301,9 +1383,32 @@ public final class ActionControl {
 
     public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion,
                                         boolean currentContext) {
+        return submitPrepared(plan, companionPresent, companion, currentContext, false);
+    }
+
+    public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion,
+                                        boolean currentContext, boolean hasPositionBatch) {
+        return submitPrepared(new PreparedRequest(plan.requestId, plan.signature, plan),
+            companionPresent, companion, currentContext, hasPositionBatch, null);
+    }
+
+    /** A duplicate may outlive its source snapshot. Only a fresh request needs to expand the reference. */
+    public record PreparedRequest(String requestId, String signature, @Nullable PreparedPlan plan) {}
+
+    public PreparedRequest prepareRequest(String requestId, @Nullable String referenceSignature,
+                                          java.util.function.Supplier<PreparedPlan> prepare) {
+        if (requestId == null || requestId.isBlank()) throw new IllegalArgumentException("request_id is required");
+        if (referenceSignature != null && dedupIndex.lookup(requestId, referenceSignature).found()) {
+            return new PreparedRequest(requestId, referenceSignature, null);
+        }
+        var plan = prepare.get();
+        return new PreparedRequest(requestId, referenceSignature == null ? plan.signature : referenceSignature, plan);
+    }
+
+    public SubmitOutcome submitPrepared(PreparedRequest request, boolean companionPresent, @Nullable CompanionPlayer companion,
+                                        boolean currentContext, boolean hasPositionBatch, @Nullable PositionSets batches) {
         synchronized (this) {
-            String requestId = plan.requestId, payloadHash = plan.signature, normPriority = plan.priority;
-            Objective objective = plan.objective;
+            String requestId = request.requestId(), payloadHash = request.signature();
             RequestDedupIndex.LookupResult dup = dedupIndex.lookup(requestId, payloadHash);
             if (dup.conflict()) {
                 return new SubmitOutcome(false, "REQUEST_CONFLICT",
@@ -1321,6 +1426,11 @@ public final class ActionControl {
                     dup.jobId(), requestId, true, dup.lastPlanRev(), dup.lastStatus());
             }
 
+            PreparedPlan plan = request.plan();
+            if (plan == null) return new SubmitOutcome(false, "POSITION_REF_EXPIRED",
+                "Request is no longer retained. Check the job before submitting new work", null, requestId, false, 0, null);
+            String normPriority = plan.priority;
+            Objective objective = plan.objective;
             if (!currentContext) {
                 return new SubmitOutcome(false, "STALE_SCENE",
                     "Idle context changed. Read new events and choose from current facts.",
@@ -1330,6 +1440,16 @@ public final class ActionControl {
                 return new SubmitOutcome(false, "WORLD_NOT_READY",
                     "Companion must be present and alive",
                     null, requestId, false, 0, null);
+            }
+            if (batches != null) {
+                String error = batches.sourceError(this::findPositionSet, accessPolicy, companion == null ? null : companion.serverLevel());
+                if (error != null) return new SubmitOutcome(false, error,
+                    "Use an accessible position set in the current world and dimension, or explicit authorized positions",
+                    null, requestId, false, 0, null);
+            }
+            if ((hasPositionBatch || batches != null) && companion != null) {
+                String invalid = validatePositionBatch(plan.steps, companion.serverLevel());
+                if (invalid != null) return new SubmitOutcome(false, "INVALID_PARAMS", invalid, null, requestId, false, 0, null);
             }
             if (!dedupIndex.canAcceptNew(requestId)) {
                 return new SubmitOutcome(false, "DEDUP_CAPACITY_EXCEEDED",
@@ -1341,6 +1461,13 @@ public final class ActionControl {
             PlanState initial = PlanState.createInitial(jobId, requestId, plan.worldId, plan.goal, plan.budget, plan.steps);
             if (objective != null) initial = initial.withObjective(objective);
             JobEntry entry = new JobEntry(jobId, requestId, payloadHash, System.currentTimeMillis(), initial);
+            if (batches != null || companion != null) {
+                var identity = batches != null ? batches.scope() : new BlockHistory.Scope(plan.worldId,
+                    companion.getUUID(), ownerRegistry.getOwnerUuid(), AccessPolicy.dimensionIdOf(companion.serverLevel()));
+                entry.scope = new JobScope(identity, List.of(), batches == null ? List.of() : batches.sourcePoints())
+                    .withSteps(plan.steps);
+            }
+            entry.batches = batches;
             if (objective != null) entry.objectiveMemory = new ObjectiveController.Memory();
             jobsById.put(jobId, entry);
             jobsByRequestId.put(requestId, entry);
@@ -1377,6 +1504,28 @@ public final class ActionControl {
             return new SubmitOutcome(true, null, outcomeMessage,
                 jobId, requestId, false, initial.getPlanRev(), initial.getStatus(), entry.queueStatusSummary());
         }
+    }
+
+    /** After duplicate lookup, before admission. The executor still checks the live target before each input. */
+    @Nullable
+    public String validatePositionBatch(List<PlanStepDto> steps, ServerLevel level) {
+        for (PlanStepDto step : steps) {
+            BlockPosDto target = step.targetPos();
+            if (target == null || !ActionRegistry.requiresPosition(step.type())) continue;
+            var pos = target.toBlockPos();
+            if (!level.isInWorldBounds(pos) || !level.getWorldBorder().isWithinBounds(pos)
+                || step.dimensionId() != null && !AccessPolicy.dimensionIdOf(level).equals(step.dimensionId())) {
+                return "Step " + step.id() + " outside current world bounds at " + target.key();
+            }
+            // A zone restricts direct modifications, not walking, looking, or ordinary container use.
+            boolean modifying = "place_block".equals(step.type()) || "break_block".equals(step.type());
+            boolean interacting = modifying || "open_container".equals(step.type()) || "use_block".equals(step.type());
+            if (modifying && accessPolicy.isBlockProtectedForModify(level, target)
+                || interacting && accessPolicy.checkContainerAccess(level, target) == AccessPolicy.ContainerAccess.PRIVATE_DENIED) {
+                return "Step " + step.id() + " denied by protection at " + target.key();
+            }
+        }
+        return null;
     }
 
     private void activateJob(String jobId, @Nullable CompanionPlayer clearCompanion) {
@@ -1470,6 +1619,11 @@ public final class ActionControl {
                 return new ModifyOutcome(false, "JOB_NOT_FOUND", "Unknown job_id: " + jobId, jobId, 0, 0);
             }
             entry.mcpRoundtrips++;
+            if (companion != null && entry.scope != null && !entry.scope.matches(entry.state.getWorldId(),
+                AccessPolicy.dimensionIdOf(level), ownerRegistry.getOwnerUuid(), companion)) {
+                return new ModifyOutcome(false, "WORLD_NOT_READY", "Task scope changed", jobId,
+                    entry.state.getPlanRev(), entry.state.getCompletedSteps());
+            }
             if (entry.state.getPlanRev() != expectedRev) {
                 return new ModifyOutcome(false, "REV_CONFLICT", "Plan revision conflict",
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
@@ -1513,6 +1667,16 @@ public final class ActionControl {
                 e -> !prefixIds.contains(e.getKey()) || (e.getValue() != null && e.getValue().containsKey("menu_gen"))
             );
             entry.state = retainSafePrefixStepOutputs(res.getState(), prefixIds);
+            if (entry.scope != null) entry.scope = entry.scope.withSteps(entry.state.getSteps());
+            // A changed tail cannot keep advertising the layout of the previous revision.
+            entry.batches = null;
+            entry.positionSets = Map.of();
+            entry.goals.retainPrefix(splitPoint);
+            if (entry.blockInput != null && entry.blockInput.index() >= splitPoint) entry.blockInput = null;
+            if (entry.blockGoals != null) {
+                entry.blockGoals = entry.goals.review(entry.state.getSteps(), level, accessPolicy,
+                    entry.blockGoals.remainingBreak(), entry.blockGoals.remainingPlace());
+            }
             invalidateStaleStepOutputs(entry, companion, level, entry.state.getWorldId());
             clearLocalWatch();
             executor.invalidatePreparedLookahead();
@@ -1783,6 +1947,16 @@ public final class ActionControl {
         }
     }
 
+    /** Invalidate before self-rescue can borrow permissions and before a new command joins an old queue. */
+    public synchronized boolean invalidateChangedScope(String world, ServerLevel level, long tick,
+                                                       @Nullable CompanionPlayer companion) {
+        JobEntry entry = activeJobId == null ? null : jobsById.get(activeJobId);
+        if (entry == null || entry.scope == null || entry.scope.matches(world, AccessPolicy.dimensionIdOf(level),
+            ownerRegistry.getOwnerUuid(), companion)) return false;
+        onWorldInterrupted(tick, companion);
+        return true;
+    }
+
     public void onServerTick(
         MinecraftServer server,
         ServerLevel level,
@@ -1814,13 +1988,14 @@ public final class ActionControl {
                 return;
             }
 
+            if (invalidateChangedScope(worldId, level, currentTick, companion)) return;
             if (!cancelling && executor.hasActiveStep() && ((companion != null && companion.isAlive()) || driverMode)) {
                 ActionExecutor.TickOutcome out = driverMode
                     ? stepDriverForTest.tick(entry.jobId, entry.state.getPlanRev(), activeStepOrNull(), currentTick)
                     : executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
                 entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
                 captureHarvestSummaryIfActive(entry);
-                setLastExecOutcome(out, currentTick);
+                setLastExecOutcome(entry, out, currentTick);
             }
 
             final int maxChainIterations = 16;
@@ -1830,6 +2005,7 @@ public final class ActionControl {
             boolean writeCompletedThisTick = executor.shouldDeferWorldWrite(currentTick);
 
             for (int chainIter = 0; chainIter < maxChainIterations; chainIter++) {
+                if (invalidateChangedScope(worldId, level, currentTick, companion)) return;
                 PlanState curState = entry.state;
                 invalidateStaleStepOutputs(entry, companion, level, worldId);
                 // Objective actions have no from_step_ref. The journal alone owns their effects.
@@ -1848,8 +2024,7 @@ public final class ActionControl {
                     ? curState.getSteps().get(curState.getStepIndex()) : null;
                 if (currentPlanStep != null
                     && lastExecStatusTick == currentTick
-                    && shouldStopSameTickChain(
-                        currentPlanStep.type(), lastExecStatus, executor.shouldDeferWorldWrite(currentTick))) {
+                    && shouldStopSameTickChain(currentPlanStep, currentTick)) {
                     writeCompletedThisTick = true;
                 }
                 boolean containerAccessAllowed = curState.getStepStarted()
@@ -1941,6 +2116,11 @@ public final class ActionControl {
                 );
 
                 PlanTickOutput output = PlanEngine.tick(curState, input);
+                if (output.getState().getStatus().isSettled()) {
+                    entry.blockGoals = entry.goals.review(output.getState().getSteps(),
+                        worldId.equals(curState.getWorldId()) ? level : null, accessPolicy, remBreak, remPlace);
+                    if (entry.blockGoals != null) output = output.reviewBlockGoals(entry.blockGoals.problem());
+                }
                 entry.state = output.getState();
                 syncDedup(entry);
                 PlanDecision decision = output.getDecision();
@@ -1952,15 +2132,21 @@ public final class ActionControl {
                 if (decision instanceof PlanDecision.IssueAction issue) {
                     if ((companion != null || driverMode) && !cancelling) {
                         PlanStepDto nextStep = issue.getStep();
+                        entry.blockInput = switch (nextStep.type()) {
+                            case "place_block", "break_block", "use_block" ->
+                                new BlockInput(issue.getStepIndex(), nextStep, "not_issued", null, null);
+                            default -> null;
+                        };
+                        if (nextStep.ensureBlock()) entry.goals.begin(issue.getStepIndex(), nextStep);
                         executor.startStep(entry.jobId, entry.state.getPlanRev(), nextStep, level, companion, currentTick);
                         ActionExecutor.TickOutcome firstTick = driverMode
                             ? stepDriverForTest.tick(entry.jobId, entry.state.getPlanRev(), nextStep, currentTick)
                             : executor.tickActiveStep(server, level, companion, boundOwner, currentTick);
                         entry.pathClearBlocksUsed += executor.consumePathBlocksCleared();
                         captureHarvestSummaryIfActive(entry);
-                        setLastExecOutcome(firstTick, currentTick);
+                        setLastExecOutcome(entry, firstTick, currentTick);
                         publishJobSnapshot(entry);
-                        if (shouldStopSameTickChain(nextStep.type(), lastExecStatus, executor.shouldDeferWorldWrite(currentTick))) {
+                        if (shouldStopSameTickChain(nextStep, currentTick)) {
                             writeCompletedThisTick = true;
                             break;
                         }
@@ -2042,6 +2228,14 @@ public final class ActionControl {
         if (notifyPersist) {
             notifyStateChanged();
         }
+    }
+
+    private boolean shouldStopSameTickChain(PlanStepDto step, long tick) {
+        boolean deferred = executor.shouldDeferWorldWrite(tick);
+        if (step.ensureBlock() && lastExecStatus == StepExecutionStatus.SUCCEEDED && lastExecOpId == null) {
+            return deferred;
+        }
+        return shouldStopSameTickChain(step.type(), lastExecStatus, deferred);
     }
 
     public static boolean shouldStopSameTickChain(
@@ -2721,6 +2915,9 @@ public final class ActionControl {
     ) {
         String stepId = completedStep.id();
         if (stepId == null || stepId.isBlank() || stepId.startsWith("__")) return;
+        // A matching cell has no operation. Even an empty output with just a step id
+        // would change the loop fingerprint on the first pass.
+        if (completedStep.ensureBlock() && (confirmedOpId == null || confirmedOpId.isBlank())) return;
         Map<String, String> out = new LinkedHashMap<>();
         out.put("job_id", entry.jobId);
         out.put("world_id", worldId);
@@ -2767,6 +2964,16 @@ public final class ActionControl {
             if (opId.equals(op.opId())) return op;
         }
         return null;
+    }
+
+    @Nullable
+    public PositionSets.Published findPositionSet(String ref) {
+        String[] parts = ref.split("/", 3);
+        if (parts.length != 3) return null;
+        var snapshot = publishedJobSnapshots.get(parts[0]);
+        if (snapshot == null) return null;
+        var published = snapshot.positionSets().get(parts[2]);
+        return published != null && ref.equals(published.ref()) ? published : null;
     }
 
     @Nullable

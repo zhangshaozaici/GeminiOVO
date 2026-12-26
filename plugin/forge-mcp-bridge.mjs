@@ -220,14 +220,24 @@ function mergeSplitResult(payload, evPayload) {
     if (evPayload.retry_after_ms !== undefined) merged.retry_after_ms = evPayload.retry_after_ms;
   }
   if (evPayload.brief_state && typeof evPayload.brief_state === "object") {
-    merged.brief_state = evPayload.brief_state;
     const job = evPayload.brief_state.job;
+    if (job && payload.job_id && (job.job_id !== payload.job_id || job.plan_rev < payload.plan_rev)) {
+      merged.wait_interrupted = true;
+      merged.detail = "No matching job revision. Continue get_events by the accepted job_id. Do not resubmit.";
+      return merged;
+    }
+    merged.brief_state = evPayload.brief_state;
     if (job && typeof job === "object") {
       if (job.status !== undefined) merged.status = job.status;
       if (job.plan_rev !== undefined) merged.plan_rev = job.plan_rev;
       delete merged.queued_reason;
       delete merged.blocking_ops;
       delete merged.next_action;
+      if (evPayload.brief_state.mode === "full" && evPayload.brief_state.snapshot_id && job.job_id === payload.job_id) {
+        delete merged.job_id;
+        delete merged.status;
+        delete merged.plan_rev;
+      }
     }
   }
   return merged;
@@ -287,6 +297,7 @@ async function submitSplitPlan(msg, generation) {
       after,
       active: isActiveJobStatus(payload.status),
       compact: args.compact === true,
+      wantDelta: args.want_delta === true,
       watchItems: args.watch_items,
       waitS,
       generation,
@@ -336,6 +347,7 @@ async function waitForSplitPlan(ctx) {
       if (ctx.jobId) {
         getEventsArgs.job_id = ctx.jobId;
         getEventsArgs.continuation = true;
+        if (ctx.wantDelta) getEventsArgs.want_delta = true;
       }
       const pollMsg = {
         jsonrpc: "2.0",

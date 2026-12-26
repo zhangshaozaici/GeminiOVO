@@ -1,6 +1,8 @@
 package io.github.zhangshaozaici.geminiovo.action;
 
+import io.github.zhangshaozaici.geminiovo.model.BlockChange;
 import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
+import io.github.zhangshaozaici.geminiovo.interaction.BlockGoal;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
@@ -50,6 +52,7 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 /**
  * Dispatcher and shared execution state/helpers for executing a single active PlanStepDto
@@ -64,7 +67,17 @@ public final class ActionExecutor {
         );
     }
 
-    public record TickOutcome(StepExecutionStatus status, String detail, @Nullable String opId) {
+    public record TickOutcome(StepExecutionStatus status, String detail, @Nullable String opId,
+                              @Nullable WorldInteractions.EffectOutcome blockEffect, @Nullable String observedBlock) {
+        public TickOutcome(StepExecutionStatus status, String detail, @Nullable String opId,
+                           @Nullable WorldInteractions.EffectOutcome blockEffect) {
+            this(status, detail, opId, blockEffect, null);
+        }
+
+        public TickOutcome(StepExecutionStatus status, String detail, @Nullable String opId) {
+            this(status, detail, opId, null);
+        }
+
         public TickOutcome(StepExecutionStatus status, String detail) {
             this(status, detail, null);
         }
@@ -159,6 +172,10 @@ public final class ActionExecutor {
         final List<UUID> deliveryEntityUuids = new ArrayList<>();
         final List<String> deliveryBatchOpIds = new ArrayList<>();
         boolean traversalMutatedThisStep = false;
+        int reservedBreaks = 0;
+        boolean useNeedsPlacement;
+        final List<PlanStepDto> reservedPlacements = new ArrayList<>();
+        final List<PlanStepDto> reservedDeliveries = new ArrayList<>();
         int sleepMaxWaitTicks = 0;
         int atomicRelocateAttempts = 0;
         @Nullable UUID combatTargetUuid = null;
@@ -192,6 +209,10 @@ public final class ActionExecutor {
             this.dropAimWaitTicks = 0;
             this.dropAimTarget = null;
             this.traversalMutatedThisStep = false;
+            this.reservedBreaks = 0;
+            this.useNeedsPlacement = false;
+            this.reservedPlacements.clear();
+            this.reservedDeliveries.clear();
             resetAllocation();
             this.sleepMaxWaitTicks = 0;
             resetComposite();
@@ -245,6 +266,7 @@ public final class ActionExecutor {
 
     PacketEvidenceBus evidenceBus;
     BooleanSupplier isStoppedSupplier = () -> false;
+    private Supplier<List<PlanStepDto>> pendingSteps = List::of;
     IntSupplier remainingBreakBudgetSupplier = () -> 0;
     IntSupplier remainingPlaceBudgetSupplier = () -> 0;
 
@@ -312,6 +334,10 @@ public final class ActionExecutor {
     TargetReachPolicy.TickBudget tickBudget(long currentTick) {
         this.sharedTickBudget.resetIfNewTick(currentTick);
         return this.sharedTickBudget;
+    }
+
+    public Map<String, Object> navigationMetrics() {
+        return pathFollower.navigationMetrics();
     }
 
     public Map<String, Long> getLookaheadMetricsSnapshot() {
@@ -398,6 +424,10 @@ public final class ActionExecutor {
         int remainingBreakBudget,
         long currentTick
     ) {
+        if (stepState.activeStep == null || !Boolean.TRUE.equals(stepState.activeStep.allowClear())) return false;
+        reserveTraversalTargets(level, true, false);
+        if (!canClearForStep(stepState.activeStep, pos)) return false;
+        remainingBreakBudget = Math.min(remainingBreakBudget, clearingBudget(stepState.activeStep));
         if (survivalHandler.hasActiveHeldUse()) {
             survivalHandler.clearHeldUse(companion);
         }
@@ -405,7 +435,7 @@ public final class ActionExecutor {
         if (res.status() == WorldInteractions.Status.COMPLETED_ACTION) {
             markWorldWrite(currentTick);
             recordBreakUsed(1);
-            recordOp("rescue_clear", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
+            recordBlockOp("rescue_clear", "rescue", WorldInteractions.classifyActionEffect(res), res.detail(), currentTick, res.change());
             return true;
         }
         return res.status() == WorldInteractions.Status.IN_PROGRESS;
@@ -417,6 +447,10 @@ public final class ActionExecutor {
     ) {
         this.evidenceBus = evidenceBus;
         this.isStoppedSupplier = isStoppedSupplier != null ? isStoppedSupplier : () -> false;
+    }
+
+    public void setPendingSteps(Supplier<List<PlanStepDto>> pendingSteps) {
+        this.pendingSteps = pendingSteps;
     }
 
     public void setBudgetSupplier(
@@ -526,6 +560,10 @@ public final class ActionExecutor {
     }
 
     public boolean restoreBorrowedScaffoldIfSafe(@Nullable CompanionPlayer companion) {
+        return restoreBorrowedScaffoldIfSafe(companion, false);
+    }
+
+    boolean restoreBorrowedScaffoldIfSafe(@Nullable CompanionPlayer companion, boolean consumedLast) {
         BorrowedScaffold borrow = this.borrowedScaffold;
         if (borrow == null) {
             return false;
@@ -559,15 +597,21 @@ public final class ActionExecutor {
         String curMainId = borrow.swappedMainSlot() >= 0 && borrow.swappedMainSlot() < inv.items.size()
             ? PacketEvidenceBus.itemIdOf(inv.getItem(borrow.swappedMainSlot()))
             : null;
+        // Only a synchronous, verified last-item placement may leave the borrowed slot empty.
+        boolean exhausted = consumedLast && inv.getItem(borrow.targetHotbarSlot()).isEmpty();
         if (!canRestoreBorrowedScaffold(
-            true, true, true, curHotbarId, borrow.scaffoldItemId(),
+            true, true, true, curHotbarId, exhausted ? "minecraft:air" : borrow.scaffoldItemId(),
             curMainId, borrow.prevHotbarItemId(), borrow.swappedMainSlot()
         )) {
             return false;
         }
         if (borrow.swappedMainSlot() >= 0) {
+            ItemStack previous = inv.getItem(borrow.swappedMainSlot()).copy();
+            ItemStack remainder = inv.getItem(borrow.targetHotbarSlot()).copy();
             companion.inventoryMenu.clicked(borrow.swappedMainSlot(), borrow.targetHotbarSlot(), ClickType.SWAP, companion);
             companion.inventoryMenu.broadcastChanges();
+            if (!ItemStack.matches(previous, inv.getItem(borrow.targetHotbarSlot()))
+                || !ItemStack.matches(remainder, inv.getItem(borrow.swappedMainSlot()))) return false;
         }
         if (inv.selected == borrow.targetHotbarSlot() && inv.selected != borrow.prevSelected()) {
             WorldInteractions.selectHotbar(companion, borrow.prevSelected());
@@ -866,6 +910,12 @@ public final class ActionExecutor {
             default -> null;
         };
         boolean isMove = "move_to".equals(type);
+        // Plain previews cannot compare edits with the inventory, heading and
+        // remaining budget at dispatch. Leave those routes to the active search.
+        if (isMove && (Boolean.TRUE.equals(nextStep.allowClear()) || Boolean.TRUE.equals(nextStep.allowPlace()))) {
+            invalidatePreparedLookahead();
+            return;
+        }
         if (moving && isMove) return;
         if (kind == null && !isMove) {
             invalidatePreparedLookahead();
@@ -907,8 +957,7 @@ public final class ActionExecutor {
             this.sharedTickBudget.tryConsumeRecompute();
             TerrainSnapshot snap = TerrainSnapshot.capture(level, originPos, target, 6, accessPolicy);
             double range = nextStep.range() != null ? nextStep.range() : 2.2;
-            double pathRange = range <= 0.75 ? Math.max(0.5, range) : Math.max(0.5, range - 0.25);
-            PathSearch.PathResult pRes = PathSearch.findPath(snap, originPos, target, pathRange, 1500, PathSearch.SearchOptions.DEFAULT);
+            PathSearch.PathResult pRes = PathSearch.findPath(snap, originPos, target, range, 1500, PathSearch.SearchOptions.DEFAULT);
             if (pRes.found() && !pRes.waypoints().isEmpty()) {
                 replacePreparedNextStep(new PreparedStepHint(
                     jobId, planRev, nextStep.id(), type, dimId, target, null, ClipContext.Fluid.NONE,
@@ -995,7 +1044,7 @@ public final class ActionExecutor {
             this.explicitToolSlot = -1;
             this.pathFollower.resetWithAbort(level, companion);
         }
-        wirePathFollower(step, false, false);
+        wirePathFollower(level, null); // Grant step-specific write authority only once movement is requested.
         if (hint != null) {
             Direction stepFace = (step != null && step.face() != null && !step.face().isBlank())
                 ? parseStrictFace(step.face())
@@ -1178,6 +1227,14 @@ public final class ActionExecutor {
         return finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED, detail));
     }
 
+    String recordBlockOp(String kind, String purpose, WorldInteractions.EffectClassification effect,
+                         String detail, long tick, @Nullable BlockChange change) {
+        if (journal == null) return "";
+        String stepId = stepState.activeStep == null ? "" : stepState.activeStep.id();
+        return journal.recordBlockOp(stepState.activeJobId, stepId, kind, purpose,
+            effect.effectsState(), effect.confirmedCount(), detail, tick, change);
+    }
+
     String recordOp(String kind, EffectsState effects, int requested, int confirmed, String detail, long tick) {
         return recordOp(kind, effects, requested, confirmed, detail, tick, "");
     }
@@ -1200,22 +1257,82 @@ public final class ActionExecutor {
         }
     }
 
-    boolean allowPlaceForStep(@Nullable PlanStepDto step) {
-        return step != null && Boolean.TRUE.equals(step.allowPlace())
-            && remainingPlaceBudgetSupplier.getAsInt() > 0;
+    // Only navigation and rescue need reservations. Stock and budget share these observations
+    // until the next movement decision. Goal execution still inspects its target independently.
+    private void reserveTraversalTargets(@Nullable ServerLevel level, boolean clear, boolean place) {
+        stepState.reservedBreaks = 0;
+        stepState.reservedPlacements.clear();
+        stepState.reservedDeliveries.clear();
+        if (!clear && !place) return;
+        if (place && stepState.activeStep != null && "deliver_to_owner".equals(stepState.activeStep.type())) {
+            stepState.reservedDeliveries.add(stepState.activeStep);
+        }
+        for (var pending : pendingSteps.get()) {
+            var spec = ActionRegistry.get(pending.type());
+            if (clear && spec.requiresBreakBudget() && needsReservation(level, pending)) {
+                stepState.reservedBreaks++;
+            }
+            if (place && spec.requiresPlaceBudget() && needsReservation(level, pending)) {
+                stepState.reservedPlacements.add(pending);
+            }
+            if (place && "deliver_to_owner".equals(pending.type())) stepState.reservedDeliveries.add(pending);
+        }
     }
 
-    void wirePathFollower(@Nullable PlanStepDto step, boolean allowClear, boolean allowPlace) {
-        boolean effClear = allowClear && remainingBreakBudgetSupplier.getAsInt() > 0;
-        boolean effPlace = allowPlace && allowPlaceForStep(step);
+    private boolean needsReservation(@Nullable ServerLevel level, PlanStepDto pending) {
+        if (!pending.ensureBlock()) return true;
+        return switch (BlockGoal.inspect(level, accessPolicy, pending).result()) {
+            case MATCH, CONFLICT -> false;
+            case NEEDS_WRITE, UNKNOWN, PROTECTED -> true;
+        };
+    }
+
+    int scaffoldBudget(@Nullable PlanStepDto step) {
+        int reserved = stepState.reservedPlacements.size();
+        if (step != null && ("place_block".equals(step.type()) || stepState.useNeedsPlacement)) reserved++;
+        return Math.max(0, remainingPlaceBudgetSupplier.getAsInt() - reserved);
+    }
+
+    boolean allowPlaceForStep(@Nullable PlanStepDto step) {
+        return step != null && Boolean.TRUE.equals(step.allowPlace())
+            && scaffoldBudget(step) > 0;
+    }
+
+    int clearingBudget(@Nullable PlanStepDto step) {
+        if (step == null || !Boolean.TRUE.equals(step.allowClear())) return 0;
+        int reserved = stepState.reservedBreaks;
+        if (ActionRegistry.get(step.type()).requiresBreakBudget()) reserved++;
+        return Math.max(0, remainingBreakBudgetSupplier.getAsInt() - reserved);
+    }
+
+    boolean canClearForStep(@Nullable PlanStepDto step, BlockPosDto pos) {
+        if (clearingBudget(step) <= 0 || pathFollower.reservedForInteraction(pos)) return false;
+        return "move_to".equals(step.type()) || "harvest_blocks".equals(step.type())
+            || !PathSearch.reservedForInteraction(step.targetPos(), pos.x(), pos.y(), pos.z());
+    }
+
+    void wirePathFollower(@Nullable ServerLevel level, @Nullable PlanStepDto step) {
+        boolean clear = step != null && Boolean.TRUE.equals(step.allowClear()) && remainingBreakBudgetSupplier.getAsInt() > 0;
+        boolean place = step != null && Boolean.TRUE.equals(step.allowPlace()) && remainingPlaceBudgetSupplier.getAsInt() > 0;
+        // Installed for this movement decision only. Straight walking need not inspect
+        // any future target. A search or pending terrain edit shares one fresh scan.
+        class Reservations {
+            boolean ready;
+            void ensure() {
+                if (ready) return;
+                reserveTraversalTargets(level, clear, place);
+                ready = true;
+            }
+        }
+        var reservations = new Reservations();
         final String jobId = stepState.activeJobId;
         pathFollower.setWriteContext(
             accessPolicy,
-            effClear,
-            remainingBreakBudgetSupplier,
+            clear,
+            () -> { reservations.ensure(); return clearingBudget(step); },
             () -> { if (journal != null && jobId != null) journal.recordBreakUsed(jobId, 1); },
-            effPlace,
-            remainingPlaceBudgetSupplier,
+            place,
+            () -> { reservations.ensure(); return scaffoldBudget(step); },
             () -> { if (journal != null && jobId != null) journal.recordPlaceUsed(jobId, 1); },
             isStoppedSupplier
         );
@@ -1397,16 +1514,17 @@ public final class ActionExecutor {
         boolean selfObstructed = kind == TargetReachPolicy.ActionKind.PLACE
             && isStandingInsideSolidPlaceTarget(level, companion, step, targetPos);
         BlockAim aim = BlockAim.of(step);
-        if (!selfObstructed && TargetReachPolicy.resolveLookHitLive(level, companion, kind, targetPos,
+        boolean supported = PathFollower.hasArrivalSupport(level, companion);
+        if (supported && !selfObstructed && TargetReachPolicy.resolveLookHitLive(level, companion, kind, targetPos,
             supportPos, face, null, effectiveFluid, supportFilter, aim).reachable()) {
             companion.releaseAutonomousMovement();
             approachAimWaitTicks = 0;
             stepState.atomicRelocateAttempts = 0;
             return null;
         }
-        TargetReachPolicy.HitCandidate candidate = selfObstructed
+        TargetReachPolicy.HitCandidate candidate = selfObstructed || !supported
             ? TargetReachPolicy.HitCandidate.unreachable(targetPos, supportPos, face, targetPos,
-                "Companion stands inside placement target " + targetPos.key())
+                selfObstructed ? "Companion stands inside placement target " + targetPos.key() : "No safe footing yet")
             : TargetReachPolicy.resolveLiveWithPreferredFace(
                 level, companion, kind, targetPos, supportPos, face, preferredFace,
                 null, effectiveFluid, budget, supportFilter, aim
@@ -1426,17 +1544,22 @@ public final class ActionExecutor {
                 && (!shouldAutoApproach(step) || "transfer_item".equals(step.type()))) {
                 return finishStep(companion, new TickOutcome(StepExecutionStatus.PATH_BLOCKED, candidate.failureReason()));
             }
-            wirePathFollower(step, false, allowPlaceForStep(step));
+            wirePathFollower(level, step);
             PathFollower.FollowStatus fs = pathFollower.startOrContinueInteraction(
                 level, companion, targetPos, kind, face, null, effectiveFluid, true, accessPolicy, aim
             );
             drainPathFollowerCounters();
             if (fs == PathFollower.FollowStatus.BLOCKED) {
                 String reason = pathFollower.getLastReason();
-                if (isReachBudgetExhausted(reason)) {
-                    return new TickOutcome(StepExecutionStatus.IN_PROGRESS,
-                        "Waiting for reach budget on " + targetPos.key());
+                if (pathFollower.hasUnconfirmedTraversal()) {
+                    return finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, reason));
                 }
+                // A replacement search already ran at the current position. Keep the failed dependency.
+                if (pathFollower.failedRouteRepair()) {
+                    return finishStep(companion, new TickOutcome(StepExecutionStatus.PATH_BLOCKED, reason));
+                }
+                // Retrying the same occluded stand search can spend the full ray allowance every tick.
+                // Use the normal bounded relocation retry and keep the precise exhaustion reason.
                 pathFollower.resetWithAbort(level, companion);
                 stepState.atomicRelocateAttempts++;
                 if (stepState.atomicRelocateAttempts >= HarvestLoopPlanner.MAX_RELOCATES_PER_TARGET) {
@@ -1513,7 +1636,7 @@ public final class ActionExecutor {
         double range,
         String label
     ) {
-        wirePathFollower(step, false, allowPlaceForStep(step));
+        wirePathFollower(level, step);
         PathFollower.FollowStatus fs = pathFollower.startOrContinue(
             level, companion, targetPos, range, true, accessPolicy
         );

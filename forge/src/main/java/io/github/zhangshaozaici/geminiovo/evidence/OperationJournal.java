@@ -1,5 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.evidence;
 
+import io.github.zhangshaozaici.geminiovo.model.BlockChange;
+import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EvidenceSource;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobReceiptView;
@@ -40,6 +42,8 @@ public final class OperationJournal {
         int deficitCount = 0;
         int breakBudgetUsed = 0;
         int placeBudgetUsed = 0;
+        int pathClear = 0;
+        int pathScaffold = 0;
         boolean hasConfirmedOp = false;
         boolean hasUnknownOp = false;
         @Nullable JobReceiptView cachedReceipt = null;
@@ -74,6 +78,30 @@ public final class OperationJournal {
         }
     }
 
+    public record BlockWrite(String jobId, String stepId, String opId, String source, String purpose,
+                             long tick, BlockChange change) {}
+
+    private java.util.function.Consumer<BlockWrite> blockListener = ignored -> {};
+
+    public void setBlockListener(java.util.function.Consumer<BlockWrite> listener) {
+        blockListener = java.util.Objects.requireNonNull(listener);
+    }
+
+    public String recordBlockOp(String jobId, String stepId, String kind, String purpose,
+                                EffectsState effects, int confirmed, String detail, long tick,
+                                @Nullable BlockChange change) {
+        // Keep the actual cell with the operation for permission checks even after
+        // the independent, world-wide history has rolled over.
+        String opId = recordCompletedOp(jobId, stepId, kind, effects, 1, confirmed, detail, tick, "",
+            change == null ? null : change.pos());
+        if (effects == EffectsState.CONFIRMED && confirmed == 1 && change != null
+            && !change.before().blockId().isBlank() && !change.after().blockId().isBlank()
+            && !change.before().equals(change.after()) && jobId != null && !jobId.isBlank()) {
+            blockListener.accept(new BlockWrite(jobId, stepId, opId, kind, purpose, tick, change));
+        }
+        return opId;
+    }
+
     private volatile java.util.function.Consumer<String> deliveryChanged = jobId -> {};
 
     public void setDeliveryListener(java.util.function.Consumer<String> listener) {
@@ -104,6 +132,11 @@ public final class OperationJournal {
 
     public synchronized String recordCompletedOp(String jobId, String stepId, String kind, EffectsState effects,
         int requested, int confirmed, String detail, long tick, String itemId) {
+        return recordCompletedOp(jobId, stepId, kind, effects, requested, confirmed, detail, tick, itemId, null);
+    }
+
+    private synchronized String recordCompletedOp(String jobId, String stepId, String kind, EffectsState effects,
+        int requested, int confirmed, String detail, long tick, String itemId, @Nullable BlockPosDto changedCell) {
         String opId = nextOpId();
         String effJobId = jobId == null ? "" : jobId;
         String effStepId = stepId == null ? "" : stepId;
@@ -155,7 +188,8 @@ public final class OperationJournal {
             false,
             tick,
             tick,
-            detail == null ? "" : detail
+            detail == null ? "" : detail,
+            changedCell
         );
 
         JobState state = stateFor(effJobId);
@@ -169,6 +203,8 @@ public final class OperationJournal {
         }
         if (effState == EffectsState.CONFIRMED) {
             state.hasConfirmedOp = true;
+            if ("path_clear".equals(normKind)) state.pathClear += safeConf;
+            if ("path_scaffold".equals(normKind)) state.pathScaffold += safeConf;
         }
         appendRecent(state, view);
         state.cachedReceipt = null;
@@ -367,6 +403,16 @@ public final class OperationJournal {
             return;
         }
         stateFor(jobId).placeBudgetUsed += delta;
+    }
+
+    /** Counts survive recent-operation eviction. Unknown writes can spend budget without a confirmed edit. */
+    public record BudgetBalance(int remainingBreak, int remainingPlace, int pathClear, int pathScaffold) {}
+
+    public synchronized BudgetBalance budgetBalance(String jobId, int breaks, int places) {
+        var state = jobs.get(jobId);
+        if (state == null) return new BudgetBalance(Math.max(0, breaks), Math.max(0, places), 0, 0);
+        return new BudgetBalance(Math.max(0, breaks - state.breakBudgetUsed), Math.max(0, places - state.placeBudgetUsed),
+            state.pathClear, state.pathScaffold);
     }
 
     public synchronized int getBreakBudgetUsed(String jobId) {

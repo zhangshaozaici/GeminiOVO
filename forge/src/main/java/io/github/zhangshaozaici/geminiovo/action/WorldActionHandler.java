@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.action;
 
 import io.github.zhangshaozaici.geminiovo.interaction.BlockAim;
+import io.github.zhangshaozaici.geminiovo.interaction.BlockGoal;
 import io.github.zhangshaozaici.geminiovo.action.ActionExecutor.StepExecutionState;
 import io.github.zhangshaozaici.geminiovo.action.ActionExecutor.TickOutcome;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
@@ -275,7 +276,7 @@ public final class WorldActionHandler {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
                 exec.recordBreakUsed(1);
-                String opId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                String opId = exec.recordBlockOp("break_block", "target", eff, res.detail(), currentTick, res.change());
                 yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
             }
             case UNKNOWN_EFFECT -> {
@@ -293,11 +294,11 @@ public final class WorldActionHandler {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
                 String opId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
-                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId));
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId, eff.outcome()));
             }
             default -> {
                 String opId = exec.recordOp("break_block", eff.effectsState(), 1, 0, res.detail(), currentTick);
-                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId));
+                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId, eff.outcome()));
             }
         };
     }
@@ -316,7 +317,7 @@ public final class WorldActionHandler {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
                 exec.recordPlaceUsed(1);
-                String opId = exec.recordOp("place_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                String opId = exec.recordBlockOp("place_block", "target", eff, res.detail(), currentTick, res.change());
                 yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
             }
             case UNKNOWN_EFFECT -> {
@@ -334,11 +335,11 @@ public final class WorldActionHandler {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
                 String opId = exec.recordOp("place_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
-                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId));
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, res.detail(), opId, eff.outcome()));
             }
             default -> {
                 String opId = exec.recordOp("place_block", eff.effectsState(), 1, 0, res.detail(), currentTick);
-                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId));
+                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId, eff.outcome()));
             }
         };
     }
@@ -356,8 +357,8 @@ public final class WorldActionHandler {
                 if (companion != null) {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
-                String opId = exec.recordOp("use_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
-                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId));
+                String opId = exec.recordBlockOp("use_block", "target", eff, res.detail(), currentTick, res.change());
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, res.detail(), opId, eff.outcome()));
             }
             case UNKNOWN_EFFECT -> {
                 exec.markWorldWrite(currentTick);
@@ -369,7 +370,7 @@ public final class WorldActionHandler {
             }
             default -> {
                 String opId = exec.recordOp("use_block", eff.effectsState(), 1, 0, res.detail(), currentTick);
-                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId));
+                yield exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()), res.detail(), opId, eff.outcome()));
             }
         };
     }
@@ -390,7 +391,7 @@ public final class WorldActionHandler {
                     companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 }
                 exec.recordBreakUsed(1);
-                String recordedOpId = exec.recordOp("break_block", eff.effectsState(), 1, eff.confirmedCount(), res.detail(), currentTick);
+                String recordedOpId = exec.recordBlockOp("break_block", "harvest", eff, res.detail(), currentTick, res.change());
                 session.recordOpConfirmed(trackingOpId);
                 exec.lastHarvestSummary = session.summary();
                 yield new TickOutcome(StepExecutionStatus.IN_PROGRESS,
@@ -456,6 +457,19 @@ public final class WorldActionHandler {
         };
     }
 
+    @Nullable
+    private TickOutcome checkGoal(ServerLevel level, CompanionPlayer companion, PlanStepDto step) {
+        if (!step.ensureBlock()) return null;
+        var result = BlockGoal.inspect(level, exec.accessPolicy, step).result();
+        if (result == BlockGoal.Result.NEEDS_WRITE) return null;
+        var status = switch (result) {
+            case MATCH -> StepExecutionStatus.SUCCEEDED;
+            case PROTECTED -> StepExecutionStatus.PROTECTION_DENIED;
+            default -> StepExecutionStatus.FAILED;
+        };
+        return exec.finishStep(companion, new TickOutcome(status, "Block goal " + result + " at " + step.targetPos().key()));
+    }
+
     TickOutcome executeBreakBlock(
         ServerLevel level,
         CompanionPlayer companion,
@@ -475,6 +489,12 @@ public final class WorldActionHandler {
             }
         }
 
+        TickOutcome goal = checkGoal(level, companion, step);
+        if (goal != null) return goal;
+        if (step.ensureBlock() && exec.remainingBreakBudgetSupplier.getAsInt() <= 0) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.BUDGET_EXHAUSTED,
+                "break_budget exhausted at " + pos.key()));
+        }
         if (!st.actionIssued) {
             boolean skipIfAir = Boolean.TRUE.equals(step.skipIfAir());
             boolean autoApproach = ActionExecutor.shouldAutoApproach(step);
@@ -558,6 +578,8 @@ public final class WorldActionHandler {
         }
 
         int remainingBudget = exec.remainingBreakBudgetSupplier.getAsInt();
+        goal = checkGoal(level, companion, step);
+        if (goal != null) return goal;
         WorldInteractions.BreakTickResult res = exec.tickActiveBreak(level, companion, pos, face, remainingBudget, null, null, BlockAim.of(step));
         if (res.status() == WorldInteractions.Status.IN_PROGRESS) {
             if (res.session() != null) {
@@ -570,7 +592,8 @@ public final class WorldActionHandler {
                         "Unable to align crosshair on " + pos.key()));
                 }
             }
-            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail());
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), null,
+                WorldInteractions.classifyActionEffect(res).outcome());
         }
         aimWaitTicks = 0;
         return settleBreakResult(exec, companion, res, currentTick);
@@ -622,13 +645,16 @@ public final class WorldActionHandler {
         if (exec.isStoppedSupplier.getAsBoolean()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stopped before place_block"));
         }
+        TickOutcome goal = checkGoal(level, companion, step);
+        if (goal != null) return goal;
         BlockPosDto explicitSupport = face != null
             ? BlockPosDto.from(pos.toBlockPos().relative(face.getOpposite()))
             : null;
         int remainingBudget = exec.remainingPlaceBudgetSupplier.getAsInt();
         WorldInteractions.PrecheckResult denial = WorldInteractions.placementDenial(level, exec.accessPolicy, pos, remainingBudget);
         if (denial != null) {
-            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(denial.status()), denial.detail()));
+            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(denial.status()), denial.detail(),
+                null, WorldInteractions.EffectOutcome.NOT_ISSUED, denial.beforeBlockId()));
         }
         if (Boolean.TRUE.equals(step.autoEquip()) && step.itemId() != null && !step.itemId().isBlank()) {
             String requestedItem = step.itemId().trim();
@@ -678,6 +704,8 @@ public final class WorldActionHandler {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Aligned for place_block at " + pos.key());
         }
         aimWaitTicks = 0;
+        goal = checkGoal(level, companion, step);
+        if (goal != null) return goal;
         exec.stepState.actionIssued = true;
         WorldInteractions.ActionResult res = WorldInteractions.placeBlockWithHit(
             level, companion, exec.accessPolicy, pos, face, hand, remainingBudget, step.itemId(), liveLook, BlockAim.expected(step), step.rawExtras().get("sneak") == null
@@ -742,6 +770,8 @@ public final class WorldActionHandler {
                 "Block at " + pos.key() + " denied by protection (" + access.wire() + ")"));
         }
         if (ActionExecutor.shouldAutoApproach(step)) {
+            exec.stepState.useNeedsPlacement = !emptyHand
+                && WorldInteractions.mayPlaceOrModifyAdjacent(companion.getItemInHand(hand));
             TickOutcome approach = exec.maybeRunAtomicApproach(
                 level, companion, step, pos, TargetReachPolicy.ActionKind.USE_BLOCK, null, face, fluidMode, currentTick
             );
@@ -798,7 +828,8 @@ public final class WorldActionHandler {
             repeat = BlockRepeat.afterClick(level, companion, hand, pos, currentTick, remaining);
             exec.markWorldWrite(currentTick);
             companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
-            String op = exec.recordOp("use_block", EffectsState.CONFIRMED, 1, 1, res.detail(), currentTick);
+            String op = exec.recordBlockOp("use_block", "target", WorldInteractions.classifyActionEffect(res),
+                res.detail(), currentTick, res.change());
             exec.stepState.actionIssued = false;
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), op);
         }
@@ -1032,10 +1063,10 @@ public final class WorldActionHandler {
                     if (bonusTargets.size() >= 8) break;
                 }
             }
-            exec.wirePathFollower(step, false, exec.allowPlaceForStep(step));
+            exec.wirePathFollower(level, step);
             PathFollower.FollowStatus fs = exec.pathFollower.startOrContinueInteraction(
                 level, companion, targetPos, TargetReachPolicy.ActionKind.BREAK, null, null,
-                false, exec.accessPolicy, false, 0, bonusTargets
+                false, exec.accessPolicy, exec.pathFollower.isAllowClear(), exec.clearingBudget(step), bonusTargets
             );
             exec.drainPathFollowerCounters();
             if (fs == PathFollower.FollowStatus.MOVING && !ActionExecutor.isReachBudgetExhausted(exec.pathFollower.getLastReason())) {
@@ -1047,6 +1078,9 @@ public final class WorldActionHandler {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Arrived in reach of " + targetPos.key());
             }
             String reason = exec.pathFollower.getLastReason();
+            if (exec.pathFollower.hasUnconfirmedTraversal()) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, reason));
+            }
             if (ActionExecutor.isReachBudgetExhausted(reason) && relocationBudgetWaits++ == 0) {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Waiting for reach budget on " + targetPos.key());
             }
