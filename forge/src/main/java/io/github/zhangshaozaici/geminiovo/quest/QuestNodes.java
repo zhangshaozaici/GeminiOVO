@@ -15,8 +15,8 @@ import static io.github.zhangshaozaici.geminiovo.quest.FtbView.id;
 final class QuestNodes {
     record Query(String chapterId, String questId, String search, boolean full, QuestBook.Page page) {
         static Query from(JsonObject args) {
-            String chapter = code(args, "chapter_id");
-            String quest = code(args, "quest_id");
+            String chapter = QuestBook.parseId(args, "chapter_id");
+            String quest = QuestBook.parseId(args, "quest_id");
             String search = string(args, "query").toLowerCase(Locale.ROOT);
             if (search.length() > 160) throw new IllegalArgumentException("Quest query too long");
             String detail = string(args, "detail").toLowerCase(Locale.ROOT);
@@ -24,12 +24,6 @@ final class QuestNodes {
                 throw new IllegalArgumentException("Expected summary or full");
             }
             return new Query(chapter, quest, search, detail.equals("full"), QuestBook.Page.from(args));
-        }
-
-        private static String code(JsonObject args, String key) {
-            String code = string(args, key).toUpperCase(Locale.ROOT);
-            if (args.has(key) && !code.matches("[0-9A-F]{16}")) throw new IllegalArgumentException("Invalid " + key);
-            return code;
         }
 
         private static String string(JsonObject args, String key) {
@@ -240,7 +234,7 @@ final class QuestNodes {
     // A local read keeps every visible task, including completed tasks. Only the controller
     // projection needs labels, pins or a short list of gaps.
     static Map<String, Object> candidate(FtbView view, String questId) throws ReflectiveOperationException {
-        if (questId == null || !questId.matches("[0-9a-fA-F]{16}")) return Map.of();
+        if (questId == null || !questId.matches(QuestBook.ID_PATTERN)) return Map.of();
         Object quest = find(view, questId);
         return quest == null ? Map.of() : candidate(view, quest);
     }

@@ -217,6 +217,17 @@ public final class QuestBook {
         throw new IllegalArgumentException("Expected chapters or nodes");
     }
 
+    public static final String ID_PATTERN = "^[0-9A-Fa-f]{16}$";
+
+    public static String parseId(JsonObject args, String field) {
+        if (!args.has(field)) return "";
+        var id = args.get(field);
+        if (!id.isJsonPrimitive() || !id.getAsJsonPrimitive().isString() || !id.getAsString().matches(ID_PATTERN)) {
+            throw new IllegalArgumentException("Expected a 16-digit hexadecimal " + field);
+        }
+        return id.getAsString().toUpperCase(java.util.Locale.ROOT);
+    }
+
     public static String queryKey(@Nullable JsonObject args) {
         return nodes(args) ? "nodes:" + QuestNodes.Query.from(args) : "chapters:" + Page.from(args);
     }

@@ -1159,8 +1159,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             var choices = new ArrayList<>(kinds);
             choices.add("chapters");
             choices.add("nodes");
-            observeProps.put("chapter_id", Map.of("type", "string", "pattern", "^[0-9A-Fa-f]{16}$"));
-            observeProps.put("quest_id", Map.of("type", "string", "pattern", "^[0-9A-Fa-f]{16}$"));
+            observeProps.put("chapter_id", Map.of("type", "string", "pattern", QuestBook.ID_PATTERN));
+            observeProps.put("quest_id", Map.of("type", "string", "pattern", QuestBook.ID_PATTERN));
             observeProps.put("kind", Map.of("type", "string", "enum", choices, "description",
                 "scope=quests reads visible chapters (default), offset and limit (8, max 16). "
                     + "Use kind=nodes with chapter_id, query (title) or quest_id. detail=full (max 2 nodes) adds "
@@ -1318,7 +1318,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 "Match brief_state.base_id before applying patch/unset and deltas.job. Full replaces, unchanged reuses. On mismatch omit base_id, request want_delta=true."));
         }
         if ("plan_submit".equals(name)) {
-            if (quests) properties.put("quest_id", Map.of("type", "string", "pattern", "^[0-9A-Fa-f]{16}$",
+            if (quests) properties.put("quest_id", Map.of("type", "string", "pattern", QuestBook.ID_PATTERN,
                 "description", "For quest work, pair an offered quest_id with its scene_id each time. "
                     + "Text, tracking and rewards grant no authority. Check progress separately from action results."));
             properties.put("scene_id", Map.of("type", "string", "description",
@@ -2548,11 +2548,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 throw new IllegalArgumentException("scene_id must be a non-empty string");
             String questId = null;
             if (args.has("quest_id")) {
-                var id = args.get("quest_id");
-                if (scene == null || !id.isJsonPrimitive() || !id.getAsJsonPrimitive().isString()
-                    || !id.getAsString().matches("[0-9a-fA-F]{16}"))
-                    throw new IllegalArgumentException("Expected a scene_id and 16-digit hexadecimal quest_id");
-                questId = id.getAsString().toUpperCase(Locale.ROOT);
+                if (scene == null) throw new IllegalArgumentException("Expected a scene_id with quest_id");
+                questId = QuestBook.parseId(args, "quest_id");
             }
             String signature = PositionBatch.referenceSignature(input, worldId, owner, priority, goal, budget);
             if (signature != null && questId != null) signature += ":quest:" + questId;
