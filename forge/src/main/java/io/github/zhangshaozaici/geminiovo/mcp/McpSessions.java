@@ -22,6 +22,7 @@ public final class McpSessions {
     private Session controller;
     private long generation;
     private volatile long authority;
+    private volatile int recorders;
     private long nextSession;
 
     McpSessions(LongSupplier clock, Supplier<UUID> boundOwner) {
@@ -30,21 +31,25 @@ public final class McpSessions {
         this.owner = boundOwner.get();
     }
 
-    static final class Session {
+    final class Session {
         final String id = UUID.randomUUID().toString();
         final long number;
         final boolean observer;
+        final boolean recorder;
         final EventReader events = new EventReader();
         ObservationStore.Reader snapshots;
         long checked;
         long touched;
 
-        Session(long number, boolean observer) {
+        Session(long number, boolean observer, boolean recorder) {
             this.number = number;
-            this.observer = observer;
+            this.observer = observer || recorder;
+            this.recorder = recorder;
+            if (recorder) recorders++;
         }
 
         void close() {
+            if (recorder) recorders--;
             if (snapshots != null) snapshots.close();
         }
     }
@@ -61,7 +66,7 @@ public final class McpSessions {
 
     long authority() { return authority; }
 
-    synchronized Session open(long expected, String previous, boolean observer) {
+    synchronized Session open(long expected, String previous, boolean observer, boolean recorder) {
         if (expected != authority) throw expired();
         long now = expire();
         release(previous);
@@ -70,7 +75,7 @@ public final class McpSessions {
                 .min(java.util.Comparator.comparingLong(s -> s.touched)).orElseThrow();
             release(oldest.id);
         }
-        var session = new Session(++nextSession, observer);
+        var session = new Session(++nextSession, observer, recorder);
         session.touched = now;
         active.put(session.id, session);
         return session;
@@ -113,6 +118,14 @@ public final class McpSessions {
         expire();
         var session = active.get(id);
         return session != null && session.observer;
+    }
+
+    boolean hasRecorder() {
+        if (recorders == 0) return false;
+        synchronized (this) {
+            expire(); // A disconnected recorder must not leave profiling enabled indefinitely.
+            return recorders != 0;
+        }
     }
 
     synchronized Call begin(long expected, String id, boolean write, boolean stop) {

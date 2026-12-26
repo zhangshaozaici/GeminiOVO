@@ -46,6 +46,7 @@ minecraft {
             if (System.getenv('GEMINI_OVO_VERIFY_DIR')) {
                 workingDirectory file(System.getenv('GEMINI_OVO_VERIFY_DIR'))
                 property 'geminiovo.mcp.port', '0'
+                property 'geminiovo.diagnostics', 'true'
                 property 'geminiovo.home', new File(System.getenv('GEMINI_OVO_VERIFY_DIR'), 'home').absolutePath
             }
         }
@@ -212,6 +213,8 @@ def review = tasks.register('reviewGate', Test) {
 
 tasks.named('test', Test).configure {
     dependsOn review
+    // Offline timing suites act as collectors, just like the isolated server harness.
+    systemProperty 'geminiovo.diagnostics', 'true'
     // This suite always runs via its own prerequisite, once per build.
     exclude '**/ForgeArchitectureGuardTest.class'
     inputs.file('../plugin/skills/play-minecraft/SKILL.md').withPropertyName('drivingExamples')
