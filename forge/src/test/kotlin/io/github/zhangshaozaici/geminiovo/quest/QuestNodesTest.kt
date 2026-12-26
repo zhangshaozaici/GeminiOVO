@@ -32,6 +32,7 @@ class QuestNodesTest {
     }
     class Chapter(val codeString: String, var hidden: Boolean = false) {
         val quests = mutableListOf<Entry>()
+        fun hasAnyVisibleChildren() = quests.isNotEmpty()
         fun isValid() = true
         fun isVisible(team: Team) = !hidden && quests.any { it.isVisible(team) }
     }
@@ -55,6 +56,7 @@ class QuestNodesTest {
         fun getMaxProgress() = 3L
     }
     class File(val chapters: List<Chapter>) {
+        fun getChapterGroups() = listOf(this)
         fun getQuest(id: Long) = chapters.flatMap { it.quests }.find { it.codeString.toLong(16) == id }
         fun getVisibleChapters(team: Team) = chapters.filter { it.isVisible(team) }
     }
@@ -83,6 +85,32 @@ class QuestNodesTest {
         assertEquals(missing, read(""""quest_id":"000000000000A100""""))
         b.hidden = true
         assertEquals(missing, read(""""quest_id":"000000000000B100""""))
+    }
+
+    @Test
+    fun `only outstanding concrete conditions survive a fresh single target read`() {
+        val chapter = Chapter("000000000000A000")
+        val quest = Entry(chapter, "000000000000A100", "Scout")
+        val task = Entry(chapter, "000000000000A101", "").apply { progress = 1 }
+        quest.tasksAsList.add(task)
+        chapter.quests.add(quest)
+        val team = Team()
+        val view = FtbView(File(listOf(chapter)), team, null)
+        fun selected() = QuestNodes.candidate(view, quest.codeString)
+        val choice = QuestNodes.candidates(view, 1).single()
+        assertEquals(choice, selected())
+        val missing = (choice["tasks"] as List<*>).single() as Map<*, *>
+        assertEquals(2L, missing["remaining"])
+        assertEquals("minecraft:zombie", missing["entity_id"])
+        team.locked = true
+        assertTrue(selected().isEmpty())
+        team.locked = false
+        chapter.hidden = true
+        assertTrue(selected().isEmpty())
+        chapter.hidden = false
+        task.progress = 3
+        assertTrue(selected().isEmpty())
+        assertTrue(QuestNodes.candidates(view, 1).isEmpty())
     }
 
 }

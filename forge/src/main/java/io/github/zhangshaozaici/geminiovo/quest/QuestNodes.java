@@ -67,6 +67,7 @@ final class QuestNodes {
                 if (++scanned > 512) {
                     out.put("truncated", true);
                     out.put("scan_limited", true);
+                    out.put("narrow_by", query.chapterId.isEmpty() ? "chapter_id" : "quest_id");
                     return out;
                 }
                 if (!view.visible(quest) || !matches(view, quest, query.search)) continue;
@@ -86,7 +87,16 @@ final class QuestNodes {
     // isVisible() on a quest alone doesn't protect an always-invisible chapter.
     private static Object find(FtbView view, String code) throws ReflectiveOperationException {
         Object quest = call(view.file(), "getQuest", Long.parseUnsignedLong(code, 16));
-        return quest != null && view.visible(call(quest, "getQuestChapter")) && view.visible(quest) ? quest : null;
+        return quest != null && chapterVisible(view, call(quest, "getQuestChapter")) && view.visible(quest) ? quest : null;
+    }
+
+    private static boolean chapterVisible(FtbView view, Object chapter) throws ReflectiveOperationException {
+        return (boolean) call(chapter, "hasAnyVisibleChildren") && view.visible(chapter);
+    }
+
+    private static boolean canProgress(FtbView view, Object quest, boolean completed)
+        throws ReflectiveOperationException {
+        return !completed && !(boolean) call(view.team(), "isLocked") && (boolean) call(view.team(), "canStartTasks", quest);
     }
 
     private static boolean readable(FtbView view, Object quest) throws ReflectiveOperationException {
@@ -108,8 +118,7 @@ final class QuestNodes {
         boolean completed = view.completed(quest);
         node.put("completed", completed);
         node.put("dependencies_met", call(view.team(), "areDependenciesComplete", quest));
-        node.put("can_progress", !completed && !(boolean) call(view.team(), "isLocked")
-            && (boolean) call(view.team(), "canStartTasks", quest));
+        node.put("can_progress", canProgress(view, quest, completed));
         if (!readable(view, quest)) {
             node.put("details_hidden", true);
             return node;
@@ -163,10 +172,10 @@ final class QuestNodes {
                 Object other = it.next();
                 String type = (String) call(call(other, "getObjectType"), "getId");
                 if (type.equals("quest")) {
-                    if (!view.visible(call(other, "getQuestChapter")) || !view.visible(other)
+                    if (!chapterVisible(view, call(other, "getQuestChapter")) || !view.visible(other)
                         || !readable(view, other)
                         || (boolean) call(other, before ? "shouldHideDependentLines" : "shouldHideDependencyLines")) continue;
-                } else if (!type.equals("chapter") || !view.visible(other)) continue;
+                } else if (!type.equals("chapter") || !chapterVisible(view, other)) continue;
                 if (links.size() == 12) {
                     node.put(key + "_truncated", true);
                     break;
@@ -175,5 +184,67 @@ final class QuestNodes {
                     "completed", view.completed(other)));
             }
         }
+    }
+
+    // Sample several chapters before returning to a long line. Never enumerate the whole book at idle.
+    static List<Map<String, Object>> candidates(FtbView view, int limit) throws ReflectiveOperationException {
+        if (limit <= 0 || (boolean) call(view.team(), "isLocked")) return List.of();
+        var results = new ArrayList<Map<String, Object>>();
+        var chapters = new ArrayList<java.util.Iterator<?>>();
+        int budget = 32;
+        pages:
+        for (Object group : (List<?>) call(view.file(), "getChapterGroups")) {
+            if (--budget < 0) break;
+            for (Object chapter : (List<?>) call(group, "getChapters")) {
+                if (--budget < 0) break pages;
+                if (chapterVisible(view, chapter)) chapters.add(view.quests(chapter).iterator());
+            }
+        }
+        int examined = 0;
+        while (!chapters.isEmpty()) {
+            for (var pagesLeft = chapters.iterator(); pagesLeft.hasNext();) {
+                var tasks = pagesLeft.next();
+                if (!tasks.hasNext()) {
+                    pagesLeft.remove();
+                    continue;
+                }
+                if (++examined > 64) return results;
+                Object quest = tasks.next();
+                if (!view.visible(quest)) continue;
+                var candidate = candidate(view, quest);
+                if (!candidate.isEmpty()) results.add(candidate);
+                if (results.size() >= Math.min(limit, 4)) return results;
+            }
+        }
+        return results;
+    }
+
+    // Current, single-target recheck. No page scan, description, neighbours, rewards or inventory guesses.
+    static Map<String, Object> candidate(FtbView view, String questId) throws ReflectiveOperationException {
+        if (questId == null || !questId.matches("[0-9a-fA-F]{16}")) return Map.of();
+        Object quest = find(view, questId);
+        return quest == null ? Map.of() : candidate(view, quest);
+    }
+
+    private static Map<String, Object> candidate(FtbView view, Object quest) throws ReflectiveOperationException {
+        if (!canProgress(view, quest, view.completed(quest))) return Map.of();
+        var node = new LinkedHashMap<String, Object>();
+        var gaps = QuestTasks.append(view, quest, node).stream()
+            .filter(row -> Boolean.FALSE.equals(row.get("completed"))
+                && row.get("remaining") instanceof Long count && count > 0)
+            .toList();
+        if (gaps.size() > 4) {
+            node.put("tasks_truncated", true);
+            gaps = gaps.subList(0, 4);
+        }
+        if (gaps.stream().noneMatch(row -> !"unknown".equals(row.get("condition"))
+            && !"manual".equals(row.get("condition")))) return Map.of();
+        node.put("tasks", gaps);
+        node.put("quest_id", id(quest));
+        node.put("chapter_id", id(call(quest, "getQuestChapter")));
+        QuestText.title(quest).put(node, "title");
+        node.put("dependencies_met", call(view.team(), "areDependenciesComplete", quest));
+        node.put("can_progress", true);
+        return node;
     }
 }

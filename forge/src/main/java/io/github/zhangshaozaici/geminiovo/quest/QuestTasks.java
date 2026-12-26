@@ -16,7 +16,7 @@ import static io.github.zhangshaozaici.geminiovo.quest.FtbView.call;
 import static io.github.zhangshaozaici.geminiovo.quest.QuestNodes.field;
 
 final class QuestTasks {
-    static void append(FtbView view, Object quest, Map<String, Object> node)
+    static List<Map<String, Object>> append(FtbView view, Object quest, Map<String, Object> node)
         throws ReflectiveOperationException {
         boolean sequential = (boolean) call(quest, "getRequireSequentialTasks");
         node.put("sequential", sequential);
@@ -44,6 +44,7 @@ final class QuestTasks {
             // Match ViewQuestPanel: later sequential tasks are private until this one is complete.
             if (sequential && !completed) break;
         }
+        return rows;
     }
 
     private static String condition(Object task, String type, Map<String, Object> row)
