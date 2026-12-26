@@ -657,7 +657,16 @@ public final class WorldActionHandler {
             ? BlockPosDto.from(pos.toBlockPos().relative(face.getOpposite()))
             : null;
         int remainingBudget = exec.remainingPlaceBudgetSupplier.getAsInt();
+        boolean requireSpace = Boolean.TRUE.equals(step.rawExtras().get("require_space"));
         WorldInteractions.PrecheckResult denial = WorldInteractions.placementDenial(level, exec.accessPolicy, pos, remainingBudget);
+        if (denial == null && requireSpace) denial = WorldInteractions.spaceDenial(level, exec.accessPolicy, companion, pos);
+        if (denial == null && explicitSupport != null && !requireSpace) {
+            var support = explicitSupport.toBlockPos();
+            boolean loaded = level.hasChunkAt(support);
+            denial = WorldInteractions.checkPlaceProtection(exec.accessPolicy, AccessPolicy.dimensionIdOf(level),
+                pos, true, AccessPolicy.ContainerAccess.ALLOWED, explicitSupport, loaded,
+                loaded ? exec.accessPolicy.checkContainerAccess(level, explicitSupport) : AccessPolicy.ContainerAccess.UNLOADED);
+        }
         if (denial != null) {
             return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(denial.status()), denial.detail(),
                 null, WorldInteractions.EffectOutcome.NOT_ISSUED, denial.beforeBlockId()));
@@ -682,6 +691,13 @@ public final class WorldActionHandler {
         denial = WorldInteractions.placementHandDenial(companion.getItemInHand(hand), hand, step.itemId());
         if (denial != null) {
             return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(denial.status()), denial.detail()));
+        }
+        // A fixed face cannot use a different neighbor. Check its outline with the selected hand
+        // before approaching or leaning. An ordinary support need not be a walkable floor.
+        if (explicitSupport != null && TargetReachPolicy.livePort(level, companion, ClipContext.Fluid.NONE)
+            .getOutlineBoxes(explicitSupport.toBlockPos()).isEmpty()) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                "No support block for the requested face", null, WorldInteractions.EffectOutcome.NOT_ISSUED, null));
         }
         if (ActionExecutor.shouldAutoApproach(step)) {
             TickOutcome approach = exec.maybeRunAtomicApproach(
@@ -714,7 +730,8 @@ public final class WorldActionHandler {
         if (goal != null) return goal;
         exec.stepState.actionIssued = true;
         WorldInteractions.ActionResult res = WorldInteractions.placeBlockWithHit(
-            level, companion, exec.accessPolicy, pos, face, hand, remainingBudget, step.itemId(), liveLook, BlockAim.expected(step), step.rawExtras().get("sneak") == null
+            level, companion, exec.accessPolicy, pos, face, hand, remainingBudget, step.itemId(), liveLook,
+            BlockAim.expected(step), step.rawExtras().get("sneak") == null, requireSpace
         );
         return settlePlaceResult(exec, companion, res, currentTick);
     }
