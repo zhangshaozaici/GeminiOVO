@@ -39,6 +39,43 @@ export async function verifySupply({ call, check, consoleCmd, probe, sleep, swit
   }
 
   const pos = { x: 0, y: -60, z: 2 };
+  consoleCmd("setblock 0 -60 2 chest[facing=north,type=left]");
+  consoleCmd("setblock 1 -60 2 chest[facing=north,type=right]");
+  consoleCmd("item replace block 0 -60 2 container.0 with minecraft:coal 3");
+  const open = await act("joined-menu", { id: "view", type: "open_container", pos });
+  const window = (await call("observe", { scope: "menu" })).menu;
+  assert.equal(window.slots.length, 90);
+  const expected_menu_gen = window.menu_generation;
+  const implicit = await act("implicit-move", { id: "move", type: "transfer_item", direction: "take",
+    count: 1, item_id, expected_menu_gen });
+  assert.equal(implicit.supply.confirmed, 1);
+  const clicked = await act("implicit-click", { id: "pick", type: "menu_click", click_type: "QUICK_MOVE",
+    slot_index: window.slots.find(s => s.item?.item_id === item_id).index, expected_menu_gen });
+  assert.equal(clicked.status, "completed", clicked.detail);
+  assert.equal((await probe()).bag, 3);
+  await act("leave-window", { id: "close", type: "close_container" });
+  const prior = await call("observe", { scope: "decision", job_id: implicit.job_id, want_delta: true });
+  assert.equal(prior.job.supply.confirmed, 1);
+  for (const x of [1, 0]) {
+    await call("protection", { action: "set_private_chest", pos: { ...pos, x } });
+    for (const { job_id } of [open, implicit, clicked]) {
+      const decision = await call("observe", { scope: "decision", job_id, base_id: prior.snapshot_id });
+      assert.equal(decision.job_state, "unreadable");
+      const wait = await call("get_events", { after: 0, job_id, wait_mode: "attention", wait_s: 0,
+        brief_state: true, compact: true });
+      for (const view of [await read(job_id), await call("plan_query", { job_id, detail: "brief" }), wait.brief_state.job]) {
+        assert.ok(view.unreadable && !view.detail && !view.supply && !view.step_id && !view.recent_op);
+        assert.ok(!view.receipt?.operations.some(o => o.detail || o.item_id || o.step_id));
+      }
+      assert.ok(!wait.events.some(e => e.job_id === job_id && e.detail));
+    }
+    await call("protection", { action: "remove_private_chest", pos: { ...pos, x } });
+    assert.equal((await read(implicit.job_id)).supply.confirmed, 1);
+  }
+  check(true, "restricting either chest half hides the open and implicit transfer and click even after closing");
+  consoleCmd("clear @a");
+  consoleCmd("fill 0 -60 2 1 -60 2 air");
+
   const take = { id: "move", type: "transfer_item", pos, item_id, direction: "take", count: 80 };
   function chest(slots) {
     consoleCmd("setblock 0 -60 2 minecraft:chest");

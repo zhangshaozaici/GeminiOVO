@@ -270,6 +270,11 @@ public final class ActionExecutor {
     PacketEvidenceBus evidenceBus;
     BooleanSupplier isStoppedSupplier = () -> false;
     private Supplier<List<PlanStepDto>> pendingSteps = List::of;
+    private java.util.function.BiConsumer<String, List<BlockPosDto>> menuSource = (job, cells) -> {};
+
+    public void setMenuSourceListener(java.util.function.BiConsumer<String, List<BlockPosDto>> listener) {
+        menuSource = listener;
+    }
     private java.util.function.BiFunction<CompanionPlayer, PlanStepDto, TeamInvitations.Result> acceptInvitation;
 
     public void setInvitationHandler(java.util.function.BiFunction<CompanionPlayer, PlanStepDto, TeamInvitations.Result> handler) {
@@ -1410,10 +1415,9 @@ public final class ActionExecutor {
             clearOpenContainerTracking();
             return false;
         }
-        this.menuSession.onExternalMenuOpened(
-            this.openContainerPos, this.openContainerDimension,
-            isEntity ? List.of(pos) : resolveClusterIfLoaded(level, pos), this.openContainerMenuGen
-        );
+        var cluster = isEntity ? List.of(pos) : resolveClusterIfLoaded(level, pos);
+        menuSource.accept(stepState.activeJobId, cluster);
+        this.menuSession.onExternalMenuOpened(this.openContainerPos, this.openContainerDimension, cluster, this.openContainerMenuGen);
         return true;
     }
 
@@ -1439,10 +1443,11 @@ public final class ActionExecutor {
     boolean isOpenMenuAuthorizedForClick(
         @Nullable ServerLevel level, CompanionPlayer companion, @Nullable BlockPosDto pos, long expectedMenuGen
     ) {
-        return pos != null && pos.equals(openContainerPos) && openContainerMenuGen > 0
-            && MenuSession.isExternalAccessAuthorized(
-                syncMenuSession(companion, level), accessPolicy, level, pos, expectedMenuGen, evidenceBus
-            );
+        if (pos == null || !pos.equals(openContainerPos) || openContainerMenuGen <= 0) return false;
+        var session = syncMenuSession(companion, level);
+        // A different job may have opened this menu. Freeze the source for the current reader as well.
+        if (session.isExternalContainer()) menuSource.accept(stepState.activeJobId, session.containerCluster());
+        return MenuSession.isExternalAccessAuthorized(session, accessPolicy, level, pos, expectedMenuGen, evidenceBus);
     }
 
     Predicate<BlockPosDto> buildPlaceSupportFilter(ServerLevel level, BlockPosDto placePos) {

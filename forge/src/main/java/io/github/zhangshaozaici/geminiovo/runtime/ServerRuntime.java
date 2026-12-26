@@ -3085,6 +3085,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private static Map<String, Object> buildPlanQuerySummary(ActionControl.JobQuerySnapshot snap, long receiptVersion, JobVisibility visible) {
+        if (!visible.targets()) {
+            var job = unreadableJob(snap);
+            job.put("ok", true);
+            job.put("detail_mode", "summary");
+            return job;
+        }
         JobReceiptView r = snap.receipt() == null ? JobReceiptView.empty() : snap.receipt();
         List<OperationReceiptView> ops = r.operations();
         int confirmed = 0;
@@ -3407,12 +3413,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         ActionControl.JobQuerySnapshot snap = actionControl.queryJobOffThread(jobId, null);
         if (snap == null) return null;
         var visible = visibility(snap);
-        if (!visible.details()) {
-            var job = DecisionObservation.jobIdentity(snap);
-            addTaskProgress(job, snap, false, false);
-            return job;
-        }
+        if (!visible.details()) return unreadableJob(snap);
         return buildPlanQuerySummary(snap, snap.receiptVersion(), visible);
+    }
+
+    private static Map<String, Object> unreadableJob(ActionControl.JobQuerySnapshot snap) {
+        var job = DecisionObservation.jobIdentity(snap);
+        addTaskProgress(job, snap, false, false);
+        return job;
     }
 
     static boolean isValidSplitWaitContinuation(@Nullable JsonObject args) {
@@ -4300,6 +4308,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private static Map<String, Object> receiptToMap(JobReceiptView r, JobVisibility visible) {
+        if (!visible.targets()) return Map.of("unreadable", true, "effects", r.effects().wire(),
+            "pending_unknown_count", r.pendingUnknownCount(), "operations", List.of());
         List<Map<String, Object>> ops = new ArrayList<>(r.operations().size());
         for (OperationReceiptView op : r.operations()) {
             boolean readable = visible.operation(op.opId());

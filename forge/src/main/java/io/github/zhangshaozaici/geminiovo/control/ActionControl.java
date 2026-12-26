@@ -406,11 +406,18 @@ public final class ActionControl {
     /** One occurrence, even when a loop reuses a step name. Navigation and hand swaps are separate operations. */
     public record BlockInput(int index, PlanStepDto step, String state, @Nullable String opId, @Nullable String actualBlock) {}
 
-    /** Immutable admission identity and cells. HTTP readers must not consult a live level. */
+    /** Immutable admission identity and cells used so far. HTTP readers must not consult a live level. */
     public record JobScope(BlockHistory.Scope identity, List<BlockPosDto> targets, List<BlockPosDto> sources) {
         JobScope withSteps(List<PlanStepDto> steps) {
             return new JobScope(identity, steps.stream().map(PlanStepDto::targetPos)
                 .filter(Objects::nonNull).distinct().toList(), sources);
+        }
+
+        JobScope withSource(List<BlockPosDto> cluster) {
+            if (sources.containsAll(cluster)) return this;
+            var cells = new java.util.LinkedHashSet<>(sources);
+            cells.addAll(cluster);
+            return new JobScope(identity, targets, List.copyOf(cells));
         }
 
         boolean matches(String world, String dimension, @Nullable UUID owner, @Nullable CompanionPlayer player) {
@@ -838,6 +845,7 @@ public final class ActionControl {
         this.journal.setDeliveryListener(this::onDeliveryChanged);
         this.executor.setBudgetSupplier(this::remainingBreakBudgetForActive, this::remainingPlaceBudgetForActive);
         this.executor.setPendingSteps(this::pendingStepsForActive);
+        this.executor.setMenuSourceListener(this::recordMenuSource);
         this.accessPolicy.addChangeListener(this::onLocalWatchPolicyChanged);
     }
 
@@ -1337,11 +1345,17 @@ public final class ActionControl {
         }
     }
 
+    private synchronized void recordMenuSource(String jobId, List<BlockPosDto> cluster) {
+        JobEntry entry = jobsById.get(jobId);
+        if (entry != null && entry.scope != null) entry.scope = entry.scope.withSource(cluster);
+    }
+
     private boolean isContainerAccessAllowedForStep(@Nullable PlanStepDto step, @Nullable ServerLevel level) {
         if (step == null) return true;
         if ("open_container".equals(step.type()) || "transfer_item".equals(step.type()) || "smelt".equals(step.type())) {
             BlockPosDto pos = step.targetPos() != null ? step.targetPos() : executor.getOpenContainerPos();
             if (pos != null) {
+                recordMenuSource(activeJobId, accessPolicy.resolveChestCluster(level, pos));
                 return accessPolicy.checkContainerAccess(level, pos) == AccessPolicy.ContainerAccess.ALLOWED;
             }
         }
