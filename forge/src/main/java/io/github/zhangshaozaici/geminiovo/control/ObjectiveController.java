@@ -109,7 +109,7 @@ final class ObjectiveController {
             return Advice.blocked(PauseReason.BUDGET_EXHAUSTED, "Not enough actions for remaining conditions");
         String type, item = null, recipe = null;
         BlockPosDto target = null;
-        Integer radius = null;
+        Integer radius = null, count = null;
         Map<String, Object> extras = Map.of();
         if (!goal.supplied(stock)) {
             if (goal.allowCraft() && !index(level, tick)) return Advice.waiting("Indexing available recipes");
@@ -145,10 +145,12 @@ final class ObjectiveController {
             if (recipe == null) {
                 type = "collect_drops";
                 radius = r;
+                count = choice.pickupTarget();
                 memory.pickup = item;
                 memory.priorCount = stock.getOrDefault(item, 0);
             } else {
                 type = "craft";
+                count = 1;
                 extras = Map.of("objective_inputs", choice.inputs());
             }
         } else if (equip) {
@@ -165,7 +167,7 @@ final class ObjectiveController {
             return Advice.blocked(PauseReason.UNKNOWN_EFFECTS, "Repeated unchanged facts for " + key);
         var step = ActionRegistry.canonicalizeDefaults(new PlanStepDto(
             "auto_" + (state.getExecutedActionCount() + 1), type, target, target == null ? null : 0.5, false, null,
-            item, recipe == null ? null : 1, null, null, null, null, null, null, List.of(), List.of(), List.of(), null,
+            item, count, null, null, null, null, null, null, List.of(), List.of(), List.of(), null,
             extras,
             null, null, null, null, null, null, null, null, null, null, null, goal.dimension(), recipe,
             null, null, null, null, null, null, false, null, null, radius, List.of(), null, null, null, null, null, null,

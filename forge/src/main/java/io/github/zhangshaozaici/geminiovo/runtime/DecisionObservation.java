@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.runtime;
 
 import io.github.zhangshaozaici.geminiovo.control.ActionControl.JobQuerySnapshot;
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobStatus;
 import io.github.zhangshaozaici.geminiovo.planning.ItemMatcher;
 import javax.annotation.Nullable;
 import java.util.LinkedHashMap;
@@ -46,6 +47,8 @@ public final class DecisionObservation {
         String supply = input != null ? supplyItem(snapshot) : null;
         if (supply != null) items.add(supply);
         if (objective != null) items.addAll(objective.inventory().keySet());
+        var requirements = input == null ? null : input.requirements();
+        if (requirements != null) items.addAll(requirements.getFixed().getItems().keySet());
         var step = input == null ? null : input.step();
         if (step != null && step.itemId() != null && !step.itemId().isBlank()) items.add(step.itemId());
         if (!items.isEmpty()) {
@@ -93,6 +96,10 @@ public final class DecisionObservation {
             job.put("remaining_steps", input.remainingSteps());
             job.put("remaining_ticks", input.remainingTicks());
             if (input.historyTruncated()) job.put("history_truncated", true);
+            if (snapshot.status().isSettled() && snapshot.status() != JobStatus.COMPLETED) {
+                job.put("attempts", input.attempts());
+                job.put("options", options(snapshot));
+            }
         }
         if (step != null && !job.containsKey("step_input")) {
             var current = new LinkedHashMap<String, Object>();
@@ -106,19 +113,20 @@ public final class DecisionObservation {
             if (step.ticks() != null) current.put("ticks", step.ticks());
             job.put("step", current);
         }
+        if (requirements != null) job.put("requirements", requirements.fields());
+        var needed = objective != null ? objective.inventory()
+            : requirements != null ? requirements.getFixed().getItems() : Map.<String, Integer>of();
+        if (mainCounts != null && !needed.isEmpty()) {
+            var missing = new LinkedHashMap<String, Integer>();
+            needed.forEach((id, count) -> {
+                int difference = count - mainCounts.getOrDefault(id, 0);
+                if (difference > 0) missing.put(id, difference);
+            });
+            job.put("inventory_gap", missing);
+        }
         if (objective != null) {
             var facts = new LinkedHashMap<String, Object>();
-            if (!objective.inventory().isEmpty()) {
-                facts.put("inventory", objective.inventory());
-                if (mainCounts != null) {
-                    var missing = new LinkedHashMap<String, Integer>();
-                    objective.inventory().forEach((id, count) -> {
-                        int difference = count - mainCounts.getOrDefault(id, 0);
-                        if (difference > 0) missing.put(id, difference);
-                    });
-                    job.put("inventory_gap", missing);
-                }
-            }
+            if (!objective.inventory().isEmpty()) facts.put("inventory", objective.inventory());
             if (objective.mainHand() != null) facts.put("main_hand", objective.mainHand());
             if (objective.position() != null) facts.put("position", ServerRuntime.posToMap(objective.position()));
             facts.put("allow_craft", objective.allowCraft());
@@ -129,5 +137,18 @@ public final class DecisionObservation {
         job.values().removeIf(v -> v == null || v instanceof List<?> list && list.isEmpty());
         out.put("job", job);
         return out;
+    }
+
+    private static List<String> options(JobQuerySnapshot snapshot) {
+        if (snapshot.receipt().hasUnresolvedEffects()) return List.of("inspect_receipt", "verify_current_facts");
+        if (snapshot.pauseReason() == null) return List.of("inspect_receipt", "revise_goal");
+        return switch (snapshot.pauseReason()) {
+            case INSUFFICIENT_STOCK -> List.of("replenish", "revise_goal");
+            case BUDGET_EXHAUSTED -> List.of("review_budget", "revise_goal");
+            case PROTECTION_DENIED, DANGER_RETREAT -> List.of("ask_owner", "avoid_target");
+            case OWNER_STOPPED, DIRECTION_CHANGED, WORLD_INTERRUPTED -> List.of("await_new_instruction");
+            case UNKNOWN_EFFECTS, DELIVERY_UNCONFIRMED -> List.of("inspect_receipt", "verify_current_facts");
+            default -> List.of("inspect_obstacle", "revise_goal");
+        };
     }
 }
