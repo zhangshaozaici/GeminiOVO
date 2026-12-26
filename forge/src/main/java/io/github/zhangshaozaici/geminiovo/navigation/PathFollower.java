@@ -50,6 +50,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Half;
 import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.level.material.Fluids;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -168,6 +169,10 @@ public final class PathFollower {
     @Nullable private List<BlockPosDto> interactionBonusTargets = null;
     @Nullable private TargetReachPolicy.HitCandidate activeHitCandidate = null;
     @Nullable private Vec3 plannedEye;
+    @Nullable private ServerLevel interactionLevel;
+    @Nullable private BlockState interactionState;
+    @Nullable private StandSurface standSurface;
+    @Nullable private PathSearch.InteractionSearch standSearch;
     @Nullable private TargetReachPolicy.RayHit lastSight;
     @Nullable private TargetReachPolicy.HitCandidate lastArrivedHitCandidate = null;
     @Nullable private Vec3 activeInteractionAimVec = null;
@@ -196,7 +201,7 @@ public final class PathFollower {
     private int waypointIndex = 0;
     private int stallTicks = 0;
     private int replanCount = 0;
-    private boolean failedRouteRepair;
+    private boolean routeSearchExhausted;
     private int frontierSegmentCount = 0;
     private boolean isFrontierSegment = false;
     @Nullable private BlockPosDto segmentTarget = null;
@@ -552,6 +557,10 @@ public final class PathFollower {
         unconfirmedTraversal = false;
         goalTarget = null;
         goalMode = GoalMode.MOVE_TO;
+        interactionLevel = null;
+        interactionState = null;
+        standSurface = null;
+        standSearch = null;
         interactionKind = null;
         interactionFace = null;
         interactionAim = null;
@@ -566,7 +575,7 @@ public final class PathFollower {
         waypointIndex = 0;
         stallTicks = 0;
         replanCount = 0;
-        failedRouteRepair = false;
+        routeSearchExhausted = false;
         frontierSegmentCount = 0;
         isFrontierSegment = false;
         segmentTarget = null;
@@ -666,8 +675,8 @@ public final class PathFollower {
         return lastReason;
     }
 
-    public boolean failedRouteRepair() {
-        return failedRouteRepair;
+    public boolean routeSearchExhausted() {
+        return routeSearchExhausted;
     }
 
     public GoalMode getGoalMode() {
@@ -902,14 +911,18 @@ public final class PathFollower {
         tickBudget.resetIfNewTick(currentTick);
 
         if (isStopped()) {
-            abortClearIfActive(companion);
+            resetWithAbort(level, companion);
             lastReason = "Stopped";
             companion.stopAllAutonomousInput();
             return FollowStatus.BLOCKED;
         }
 
+        BlockState targetState = requestedMode == GoalMode.INTERACTION && level.hasChunkAt(target.toBlockPos())
+            ? level.getBlockState(target.toBlockPos()) : null;
         boolean isNewGoal = (goalTarget == null || !goalTarget.equals(target)
             || goalMode != requestedMode
+            || (requestedMode == GoalMode.INTERACTION && interactionLevel != null
+                && (interactionLevel != level || interactionState != targetState))
             || interactionKind != requestedKind
             || !Objects.equals(interactionAim, requestedAim)
             || interactionFace != requestedFace
@@ -918,7 +931,7 @@ public final class PathFollower {
 
         interactionAim = requestedAim;
         // Check if already arrived (MOVE_TO keeps original range/LOS rule; INTERACTION uses TargetReachPolicy live eye ray).
-        if (requestedMode == GoalMode.INTERACTION) {
+        if (requestedMode == GoalMode.INTERACTION && (isNewGoal || standSearch == null)) {
             TargetReachPolicy.ActionKind kind = requestedKind != null ? requestedKind : TargetReachPolicy.ActionKind.BREAK;
             TargetReachPolicy.HitCandidate liveHit = evaluateLiveInteractionHit(
                 level, companion, effectivePolicy, target, kind, requestedFace, requestedMaxReach, effectiveFluid, interactionAim
@@ -939,7 +952,8 @@ public final class PathFollower {
                 this.activeHitCandidate = null;
                 this.activeInteractionAimVec = Vec3.atCenterOf(target.toBlockPos());
             }
-        } else if (isCloseEnough(companion, target, effectiveRange) && hasClearProximity(level, companion, target)) {
+        } else if (requestedMode == GoalMode.MOVE_TO && isCloseEnough(companion, target, effectiveRange)
+            && hasClearProximity(level, companion, target)) {
             abortClearIfActive(companion);
             companion.releaseAutonomousMovement();
             clearRouteForTransition(level, companion);
@@ -981,6 +995,12 @@ public final class PathFollower {
         }
 
         if (isNewGoal) {
+            standSearch = null;
+            standSurface = null;
+            if (interactionLevel != null && interactionLevel != level) lastStandPos = null;
+            waypoints = List.of();
+            actions = List.of();
+            waypointIndex = 0;
             abortClearIfActive(companion);
             activePlacePos = null;
             activePlaceWaitTicks = 0;
@@ -1007,6 +1027,8 @@ public final class PathFollower {
             }
         }
 
+        interactionLevel = requestedMode == GoalMode.INTERACTION ? level : null;
+        interactionState = targetState;
         this.acceptRange = effectiveRange;
         this.sprint = sprinting;
         if (explicitClearConfig && !isNewGoal && !hasLocalBreakCap) {
@@ -1022,7 +1044,7 @@ public final class PathFollower {
             }
             if (!computePath(level, companion, target, effectiveRange, sprinting, effectivePolicy)) {
                 companion.releaseAutonomousMovement();
-                return FollowStatus.BLOCKED;
+                return standSearch != null ? FollowStatus.MOVING : FollowStatus.BLOCKED;
             }
         }
 
@@ -1137,6 +1159,10 @@ public final class PathFollower {
             }
             abortClearIfActive(companion);
             if (replanCount > MAX_REPLANS || !computePath(level, companion, target, effectiveRange, sprinting, effectivePolicy)) {
+                if (standSearch != null) {
+                    companion.releaseAutonomousMovement();
+                    return FollowStatus.MOVING;
+                }
                 lastReason = replanCount > MAX_REPLANS
                     ? "Arrival LOS/range check failed after replans for " + target.key() + " (" + lastReason + ")"
                     : lastReason;
@@ -1164,7 +1190,8 @@ public final class PathFollower {
             replanCount++;
             stallTicks = 0;
             if (replanCount > MAX_REPLANS || !computePath(level, companion, target, effectiveRange, sprinting, effectivePolicy)) {
-                failedRouteRepair = true;
+                if (standSearch != null) return FollowStatus.MOVING;
+                routeSearchExhausted = true;
                 lastReason = replanCount > MAX_REPLANS
                     ? "Route invalidated repeatedly (" + invalidReason + ") toward " + target.key()
                     : invalidReason + " toward " + target.key() + " (" + lastReason + ")";
@@ -1200,7 +1227,7 @@ public final class PathFollower {
             }
             if (!computePath(level, companion, target, effectiveRange, sprinting, effectivePolicy)) {
                 companion.releaseAutonomousMovement();
-                return FollowStatus.BLOCKED;
+                return standSearch != null ? FollowStatus.MOVING : FollowStatus.BLOCKED;
             }
         }
 
@@ -1512,6 +1539,7 @@ public final class PathFollower {
         stallTicks = 0;
         if (effect.outcome() == WorldInteractions.EffectOutcome.CONFIRMED_CHANGE) {
             recordBlockPlaced();
+            if (wp.equals(lastStandPos)) standSurface = null;
             if (hasSolidSupportBelow(level, wp)) {
                 activePlacePos = null;
                 activePlaceWaitTicks = 0;
@@ -2022,6 +2050,17 @@ public final class PathFollower {
         return !st.getCollisionShape(level, pos).isEmpty();
     }
 
+    // A floor can still pass the solid-floor check after its height or footprint changes.
+    private record StandSurface(List<AABB> below, List<AABB> feet, float waterHeight) {
+        static StandSurface read(ServerLevel level, BlockPos pos) {
+            BlockPos support = pos.below();
+            var fluid = level.getFluidState(pos);
+            return new StandSurface(level.getBlockState(support).getCollisionShape(level, support).toAabbs(),
+                level.getBlockState(pos).getCollisionShape(level, pos).toAabbs(),
+                fluid.isEmpty() ? 0 : fluid.getHeight(level, pos));
+        }
+    }
+
     @Nullable
     private String validateRemainingWaypointsInLevel(
         ServerLevel level,
@@ -2032,6 +2071,14 @@ public final class PathFollower {
         String reason = validateWaypointRangeInLevel(level, companion, policy, waypointIndex, end);
         if (reason != null || goalMode != GoalMode.INTERACTION || activeHitCandidate == null
             || activeHitCandidate.hitVec() == null || lastStandPos == null) return reason;
+
+        BlockPos feet = lastStandPos.toBlockPos();
+        if (!level.hasChunkAt(feet)) return "unloaded_at_" + lastStandPos.key();
+        var surface = StandSurface.read(level, feet);
+        if (standSurface != null && !surface.equals(standSurface)) {
+            return "stand_surface_changed_at_" + lastStandPos.key();
+        }
+        standSurface = surface;
 
         // A route can aim through a future opening or at a support still to be placed.
         // Compare live first hits from the same planned eye. Only the current eye can authorize a click.
@@ -2050,8 +2097,13 @@ public final class PathFollower {
         if (hit.kind() == TargetReachPolicy.RayHitKind.UNLOADED) {
             return "unloaded_at_" + BlockPosDto.from(hit.blockPos()).key();
         }
-        if (lastSight != null && !lastSight.equals(hit)
-            && (!expected.equals(hit.blockPos()) || activeHitCandidate.face() != hit.face())) {
+        boolean matches = expected.equals(hit.blockPos()) && activeHitCandidate.face() == hit.face()
+            && hit.hitVec() != null && plannedEye.distanceTo(hit.hitVec()) <= acceptRange + 1e-6
+            && (interactionAim == null || interactionAim.acceptsPoint(expected, hit.face(), hit.hitVec())
+                && interactionAim.reachableFrom(plannedEye, hit.hitVec()));
+        if (!matches && (lastSight != null ? !lastSight.equals(hit)
+            : !actions.contains(WaypointAction.CLEAR_BLOCK) && !actions.contains(WaypointAction.PLACE_BLOCK)
+                && !actions.contains(WaypointAction.OPEN_DOOR))) {
             return "sight_lost_at_" + BlockPosDto.from(hit.blockPos() != null ? hit.blockPos() : expected).key();
         }
         lastSight = hit;
@@ -2573,11 +2625,11 @@ public final class PathFollower {
         boolean sprinting,
         @Nullable AccessPolicy policy
     ) {
-        this.fullReplanCount++;
-        if (replanCount > 0 && target.equals(goalTarget) && !waypoints.isEmpty()) replacementSearches++;
+        this.routeSearchExhausted = false;
         this.lastEstimate = Map.of();
         this.lastSight = null;
         this.plannedEye = null;
+        this.standSurface = null;
         this.goalTarget = target;
         this.acceptRange = range;
         this.sprint = sprinting;
@@ -2596,6 +2648,13 @@ public final class PathFollower {
                     new RouteCost(blocks, companion.getYRot()))
                 : SearchOptions.DEFAULT;
         }
+        if (standSearch != null && (!standSearch.start.equals(start) || !standSearch.options.equals(options)
+            || standSearch.goal.crouching() != companion.isShiftKeyDown()
+            || !standSearch.terrain.matchesFooting(level, start))) standSearch = null;
+        if (standSearch == null) {
+            this.fullReplanCount++;
+            if (replanCount > 0 && !waypoints.isEmpty()) replacementSearches++;
+        }
         if (goalMode == GoalMode.MOVE_TO && range < 1.0 && !start.equals(target)
             && !options.canClear() && !options.canPlace()
             && TerrainSnapshot.impossibleExactWalk(level, start, target, 10)) {
@@ -2607,7 +2666,8 @@ public final class PathFollower {
             this.lastReason = "No safe footing at " + target.key();
             return false;
         }
-        TerrainSnapshot snap = TerrainSnapshot.capture(level, start, target, 10, policy, options.canClear() ? companion : null);
+        TerrainSnapshot snap = standSearch != null ? standSearch.terrain :
+            TerrainSnapshot.capture(level, start, target, 10, policy, options.canClear() ? companion : null);
         PathSearch.PathResult res;
         if (goalMode == GoalMode.INTERACTION) {
             TargetReachPolicy.ActionKind kind = interactionKind != null ? interactionKind : TargetReachPolicy.ActionKind.BREAK;
@@ -2615,7 +2675,7 @@ public final class PathFollower {
             PathSearch.InteractionGoal goal = new PathSearch.InteractionGoal(
                 kind,
                 interactionFace,
-                interactionMaxReach,
+                TargetReachPolicy.effectiveReach(kind, companion, interactionMaxReach),
                 companion.isShiftKeyDown(),
                 !options.canPlace(), // A verified scaffold can be only one block wide. Keep edge penalties and live braking.
                 interactionBonusTargets,
@@ -2638,14 +2698,27 @@ public final class PathFollower {
                     : null,
                 interactionFluidMode
             );
-            PathSearch.InteractionPathResult iRes = PathSearch.findInteractionPath(snap, start, target, SEARCH_NODE_LIMIT, options, goal, interactionAim);
+            boolean resumed = standSearch != null;
+            if (!resumed) {
+                standSearch = new PathSearch.InteractionSearch(snap, start, target, SEARCH_NODE_LIMIT, options, goal, interactionAim);
+            }
+            var iRes = standSearch.advance(tickBudget, goal.supportFilter());
+            if (resumed && iRes.found() && !snap.matchesFooting(level, iRes.standPos())) {
+                fullReplanCount++;
+                replacementSearches++;
+                snap = TerrainSnapshot.capture(level, start, target, 10, policy, options.canClear() ? companion : null);
+                standSearch = new PathSearch.InteractionSearch(snap, start, target, SEARCH_NODE_LIMIT, options, goal, interactionAim);
+                iRes = standSearch.advance(tickBudget, goal.supportFilter());
+            }
+            if (!standSearch.pending()) standSearch = null;
             if (!iRes.found()) {
                 this.waypoints = List.of();
                 this.actions = List.of();
                 this.waypointIndex = 0;
                 this.doorOpenAttempts = 0;
                 this.activeHitCandidate = null;
-                this.lastReason = iRes.path().reason();
+                this.routeSearchExhausted = standSearch == null;
+                this.lastReason = standSearch != null ? "searching_for_stand" : iRes.path().reason();
                 return false;
             }
             this.activeHitCandidate = iRes.hitCandidate();

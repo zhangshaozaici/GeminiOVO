@@ -51,6 +51,73 @@ export async function verifyReroute({ call, check, child }) {
     return { query, finish };
   };
 
+  // More blocked eyes than one tick can probe. Only the far side of the wall
+  // exposes the requested face. The wall itself may not be mined.
+  const goal = at(3, 11), wall = at(1, 11);
+  edit("clear @a", `fill ${xyz(at(-5, 9, -7))} ${xyz(at(7, 9, 7))} bedrock`,
+    `fill ${xyz(at(1, 10, -4))} ${xyz(at(1, 13, 4))} bedrock`,
+    `setblock ${xyz(goal)} glass`, `tp @a ${x+0.5} ${y+10} ${z+0.5} -90 0`);
+  await until(async () => xyz(await here()) === xyz(at(0, 10)) && await read([goal, wall]) === "glass bedrock");
+  const initial = await metrics();
+  const reach = async (id, pos, disturb) => {
+    const approach = await call("plan_submit", { request_id: "stand-" + id,
+      steps: [{ id: "reach", type: "break_block", pos, face: "west", auto_approach: true }],
+      budget: { max_steps: 1, max_ticks: 300, break_budget: 1, place_budget: 0 } });
+    const result = () => call("plan_query", { job_id: approach.job_id });
+    if (disturb) await disturb();
+    await until(async () => ["completed", "failed", "blocked"].includes((await result()).status));
+    return result();
+  };
+  const oneBreak = job => job.status === "completed" && job.receipt.operations.length === 1 &&
+    job.receipt.operations[0].kind === "break_block" && job.receipt.operations[0].effects === "confirmed";
+  const done = await reach("behind-screen", goal);
+  check(oneBreak(done) && await read([goal, wall]) === "air bedrock" && (await metrics()).searches === initial.searches + 1,
+    "one search crosses the occluded stands and breaks only the exposed target");
+
+  const upper = at(7, 11), landing = at(2, 9);
+  edit(`fill ${xyz(at(1, 10, -4))} ${xyz(at(1, 13, 4))} air`,
+    `setblock ${xyz(upper)} glass`, `tp @a ${x-2.5} ${y+10} ${z+0.5} -90 0`);
+  await until(async () => xyz(await here()) === xyz(at(-3, 10)) && await read([upper, landing]) === "glass bedrock");
+  const approachBefore = await metrics();
+  const lower = await reach("lowered-surface", upper, async () => {
+    await until(async () => (await here()).x > x - 3);
+    edit(`fill ${xyz(at(1, 9, -2))} ${xyz(at(4, 9, 2))} stone_slab[type=bottom]`);
+  });
+  check(oneBreak(lower) && await read([upper, landing]) === "air stone_slab" &&
+    (await metrics()).replans > approachBefore.replans,
+    "lowered collision surface invalidates the distant stand before a confirmed hit");
+
+  edit(`fill ${xyz(at(1, 10, -7))} ${xyz(at(1, 13, 7))} bedrock`,
+    `setblock ${xyz(goal)} glass`, `tp @a ${x+0.5} ${y+10} ${z+0.5} -90 0`);
+  await until(async () => xyz(await here()) === xyz(at(0, 10)) && await read([goal, wall]) === "glass bedrock");
+  await call("protection", { action: "set_zone", name: "stand", min: goal, max: goal });
+  const denied = await reach("protected", goal);
+  await call("protection", { action: "remove_zone", name: "stand" });
+  check(denied.status === "blocked" && denied.receipt.operations.length === 0 &&
+    await read([goal, wall]) === "glass bedrock", "a protected target receives no input");
+
+  const remote = { x: 6720, y: 80, z: 6720 };
+  const remoteCell = async () => (await call("observe", { scope: "spatial", block_pos: remote })).spatial.cell;
+  edit("forceload add 6720 6720");
+  await until(async () => (await remoteCell()).status === "known");
+  edit("setblock 6720 80 6720 glass");
+  await until(async () => (await remoteCell()).block_id === "minecraft:glass");
+  edit("forceload remove 6720 6720");
+  await until(async () => (await remoteCell()).status === "unloaded");
+  const unloaded = await reach("unloaded", remote);
+  check(unloaded.status === "failed" && unloaded.receipt.operations.length === 0 &&
+    (await remoteCell()).status === "unloaded", "approach never loads a remote target");
+  edit("forceload add 6720 6720");
+  await until(async () => (await remoteCell()).status === "known");
+  check((await remoteCell()).block_id === "minecraft:glass", "the unloaded target survives a reload");
+  edit("forceload remove 6720 6720");
+
+  const closed = await metrics();
+  const sealed = await reach("sealed", goal);
+  check(sealed.status === "blocked" && sealed.receipt.operations.length === 0 &&
+    await read([goal, wall]) === "glass bedrock" && (await metrics()).searches === closed.searches + 1,
+    "a sealed target leaves the wall and target intact after one exhausted search");
+
   const before = await metrics();
   const { finish } = await start("missing-floor");
   edit(`setblock ${xyz(floor)} air`);
