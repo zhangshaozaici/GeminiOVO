@@ -1,6 +1,5 @@
 package io.github.zhangshaozaici.geminiovo.quest;
 
-import net.minecraft.locale.Language;
 import net.minecraft.server.level.ServerPlayer;
 
 import java.lang.reflect.Method;
@@ -10,7 +9,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /** A single game-thread read. Never keep these objects across reads or expose them to the planner. */
@@ -100,32 +98,12 @@ record FtbView(Object file, Object team, ServerPlayer player, UUID viewer, Objec
         return (String) call(obj, "getCodeString");
     }
 
-    private static final Pattern KEY = Pattern.compile("\\{([\\w.-]+)}");
-    private static final Pattern UNSAFE_TEXT = Pattern.compile("(?i)[{}]|(?<![0-9a-f])[0-9a-f]{16}(?![0-9a-f])|(?:quest|ftbquests):");
-    private static final Pattern FORMAT = Pattern.compile("(?i)[&§][0-9a-fk-or]");
-
-    record Title(String value, String status) {}
-
-    static Title readTitle(Object obj) throws ReflectiveOperationException {
-        // FTB's getTitle parser may call client I18n or resolve links to undisclosed quest objects.
-        String raw = ((String) call(obj, "getRawTitle")).strip();
-        var key = KEY.matcher(raw);
-        String status = "";
-        if (key.matches()) {
-            Language language = Language.getInstance();
-            if (!language.has(key.group(1))) status = "untranslated";
-            raw = language.getOrDefault(key.group(1));
-        }
-        if (UNSAFE_TEXT.matcher(raw).find()) return new Title("", "unknown");
-        String text = FORMAT.matcher(raw).replaceAll("").strip();
-        if (text.isEmpty()) return new Title("", "unknown");
-        if (text.codePointCount(0, text.length()) > 160)
-            return new Title(text.substring(0, text.offsetByCodePoints(0, 160)), "truncated");
-        return new Title(text, status);
+    static QuestText readTitle(Object obj) throws ReflectiveOperationException {
+        return QuestText.line((String) call(obj, "getRawTitle"), 160);
     }
 
     static String title(Object obj) throws ReflectiveOperationException {
-        return readTitle(obj).value();
+        return readTitle(obj).text();
     }
 
     // Cache only API methods. Names are constants supplied by the adapter, never from the request.

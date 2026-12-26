@@ -99,6 +99,7 @@ public final class QuestBook {
             var view = source.open(player);
             if (view == null) return unavailable("not_ready");
             long access = accessVersion(view);
+            if (nodes(args)) return new Read(QuestNodes.observe(view, args), access, Long.toString(access));
             var visible = new BitSet();
             var payload = chapters(view, Page.from(args), visible);
             return new Read(payload, access, access + ":" + Base64.getEncoder().encodeToString(visible.toByteArray()));
@@ -125,9 +126,7 @@ public final class QuestBook {
             Object chapter = visible.get(index++);
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("id", FtbView.id(chapter));
-            var title = FtbView.readTitle(chapter);
-            if (!title.value().isEmpty()) row.put("title", title.value());
-            if (!title.status().isEmpty()) row.put("title_status", title.status());
+            FtbView.readTitle(chapter).put(row, "title");
             int completed = 0, started = 0, remaining = 0;
             var quests = view.quests(chapter);
             if (quests.size() > MAX_NODES_PER_CHAPTER) {
@@ -157,7 +156,7 @@ public final class QuestBook {
         return out;
     }
 
-    private record Page(int offset, int limit) {
+    record Page(int offset, int limit) {
         static Page from(@Nullable JsonObject args) {
             return new Page(Math.max(0, integer(args, "offset", 0)), Math.max(1, Math.min(integer(args, "limit", 8), 16)));
         }
@@ -174,7 +173,17 @@ public final class QuestBook {
         }
     }
 
+    private static boolean nodes(@Nullable JsonObject args) {
+        if (args == null || !args.has("kind")) return false;
+        var kind = args.get("kind");
+        if (kind.isJsonPrimitive() && kind.getAsJsonPrimitive().isString()) {
+            if ("nodes".equals(kind.getAsString())) return true;
+            if ("chapters".equals(kind.getAsString())) return false;
+        }
+        throw new IllegalArgumentException("Expected chapters or nodes");
+    }
+
     public static String queryKey(@Nullable JsonObject args) {
-        return "chapters:" + Page.from(args);
+        return nodes(args) ? "nodes:" + QuestNodes.Query.from(args) : "chapters:" + Page.from(args);
     }
 }
