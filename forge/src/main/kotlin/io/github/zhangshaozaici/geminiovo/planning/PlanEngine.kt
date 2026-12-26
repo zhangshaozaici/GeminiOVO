@@ -1016,7 +1016,6 @@ object PlanEngine {
 
         // Resolve outgoing items against the available inventory before dispatch.
         var dispatchedStep = resolvedStep
-        var nextSteps = state.steps
         var dispatchDetail = "Dispatching ${resolvedStep.type} (${resolvedStep.id})"
         val isOutgoingInventoryStep = resolvedStep.type == "deliver_to_owner"
             || resolvedStep.type == "drop_item"
@@ -1066,27 +1065,9 @@ object PlanEngine {
             } else if (resolvedStep.type == "transfer_item") {
                 // The menu rechecks stock and destination capacity together for the whole authorized quantity.
                 if (deficit > 0) dispatchDetail = "Transferring up to $available/$requested (remaining=$deficit)"
-            } else if (available < requested || (resolvedStep.itemId.isNullOrBlank() && !resolvedStep.itemTag.isNullOrBlank())) {
-                val first = allocations[0]
-                dispatchedStep = copyStepWithResolvedRefs(
-                    resolvedStep, resolvedStep.targetPos, first.itemId, first.count,
-                    itemTag = null, fromStepRef = null
-                )
-                if (allocations.size > 1) {
-                    val continuations = allocations.drop(1).mapIndexed { idx, alloc ->
-                        copyStepWithResolvedRefs(
-                            resolvedStep, resolvedStep.targetPos, alloc.itemId, alloc.count,
-                            id = "${resolvedStep.id}#alloc${idx + 1}",
-                            itemTag = null, fromStepRef = null
-                        )
-                    }
-                    nextSteps = state.steps.take(state.stepIndex + 1) +
-                        continuations +
-                        state.steps.drop(state.stepIndex + 1)
-                }
-                if (deficit > 0) {
-                    dispatchDetail = "Dispatching ${resolvedStep.type} (${resolvedStep.id}) partial $available/$requested (deficit=$deficit)"
-                }
+            } else if (deficit > 0) {
+                // A drop resolves matching stacks together and settles against the original request.
+                dispatchDetail = "Dropping up to $available/$requested (remaining=$deficit)"
             }
         }
 
@@ -1100,7 +1081,7 @@ object PlanEngine {
             newTicksElapsed = nextTicks,
             newStepStarted = true,
             newStepStartTick = input.currentTick,
-            newSteps = nextSteps,
+            newSteps = state.steps,
             newDetail = dispatchDetail,
             rule = rule
         ).copy(

@@ -19,6 +19,25 @@ export async function verifySupply({ call, check, consoleCmd, probe, sleep, swit
   assert.equal(decision.job.supply.remaining, 3);
   check(true, "no items appeared, the counted pickup stops before the next action");
 
+  for (const [name, material, extra] of [
+    ["loose", { item_id }, "coal"], ["tagged", { item_tag: "minecraft:coals" }, "charcoal"]
+  ]) {
+    consoleCmd("item replace entity @a hotbar.1 with minecraft:coal");
+    consoleCmd("item replace entity @a hotbar.2 with minecraft:" + extra);
+    const drop = await act("drop-" + name, { id: "drop", type: "drop_item", ...material, count: 5, allow_partial: true });
+    assert.equal(drop.status, "completed", drop.detail);
+    const brief = await call("plan_query", { job_id: drop.job_id, detail: "brief", compact: true });
+    assert.equal(brief.deficit_count, 3);
+    assert.equal(brief.next_action, "inspect_receipt");
+    assert.equal(drop.receipt.operations.length, 1);
+    assert.equal(drop.receipt.operations[0].requested_count, 5);
+    assert.equal(drop.receipt.deficit_count, 3);
+    assert.equal(drop.receipt.dropped_count, 2);
+    assert.equal((await probe()).bag, 0);
+    consoleCmd("kill @e[type=item]");
+    check(true, name + " partial drop reports one order, two thrown and three missing");
+  }
+
   const pos = { x: 0, y: -60, z: 2 };
   const take = { id: "move", type: "transfer_item", pos, item_id, direction: "take", count: 80 };
   function chest(slots) {
