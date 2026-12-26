@@ -23,7 +23,7 @@ import java.util.function.UnaryOperator;
 public final class ActionRegistry {
 
     public static final int MAX_NESTING_DEPTH = 6;
-    public static final String DEFINITION_VERSION = "1.2.0";
+    public static final String DEFINITION_VERSION = "1.3.0";
 
     private record ActionMetadata(
         List<String> requiredParams,
@@ -197,7 +197,8 @@ public final class ActionRegistry {
             "deliver_to_owner", "inventory", false, true, false, true, false, false,
             ActionRegistry::validateItemAndCount,
             s -> s.count() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), 1, s.hand(), s.clickType()) : s,
-            "Move near the bound owner and toss items with pickup attribution."
+            "Toss near the bound owner. Only delivery.received counts as delivered. Wait up to max_wait_ticks. "
+                + "Set allow_partial=false to require the full stock before throwing."
         ));
         register(m, new ActionSpec(
             "say", "communication", false, false, false, false, false, false,
@@ -373,11 +374,15 @@ public final class ActionRegistry {
             Map.of("id", "c1", "type", "close_container")));
         md.put("transfer_item", new ActionMetadata(List.of("item_id|item_tag"),
             List.of("pos", "direction", "count", "allow_partial", "shortage_policy", "expected_menu_gen", "confirm_ambiguous", "from_step_ref"),
-            Map.of("direction", "take", "count", 1), List.of(),
+            Map.of("direction", "take", "count", 1, "allow_partial", true), List.of(),
             Map.of("id", "t1", "type", "transfer_item", "direction", "take", "item_id", "minecraft:oak_log", "count", 4)));
-        md.put("drop_item", new ActionMetadata(List.of("item_id|item_tag"), Map.of("count", 1), List.of(),
+        md.put("drop_item", new ActionMetadata(List.of("item_id|item_tag"),
+            List.of("count", "allow_partial", "shortage_policy", "from_step_ref"),
+            Map.of("count", 1, "allow_partial", true), List.of(),
             Map.of("id", "d1", "type", "drop_item", "item_id", "minecraft:cobblestone", "count", 1)));
-        md.put("deliver_to_owner", new ActionMetadata(List.of("item_id|item_tag"), List.of("allow_clear", "allow_place"), Map.of("count", 1), List.of(),
+        md.put("deliver_to_owner", new ActionMetadata(List.of("item_id|item_tag"),
+            List.of("count", "allow_partial", "shortage_policy", "max_wait_ticks", "allow_clear", "allow_place", "from_step_ref", "dimension_id"),
+            Map.of("count", 1, "allow_partial", true, "max_wait_ticks", 160), List.of(),
             Map.of("id", "dl1", "type", "deliver_to_owner", "item_id", "minecraft:oak_log", "count", 1)));
         md.put("say", new ActionMetadata(List.of("text"), List.of("reply_to"),
             Map.of(), List.of(), Map.of("id", "s1", "type", "say", "text", "done")));
@@ -415,7 +420,7 @@ public final class ActionRegistry {
                 "face", "up", "require_space", true)));
         md.put("use_block", new ActionMetadata(List.of("pos"),
             List.of("face", "aim", "hand", "item_id", "empty_hand", "sneak", "auto_approach", "auto_equip", "allow_clear", "allow_place", "use_ticks", "end_mode"),
-            Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false),
+            Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false, "end_mode", "release"),
             List.of(), Map.of("id", "ub1", "type", "use_block", "pos", pos, "face", "north", "hand", "main_hand")));
         md.put("select_hotbar", new ActionMetadata(List.of("hotbar_slot"), Map.of(), List.of(),
             Map.of("id", "sh1", "type", "select_hotbar", "hotbar_slot", 0)));
@@ -426,8 +431,10 @@ public final class ActionRegistry {
         md.put("craft", new ActionMetadata(List.of("recipe_id|item_id|item_tag"), List.of("count", "auto_approach", "allow_clear", "allow_place"),
             Map.of("count", 1, "auto_approach", true), List.of(),
             Map.of("id", "cr1", "type", "craft", "item_id", "minecraft:oak_planks", "count", 4)));
-        md.put("smelt", new ActionMetadata(List.of("recipe_id|item_id|item_tag"), List.of("count", "auto_approach", "allow_clear", "allow_place"),
-            Map.of("count", 1, "auto_approach", true), List.of(),
+        md.put("smelt", new ActionMetadata(List.of("recipe_id|item_id|item_tag"),
+            List.of("count", "fuel_item_id", "max_wait_ticks", "allow_partial", "shortage_policy", "expected_menu_gen",
+                "auto_approach", "allow_clear", "allow_place"),
+            Map.of("count", 1, "auto_approach", true, "allow_partial", true), List.of(),
             Map.of("id", "sm1", "type", "smelt", "item_id", "minecraft:iron_ingot", "count", 1)));
         md.put("eat", new ActionMetadata(List.of(), Map.of("hand", "main_hand"), List.of(),
             Map.of("id", "ea1", "type", "eat", "hand", "main_hand")));
@@ -519,24 +526,33 @@ public final class ActionRegistry {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("type", spec.type());
             item.put("category", spec.category());
+            if (summary && !spec.type().equals(normalized)) {
+                entries.add(item);
+                continue;
+            }
+            item.put("required_params", meta.requiredParams());
+            item.put("optional_params", meta.optionalParams());
+            var defaults = new LinkedHashMap<>(meta.defaults());
+            if (TRAVERSAL_ACTIONS.contains(spec.type())) {
+                defaults.put("allow_clear", false);
+                defaults.put("allow_place", false);
+            }
+            item.put("defaults", defaults);
+            item.put("requires_break_budget", spec.requiresBreakBudget());
+            item.put("requires_place_budget", spec.requiresPlaceBudget());
             if (summary) {
                 entries.add(item);
                 continue;
             }
             item.put("description", spec.toolDescription());
-            item.put("required_params", meta == null ? List.of() : meta.requiredParams());
-            item.put("optional_params", meta == null ? List.of() : meta.optionalParams());
-            item.put("defaults", meta == null ? Map.of() : meta.defaults());
-            item.put("mutual_exclusions", meta == null ? List.of() : meta.mutualExclusions());
+            item.put("mutual_exclusions", meta.mutualExclusions());
             item.put("mutates_container", spec.mutatesContainer());
             item.put("mutates_inventory", spec.mutatesInventory());
             item.put("mutates_world", spec.mutatesWorld());
             item.put("mutates_entity", spec.mutatesEntity());
             item.put("unsafe_to_preempt", spec.unsafeToPreempt());
-            item.put("requires_break_budget", spec.requiresBreakBudget());
-            item.put("requires_place_budget", spec.requiresPlaceBudget());
             item.put("skippable_on_fail", isSkippableOnFail(spec.type()));
-            item.put("example", meta == null ? Map.of("id", "s1", "type", spec.type()) : meta.example());
+            item.put("example", meta.example());
             entries.add(item);
         }
         Map<String, Object> out = new LinkedHashMap<>();

@@ -5,7 +5,7 @@ description: 用本机 GeminiOVO Forge MCP 主动陪玩，及时停手。
 
 # 连续陪玩
 
-用本机 gemini-ovo，`companion_join` 后查 `companion_status`。只认本机绑定主人指令。勿泄露凭据或配对链接、另开写入端。
+用本机 gemini-ovo，先查 `companion_status`，未加入才用 `companion_join`，再确认状态。只认本机绑定主人指令。勿泄露凭据或配对链接、另开写入端。
 
 - 先处理消息和实收。依意图和现场主动推进可核实目标，遵守范围、保护和预算。不可逆操作存疑就先做别的。
 - 空闲 `get_events(after=已读游标,wait_mode="initiative",wait_s=45,compact=true)`，首轮可省游标。看最新 idle_scene、brief_state 的主人距离、威胁、掉落、余槽和昼夜。自主提交带 scene_id，遇 STALE_SCENE 重选，没机会就续等。
@@ -14,7 +14,7 @@ description: 用本机 GeminiOVO Forge MCP 主动陪玩，及时停手。
 
 ## 提交与续等
 
-`plan_submit` 一次提交获准目标或步骤、预算和新 request_id，重试原请求不换号和参数。提交、续等、观察带 `compact=true,after=已读游标`，处理本次 events、resync_required 再推 cursor。按需沿用 watch_items（1–16 个完整 ID），读 brief_state.inventory_counts、free_slots，主背包含快捷栏不含副手。
+`plan_submit` 一次提交获准目标或步骤、预算和新 request_id。提交、观察带 `compact=true,after=已读游标`。处理本次 events、resync_required 后，续等时传 ack_cursor=本次 cursor，按 seq 去重。按需沿用 watch_items（1–16 个完整 ID），读 brief_state.inventory_counts、free_slots，主背包含快捷栏不含副手。
 
 ```json
 {"request_id":"feedback-1","goal":"三格竖直原木，缺则补","wait_s":10,"compact":true,"want_delta":true,"watch_items":["minecraft:oak_log"],"budget":{"max_steps":3,"max_ticks":180,"place_budget":3,"break_budget":0},"steps":[{"id":"row","for_each_pos":{"start":{"x":1,"y":64,"z":0},"stride":{"x":1,"y":0,"z":0},"count":3},"body_steps":[{"type":"place_block","item_id":"minecraft:oak_log","ensure":true,"expect_state":{"axis":"y"},"auto_equip":true,"face":"up"}]}]}
@@ -22,9 +22,9 @@ description: 用本机 GeminiOVO Forge MCP 主动陪玩，及时停手。
 
 `ensure=true` 按终态补缺。读 `brief_state.job` 任务号、修订、进度和阻碍。首格成功、次格占用看 block_goals.differences，第三格算 unattempted。看本步 step_input，recent_op 核对 step_id。not_issued 未发，in_progress 进行中，accepted 仅受理，confirmed 核实，unknown 未知勿重放。
 
-- 同任务摘要够用即接续或回复，勿空等、重复查询或全量观察。受阻先核目标或换位。`plan_modify(expected_rev,tail_steps,job_id)` 只改未开始部分。
-- 运行中、超时或 wait_interrupted 续等 `get_events(after=cursor,job_id=job.job_id,wait_mode="attention",wait_s=30,summary=true,brief_state=true,compact=true,watch_items=["minecraft:oak_log"],base_id=brief_state.snapshot_id)`。忙时保留游标，遵守 retry_after_ms。丢失任务号用 `plan_query(request_id=原号,detail="summary")`，核账或补截断用 full。
-- 任务和观察各存基线。首读 want_delta=true，后带 base_id，更新 snapshot_id。full 替换，基线匹配才沿用 unchanged 或按 delta 合并 patch、unset、deltas（含 job）。乱序、缺基线或重同步时用匹配全量，否则原范围去掉 base_id 重读，续等设 wait_s=0。
+- 同任务摘要够用即接续或回复。看 `job.requirements` 剩余需求、`job.supply.remaining` 差额和 `job.delivery.received` 实收。no_effect_count 表示无可见变化的操作数。未知或待结算勿重试。`plan_modify(expected_rev,tail_steps,job_id)` 只改未开始部分。
+- 运行中、超时或 wait_interrupted 用 `get_events(wait_s=30)` 续等原任务和关注物品。忙时保留游标，遵守 retry_after_ms。丢包用 `plan_query(request_id=原号,detail="brief",compact=true)`。按 job_id 查近期操作用 summary，核账用 full，核对 plan_rev 与 receipt_version，勿用迟到回包覆盖新进度。
+- 任务和观察各存基线。首读 want_delta=true，保存后续等传 ack_snapshot=brief_state.snapshot_id，或显式传 base_id。full 替换，基线匹配才沿用 unchanged 或按 delta 合并 patch、unset、deltas（含 job）。乱序、缺基线或重同步时原范围去掉 base_id 用 want_delta=true 重读，续等设 wait_s=0。
 
 ## 只查缺项
 
@@ -37,7 +37,9 @@ description: 用本机 GeminiOVO Forge MCP 主动陪玩，及时停手。
 | blocks | item_filter=方块ID,vertical_radius=3,limit=5，查属性用 full |
 | container | block_pos 或 block_positions 至多16点，fluids.tanks 不可读则未知 |
 | inventory / menu | item_filter=物品ID，看槽加 include_menu=true，外部窗口核对代次 |
-| catalog / actions / recipes | query=词或动作名，配方用 recipe_id |
+| actions | query=动作名，detail=summary 查参数、默认值和预算，full 看用法与示例 |
+| decision | 可选 job_id，查当前差额、阻碍和可选操作 |
+| catalog / recipes | query=关键词，配方用 recipe_id |
 
 ## 目标或步骤
 

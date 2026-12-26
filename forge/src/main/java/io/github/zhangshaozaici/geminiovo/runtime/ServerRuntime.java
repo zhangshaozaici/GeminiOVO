@@ -1160,13 +1160,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> budgetSchema = Map.of("type", "object", "properties", Map.of(
             "max_steps", integer, "max_ticks", integer, "max_loops", integer,
             "break_budget", integer, "place_budget", integer));
-        Map<String, Object> stepArraySchema = Map.of(
-            "type", "array",
-            "description", "Use pos={x,y,z} (place_block targets the replaceable cell). Block clicks accept face + aim:{u,v,tolerance?,yaw?,pitch?} (N/S=x,y E/W=z,y U/D=x,z, 0..1). place_block can require expect_state:{property:string}. harvest_blocks needs pos,radius,block_ids,max_blocks. Repeat positional actions with {id,for_each_pos,body_steps} instead of type. Body omits id and pos. Up to " + PositionBatch.MAX_EXPANDED_STEPS + " expanded steps.",
-            "items", Map.of("type", "object", "required", List.of("id"),
-                "oneOf", List.of(Map.of("required", List.of("type")), Map.of("required", List.of("for_each_pos", "body_steps"))),
-                "properties", stepProperties(stepTypes, integer))
-        );
         Map<String, Object> observeProps = new LinkedHashMap<>();
         var scopes = new ArrayList<>(List.of(
             "world", "inventory", "container", "recipes", "menu", "catalog", "memory", "spatial",
@@ -1226,11 +1219,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("after", Map.of("type","integer","minimum",0,"description",
             "Include intervening events and cursor with this read. No separate poll needed."));
         observeProps.put("compact", Map.of("type", "boolean", "description", "Return one JSON text copy only."));
-        return toolDefinitions(budgetSchema, stepArraySchema, integer, observeProps, quests);
+        return toolDefinitions(budgetSchema, stepTypes, integer, observeProps, quests);
     }
 
-    private static Map<String, Object> stepProperties(List<String> stepTypes, Map<String, Object> integer) {
-        Map<String, Object> props = new LinkedHashMap<>(Map.of(
+    private static Map<String, Object> stepArraySchema(List<String> stepTypes, Map<String, Object> integer, boolean submit) {
+        Map<String, Map<String, Object>> props = new LinkedHashMap<>(Map.of(
                 "for_each_pos", Map.of("description", "One of [{x,y,z},...], {start:{x,y,z},stride:{x,y,z},count:N}, "
                     + "or {origin:{x,y,z}, ...} with exactly one of offsets:[[dx,dy,dz],...] in given order, "
                     + "size:[nx,ny,nz] positive integers, layers:[[\"#.#\",\".##\"],...] equal rectangles (# act, . skip). "
@@ -1271,11 +1264,24 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         props.put("then_steps", props.get("body_steps"));
         props.put("else_steps", props.get("body_steps"));
         props.put("max_iterations", Map.of("type", "integer", "minimum", 1, "maximum", 50));
-        return props;
+        if (!submit) props.replaceAll((name, field) -> {
+            if (!field.containsKey("description")) return field;
+            var constraints = new LinkedHashMap<>(field);
+            constraints.remove("description");
+            return constraints;
+        });
+        String usage = submit
+            ? "Use {id,type,...} or {id,for_each_pos,body_steps}. Body omits id and pos. Up to "
+                + PositionBatch.MAX_EXPANDED_STEPS + " expanded steps. See observe(scope=actions,query=type)."
+            : "Same step fields as plan_submit. Use explicit positions for batches.";
+        return Map.of("type", "array", "description", usage,
+            "items", Map.of("type", "object", "required", List.of("id"),
+                "oneOf", List.of(Map.of("required", List.of("type")), Map.of("required", List.of("for_each_pos", "body_steps"))),
+                "properties", props));
     }
 
     private static List<Map<String, Object>> toolDefinitions(Map<String, Object> budgetSchema,
-        Map<String, Object> stepArraySchema, Map<String, Object> integer, Map<String, Object> observeProps, boolean quests) {
+        List<String> stepTypes, Map<String, Object> integer, Map<String, Object> observeProps, boolean quests) {
         var watch = Map.of("type", "array", "minItems", 1, "maxItems", 16, "uniqueItems", true,
             "items", Map.of("type", "string"), "description",
             "Item IDs to count in main inventory (inventory_counts and free_slots).");
@@ -1287,7 +1293,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("request_id", Map.of("type", "string")), List.of()),
             toolDef("companion_status", "Read current companion survival state, binding, active jobs, Kotlin engine, and optional runtime metrics.",
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
-            toolDef("observe", "decision: active or last settled job, optional job_id, watch_items and include_menu. Expand via plan_query(job_id,detail=full). Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, exact block_pos also returns current cell and detection tick, radius box or item_filter before/after, source, job_id, limit <=64. Check stale, unreadable, truncated and history_incomplete (older entries expired).",
+            toolDef("observe", "actions lists types. Set query to one type with detail=summary for parameters, defaults and budgets, detail=full for usage and example. "
+                + "decision reads active or last settled job, optional job_id. Expand via plan_query. Start want_delta=true then base_id=last snapshot_id. full replaces, unchanged reuses, delta patches. "
+                + "blocks: item_filter or tag, full for state. container: block_pos. inventory: include_menu for slots. recipes: query or recipe_id. "
+                + "spatial: confirmed writes newest first, block_pos adds current cell and tick, filter by radius, item_filter, source or job_id. Check stale, unreadable, truncated and history_incomplete.",
                 observeProps, List.of("scope")),
             toolDef("plan_submit", "Batch authorized steps or for_each_pos with request_id and budgets. wait_s=15, after, compact=true and want_delta=true give one brief_state.job with job_id, status, step_input, delivery and reusable position_sets. Use observe(scope=decision) for fixed/upper requirements, inventory_gap, attempts and options. Never replay unknown effects or timeouts.",
                 Map.of(
@@ -1305,20 +1314,22 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                             "main_hand", Map.of("type", "string"), "position", Map.of("type", "object",
                                 "properties", Map.of("x", integer, "y", integer, "z", integer)),
                             "allow_craft", Map.of("type", "boolean"), "pickup_radius", Map.of("type", "integer", "minimum", 1, "maximum", 16))),
-                    "steps", stepArraySchema
+                    "steps", stepArraySchema(stepTypes, integer, true)
                 ), List.of("request_id"), quests),
-            toolDef("plan_query", "Query status, verified receipt, Kotlin decision trace, and metrics for a submitted plan. Full includes remaining_break_budget and remaining_place_budget. Use detail='summary' for compact progress and confirmed navigation edits.",
+            toolDef("plan_query", "Recover by request_id after a lost reply. Use job_id and detail=brief for progress, summary for recent operations, full (default) for evidence. "
+                + "Compare plan_rev and receipt_version before applying updates. Check supply.remaining and delivery.received separately.",
                 Map.of(
                     "job_id", Map.of("type", "string"),
                     "request_id", Map.of("type", "string"),
-                    "detail", Map.of("type", "string", "enum", List.of("summary", "full"))
+                    "detail", Map.of("type", "string", "enum", List.of("brief", "summary", "full")),
+                    "compact", Map.of("type", "boolean", "description", "Return one JSON text copy only.")
                 ), List.of()),
             toolDef("plan_modify", "Modify unstarted tail steps of a plan with optimistic revision check (expected_rev); preserves completed work.",
                 Map.of(
                     "job_id", Map.of("type", "string"),
                     "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed event cursor, as for plan_submit."),
                     "expected_rev", Map.of("type", "integer"),
-                    "tail_steps", stepArraySchema
+                    "tail_steps", stepArraySchema(stepTypes, integer, false)
                 ), List.of("job_id", "expected_rev", "tail_steps")),
             toolDef("stop", "Cancel current and queued work and release inputs. Fresh plans can start immediately.",
                 Map.of("reason", Map.of("type", "string")), List.of()),
@@ -2973,12 +2984,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         String detail = optString(args, "detail");
         if (detail != null && !detail.isBlank()) {
             String mode = detail.trim().toLowerCase(Locale.ROOT);
-            if ("summary".equals(mode)) {
-                long receiptVersion = receiptVersionTracker.versionFor(snap.jobId(), snap.receipt());
-                return buildPlanQuerySummary(snap, receiptVersion, visible);
+            if ("summary".equals(mode) || "brief".equals(mode)) {
+                var job = buildPlanQuerySummary(snap, snap.receiptVersion(), visible);
+                if ("brief".equals(mode)) {
+                    job.put("detail_mode", mode);
+                    job.values().removeIf(v -> v == null || v instanceof List<?> list && list.isEmpty());
+                    shortenConfirmedJob(job);
+                }
+                return job;
             }
             if (!"full".equals(mode)) {
-                return error("INVALID_PARAMS", "Invalid plan_query detail. Expected 'summary' or 'full'");
+                return error("INVALID_PARAMS", "Expected plan_query detail 'brief', 'summary' or 'full'");
             }
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -3062,10 +3078,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         JobReceiptView r = snap.receipt() == null ? JobReceiptView.empty() : snap.receipt();
         List<OperationReceiptView> ops = r.operations();
         int confirmed = 0;
+        int noEffect = 0;
+        OperationReceiptView lastNoEffect = null;
         List<OperationReceiptView> unresolved = new ArrayList<>();
         for (OperationReceiptView op : ops) {
             if (op.effects() == io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState.CONFIRMED) {
                 confirmed++;
+            } else if (op.effects() == io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState.NONE) {
+                noEffect++;
+                lastNoEffect = op;
             }
             if (op.effects() == io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState.UNKNOWN
                 || op.pendingUnknownCount() > 0) {
@@ -3121,12 +3142,24 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("captured_at_tick", snap.capturedAtTick());
         out.put("receipt_version", receiptVersion);
         out.put("progress", Map.of("confirmed", confirmed, "total", ops.size()));
+        out.put("effects", r.effects().wire());
+        if (lastNoEffect != null) {
+            out.put("no_effect_count", noEffect);
+            out.put("last_no_effect", Map.of("op_id", lastNoEffect.opId(), "step_id", lastNoEffect.stepId(),
+                "kind", lastNoEffect.kind()));
+        }
+        if (r.takenCount() > 0) out.put("taken_count", r.takenCount());
+        if (r.putCount() > 0) out.put("put_count", r.putCount());
+        if (r.droppedCount() > 0) out.put("dropped_count", r.droppedCount());
+        if (r.deficitCount() > 0) out.put("deficit_count", r.deficitCount());
         addTaskProgress(out, snap, visible.targets(), false);
         out.put("unresolved_count", unresolved.size());
         out.put("blocking_ops", blockingOps);
         out.put("more_blocking", unresolved.size() > MAX_SUMMARY_BLOCKING_OPS);
         out.put("recent_op", recentOp);
-        out.put("next_action", deriveSummaryNextAction(snap, !unresolved.isEmpty()));
+        out.put("next_action", deriveSummaryNextAction(snap, r.hasUnresolvedEffects() || !unresolved.isEmpty(),
+            noEffect > 0 || r.deficitCount() > 0 || r.deliveredCount() < snap.deliveryTarget()
+                || r.supply() != null && r.supply().remaining() > 0));
         return out;
     }
 
@@ -3165,6 +3198,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private static void addTaskProgress(Map<String, Object> out, ActionControl.JobQuerySnapshot snap, boolean readable, boolean full) {
         if (!readable) out.put("unreadable", true);
+        if (snap.decision() != null) {
+            if (snap.decision().historyTruncated()) out.put("history_truncated", true);
+            if (readable && snap.decision().requirements() != null)
+                out.put("requirements", snap.decision().requirements().fields());
+        }
         var balance = snap.balance();
         if (balance != null) {
             boolean editedRoute = balance.pathClear() > 0 || balance.pathScaffold() > 0;
@@ -3219,17 +3257,23 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 "target", supply.target(), "confirmed", supply.confirmed(), "remaining", supply.remaining(),
                 "state", supply.state()));
         }
-        if (snap.deliveryTarget() <= 0 || snap.receipt() == null) return;
+        if (snap.receipt() == null) return;
         int delivered = snap.receipt().deliveredCount();
+        if (snap.deliveryTarget() <= 0) {
+            // The ledger may settle before the plan records its target. A drop is not the order quantity.
+            if (delivered > 0 || snap.receipt().pendingUnknownCount() > 0)
+                out.put("delivery", Map.of("received", delivered, "pending", snap.receipt().pendingUnknownCount()));
+            return;
+        }
         out.put("delivery", Map.of("target", snap.deliveryTarget(), "received", delivered,
             "remaining", Math.max(0, snap.deliveryTarget() - delivered),
             "pending", snap.receipt().pendingUnknownCount()));
     }
 
-    private static String deriveSummaryNextAction(ActionControl.JobQuerySnapshot snap, boolean hasUnresolved) {
+    private static String deriveSummaryNextAction(ActionControl.JobQuerySnapshot snap, boolean hasUnresolved, boolean incomplete) {
         return switch (snap.status()) {
             case STOPPED -> "submit_new_plan";
-            case COMPLETED -> "report_result";
+            case COMPLETED -> hasUnresolved ? "wait_for_evidence" : incomplete ? "inspect_receipt" : "report_result";
             case FAILED, INVALIDATED -> hasUnresolved ? "wait_for_evidence" : "inspect_error";
             case BLOCKED -> "resolve_blocker";
             case QUEUED -> snap.nextAction() != null ? snap.nextAction() : "wait_for_turn";
@@ -3358,7 +3402,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             addTaskProgress(job, snap, false, false);
             return job;
         }
-        return buildPlanQuerySummary(snap, receiptVersionTracker.versionFor(snap.jobId(), snap.receipt()), visible);
+        return buildPlanQuerySummary(snap, snap.receiptVersion(), visible);
     }
 
     static boolean isValidSplitWaitContinuation(@Nullable JsonObject args) {
@@ -3567,9 +3611,23 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 if (key instanceof String name && value != null && !name.equals("ok") && !name.equals("detail_mode")
                     && !(value instanceof List<?> list && list.isEmpty())) fields.put(name, value);
             });
+            shortenConfirmedJob(fields);
             brief.put("job", fields);
         }
         return result;
+    }
+
+    /** Only elide routine evidence. Events, watched stock and the job/version needed for plan_query stay intact. */
+    private static void shortenConfirmedJob(Map<String, Object> job) {
+        if (!"completed".equals(job.get("status")) || !"confirmed".equals(job.get("effects"))
+            || !"report_result".equals(job.get("next_action")) || job.containsKey("unreadable")
+            || job.containsKey("history_truncated") || job.containsKey("delivery") || job.containsKey("supply")
+            || job.containsKey("requirements") || job.containsKey("harvest")
+            || job.get("step_input") instanceof Map<?, ?> input && !"confirmed".equals(input.get("state"))) return;
+        job.remove("detail");
+        job.remove("next_action");
+        job.remove("recent_op");
+        job.remove("more_blocking");
     }
 
     private static boolean hasAttentionEvent(EventCursor cursor, List<Map<String, Object>> events, String waitMode) {

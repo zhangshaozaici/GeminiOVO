@@ -227,7 +227,11 @@ export async function verifyReleaseServers(ctx) {
   }
   if (ctx.mode === "supply") {
     const { verifySupply } = await import("../owner/supply.mjs");
-    return run("plain", verifySupply);
+    const { verifyBriefFeedback } = await import("../owner/brief.mjs");
+    return run("plain", async flags => {
+      await verifySupply(flags);
+      await verifyBriefFeedback(flags);
+    });
   }
   if (ctx.mode === "slots") {
     const { verifySlots } = await import("../owner/slots.mjs");
