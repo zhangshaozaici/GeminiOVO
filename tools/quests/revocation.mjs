@@ -36,6 +36,16 @@ export async function verifyRevocation({ home, call, rpc, probe, check }) {
   const original = await readFile(file);
   await unlink(file);
   try {
+    await until(async () => {
+      try { await query(); return false; }
+      catch (error) {
+        assert.match(error.message, /^MCP tools\/call HTTP 404$/);
+        return true;
+      }
+    }, Boolean, "The old connection survived a binding change");
+    check(true, "revocation also retires the original MCP connection");
+    await rpc("initialize", { protocolVersion: "2025-11-25", capabilities: {}, read_only: true,
+      clientInfo: { name: "revocation-witness", version: "1" } });
     const settled = await until(query, r => r.status === "invalidated", "Local binding removal was ignored");
     check(settled.completed_steps === 0 && settled.receipt.operations.length === 0,
       "an external unbind retires the active direction without a status refresh or new input");
