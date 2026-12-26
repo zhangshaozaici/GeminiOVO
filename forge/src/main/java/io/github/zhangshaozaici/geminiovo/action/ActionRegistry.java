@@ -524,6 +524,7 @@ public final class ActionRegistry {
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("type", alias ? normalized : spec.type());
             if (alias) item.put("alias_for", canonical);
+            if ("use_block".equals(spec.type())) item.put("buttons", alias ? List.of("left") : BLOCK_BUTTONS);
             item.put("category", spec.category());
             if (summary && !spec.type().equals(canonical)) {
                 entries.add(item);
@@ -550,7 +551,8 @@ public final class ActionRegistry {
                 entries.add(item);
                 continue;
             }
-            item.put("description", spec.toolDescription());
+            item.put("description", alias ? "Alias for use_block button=left. Tap once with the main hand. "
+                + "Instant mining requires break_budget." : spec.toolDescription());
             item.put("mutual_exclusions", meta.mutualExclusions());
             item.put("mutates_container", spec.mutatesContainer());
             item.put("mutates_inventory", spec.mutatesInventory());

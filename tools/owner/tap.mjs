@@ -10,7 +10,10 @@ async function act(call, request_id, step = tap, break_budget = 0) {
   return call("plan_query", { job_id: job.job_id });
 }
 
-export async function verifyTap({ call, check, consoleCmd, probe, sleep }) {
+export async function verifyTap({ call, check, consoleCmd, probe, sleep, rpc }) {
+  const button = { ...tap, type: "use_block", button: "left" };
+  const index = await call("observe", { scope: "actions" });
+  assert.deepEqual(index.actions.actions.find(a => a.type === button.type).buttons, ["right", "left"]);
   const description = await call("observe", { scope: "actions", query: tap.type });
   assert.ok(description.actions.actions.some(a => a.type === tap.type && a.example?.type === tap.type));
   consoleCmd("tp @a 0.5 -60 0.5");
@@ -25,6 +28,20 @@ export async function verifyTap({ call, check, consoleCmd, probe, sleep }) {
   assert.equal(lit.remaining_break_budget, 0);
   assert.deepEqual(lit.receipt.operations.map(o => [o.kind, o.effects]), [[tap.type, "confirmed"]]);
   check(true, "one native left press and release lights the ore without mining it");
+  assert.equal((await act(call, "light", button)).job_id, lit.job_id);
+  const conflict = await rpc("tools/call", { name: "plan_submit", arguments: {
+    request_id: "light", steps: [{ ...button, button: "right" }], budget: { break_budget: 0, place_budget: 0 }
+  } });
+  assert.equal((conflict.structuredContent ?? JSON.parse(conflict.content[0].text)).error_code, "REQUEST_CONFLICT");
+  assert.equal((await probe("tap")).actions, "");
+  consoleCmd("setblock 0 -60 2 minecraft:redstone_ore[lit=false]");
+  assert.match((await probe("tap")).state, /lit=false/);
+  const { id, pos: target, ...body } = button;
+  const row = await act(call, "tap-row", { id, for_each_pos: [target], body_steps: [body] });
+  assert.equal(row.status, "completed", row.detail);
+  assert.deepEqual(await probe("tap"), after);
+  assert.deepEqual(row.receipt.operations.map(o => [o.kind, o.effects]), [[tap.type, "confirmed"]]);
+  check(true, "button=left works in a batch, deduplicates the alias and conflicts with right");
   consoleCmd("setblock 0 -60 2 minecraft:dirt");
   const dirt = await probe("tap");
   const ordinary = await act(call, "ordinary");
@@ -54,6 +71,9 @@ export async function verifyTap({ call, check, consoleCmd, probe, sleep }) {
   assert.deepEqual(await probe("tap"), slime);
   await call("protection", { action: "remove_zone", name: "tap" });
   check(true, "budget and protection denials precede even the first native press");
+  const restricted = await act(call, "button-budget", button);
+  assert.match(restricted.detail, /break_budget/);
+  assert.deepEqual(await probe("tap"), slime);
 
   const instant = await act(call, "instant", tap, 2);
   assert.equal(instant.status, "completed", instant.detail);

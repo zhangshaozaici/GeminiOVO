@@ -1238,9 +1238,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 "block_ids", Map.of("type", "array", "items", Map.of("type", "string")),
                 "max_blocks", Map.of("type", "integer", "minimum", 1, "maximum", HarvestLoopPlanner.MAX_BLOCKS_LIMIT),
                 "use_ticks", Map.of("type", "integer", "minimum", 0, "description",
-                    "use_item or native use_block duration (block tap defaults to 1 tick). Other block clicks repeat every 4 ticks after verified changes."),
+                    "use_item or right-click use_block duration. Repeats every 4 ticks only after verified changes."),
                 "on_fail", Map.of("type", "string", "enum", ActionRegistry.VALID_ON_FAIL)
             ));
+        props.put("button", Map.of("oneOf", List.of(integer, Map.of("type", "string", "enum", ActionRegistry.BLOCK_BUTTONS)),
+            "description", "use_block defaults to right. left taps once with main hand and needs break_budget for instant mining. menu_click uses an integer."));
         props.put("allow_clear", Map.of("type", "boolean", "description",
             "Allow route clearing within break_budget on movement or auto-approach. Default false."));
         props.put("allow_place", Map.of("type", "boolean", "description",
@@ -1252,7 +1254,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         props.put("end_mode", Map.of("type", "string", "enum", List.of("release", "cancel", "hold"),
             "description", "Native use ends by release (default) or cancel. Only use_item can hold across steps."));
         props.put("empty_hand", Map.of("type", "boolean", "description",
-            "use_block or left_click_block. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
+            "use_block. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
         if (stepTypes.contains("accept_team_invite")) {
             props.put("invitation_id", Map.of("type", "string", "description",
                 "accept_team_invite only. Use observe(scope=teams) for the current invitation to the bound owner's party."));
