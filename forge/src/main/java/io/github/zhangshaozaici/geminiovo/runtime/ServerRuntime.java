@@ -642,8 +642,16 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             && !player.isUsingItem() && !player.isSleeping() && !player.isPassenger();
     }
 
+    private void refreshQuestBinding() {
+        UUID previous = ownerRegistry.getOwnerUuid();
+        ownerRegistry.reload();
+        if (!Objects.equals(previous, ownerRegistry.getOwnerUuid())) idleScene.invalidate();
+    }
+
     private void publishIdleScene() {
         var player = companionLifecycle.getCompanion();
+        if (questDirections != null && player != null && actionControl.getActiveJobId() == null
+            && (ownerRegistry.isBound() || serverTickCount % 20 == 0)) refreshQuestBinding();
         if (!canChooseGoal(player)) return;
         var facts = IdleScene.inspect(player, findBoundOwner(), actionControl.inventorySnapshot(player));
         var options = questDirections == null ? null : idleScene.options(questDirections, player, questScope(player), facts);
@@ -667,6 +675,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             if (!(events.get(index) instanceof Map<?, ?> event) || !"idle_scene".equals(event.get("type"))
                 || !(event.get("scene_id") instanceof String scene)) continue;
             var quests = runOnServerThread(() -> {
+                refreshQuestBinding();
                 var player = companionLifecycle.getCompanion();
                 var offer = idleScene.offer(scene);
                 return offer == null || !canChooseGoal(player) ? Map.of()

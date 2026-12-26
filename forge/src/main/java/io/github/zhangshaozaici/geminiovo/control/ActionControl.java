@@ -1818,8 +1818,12 @@ public final class ActionControl {
         publishSettlement(entry);
     }
 
-    private static boolean directionCurrent(JobEntry entry) {
-        if (entry.directionCurrent == null || entry.directionCurrent.getAsBoolean()) return true;
+    private boolean directionCurrent(JobEntry entry) {
+        if (entry.directionCurrent == null) return true;
+        // Re-read the local authority before the scoped callback, including rescue and
+        // resumption. Ordinary jobs have no direction and never perform this extra I/O.
+        ownerRegistry.reload();
+        if (entry.directionCurrent.getAsBoolean()) return true;
         // Once a check fails, restoring permissions or resuming a suspended step needs a fresh choice.
         entry.directionCurrent = () -> false;
         return false;
