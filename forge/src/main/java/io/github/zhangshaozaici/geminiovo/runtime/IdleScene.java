@@ -50,7 +50,17 @@ final class IdleScene {
     // Retire the proposal but remember the facts. An unsuccessful attempt should not
     // wake the controller again every time it starts another idle poll.
     void consume() {
+        consume(null);
+    }
+
+    void consume(@Nullable QuestDirections.Selection selection) {
         id = null;
+        if (offer != null) offer = offer.continuing(selection);
+    }
+
+    @Nullable QuestDirections.Offer options(QuestDirections directions, ServerPlayer player, QuestDirections.Scope scope,
+                                            Facts facts) {
+        return directions.offer(player, scope, offer, facts.equals(previous));
     }
 
     @Nullable Map<String, Object> change(Facts facts, UUID owner, long generation, long tick) {

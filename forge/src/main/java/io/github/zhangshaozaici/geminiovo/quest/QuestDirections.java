@@ -24,7 +24,12 @@ public final class QuestDirections {
         }
     }
 
-    public record Offer(Scope scope, long accessVersion, List<Map<String, Object>> candidates) {
+    public record Offer(Scope scope, long accessVersion, List<Map<String, Object>> candidates,
+                        @Nullable String direction) {
+        public Offer continuing(@Nullable Selection selection) {
+            return new Offer(scope, accessVersion, candidates, selection == null ? null : selection.questId());
+        }
+
         @Nullable public Selection select(String questId) {
             for (var row : candidates) {
                 if (questId.equals(row.get("quest_id"))) return new Selection(scope, accessVersion, requirements(row));
@@ -51,12 +56,23 @@ public final class QuestDirections {
         }
     }
 
-    @Nullable public Offer offer(ServerPlayer player, Scope scope) {
+    @Nullable public Offer offer(ServerPlayer player, Scope scope, @Nullable Offer previous, boolean sameScene) {
         try {
             var view = book.open(player);
             if (view == null) return null;
             long access = book.accessVersion(view);
             var options = new LinkedHashMap<String, Map<String, Object>>();
+            String direction = null;
+            if (previous != null && scope.equals(previous.scope) && previous.accessVersion == access
+                && previous.direction != null) {
+                var target = QuestNodes.candidate(view, previous.direction);
+                if (!target.isEmpty()) {
+                    // While waiting after a fruitless attempt, recheck only this target.
+                    if (sameScene && previous.candidates.contains(target)) return previous;
+                    direction = previous.direction;
+                    options.put(direction, target);
+                }
+            }
             for (long id : QuestRewards.pinnedIds(view)) {
                 var choice = QuestNodes.candidate(view, "%016X".formatted(id));
                 if (!choice.isEmpty()) {
@@ -68,7 +84,7 @@ public final class QuestDirections {
                 options.putIfAbsent((String) choice.get("quest_id"), choice);
                 if (options.size() == LIMIT) break;
             }
-            return options.isEmpty() ? null : new Offer(scope, access, List.copyOf(options.values()));
+            return options.isEmpty() ? null : new Offer(scope, access, List.copyOf(options.values()), direction);
         } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailable) {
             return null;
         }
@@ -83,7 +99,8 @@ public final class QuestDirections {
             for (var row : offer.candidates) {
                 if (!row.equals(QuestNodes.candidate(view, (String) row.get("quest_id")))) return Map.of();
             }
-            return Map.of("candidates", offer.candidates);
+            return offer.direction == null ? Map.of("candidates", offer.candidates)
+                : Map.of("candidates", offer.candidates, "direction", offer.direction);
         } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailable) {
             return Map.of();
         }
