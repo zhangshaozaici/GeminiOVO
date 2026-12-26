@@ -1704,7 +1704,7 @@ object PlanEngine {
         // Use identity rather than the size of the bounded journal or the issue tick.
         val lastChange = r.operations.lastOrNull {
             it.effects == EffectsState.CONFIRMED && it.pendingUnknownCount == 0 &&
-                (it.kind == "use_block" || it.kind == "break_block" || it.kind == "place_block")
+                (it.kind == "use_block" || it.kind == "left_click_block" || it.kind == "break_block" || it.kind == "place_block")
         }?.opId.orEmpty()
         return "world=$lastChange|t=${r.takenCount}|p=${r.putCount}|dr=${r.droppedCount}|dl=${r.deliveredCount}" +
             "|cd=${input.confirmedDeliveredForJob}|inv=$inv|unres=$unres|out=$outs"

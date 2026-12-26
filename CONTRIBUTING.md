@@ -25,6 +25,12 @@ This check covers invalid and valid pairing, initialization, tool discovery, joi
 
 Run `node tools/verify-forge.mjs diagnostics` separately to check the existing read-only recorder protocol. A connected recorder enables in-memory timing until its session ends or expires. An ordinary controller or generic read-only session does not enable it. Profiling suites use `-Dgeminiovo.diagnostics=true` on the isolated JVM to collect timings from startup. This switch is unnecessary for play. Model usage, fees, recording and replay stay in external tools. Without an authorized usage export, report host usage as unmeasured.
 
+## Check a single left click
+
+Use `observe(scope="actions", query="left_click_block")` for the step example. This main-hand input supports `face` and local `aim` coordinates. Specify `item_id` for a held item or `empty_hand=true` to put it away first. A tap releases immediately. For sustained mining use `break_block`. An ordinary tap can be accepted with no verified change. An instant break requires an available `break_budget` unit and modification permission before the press.
+
+With the release JAR built, set `GEMINI_OVO_VERIFY_SERVER` to a Forge 1.20.1-47.4.10 installation containing `libraries/` and `mods/functionalstorage-1.20.1-1.2.13.jar` plus `mods/titanium-1.20.1-3.8.34.jar`. After accepting the EULA for this run, set `GEMINI_OVO_ACCEPT_EULA=true` and run `node tools/verify-forge.mjs tap`. The two disposable servers use the same JAR. An independent witness checks native events, block state, the two storage slots and the companion's actual inventory.
+
 ## Check pickup, transfer and delivery
 
 With the release JAR built and the EULA accepted for this run, point `GEMINI_OVO_VERIFY_SERVER` at a clean Forge 1.20.1-47.4.10 installation with `libraries/`. Run `node tools/verify-forge.mjs supply`. This uses a temporary world, synthetic players and a server-side witness. The witness checks both inventories, the cursor and actual pickups independently of the job.

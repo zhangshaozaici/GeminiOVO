@@ -50,7 +50,8 @@ export async function verifyReleaseServers(ctx) {
   const env = quests ? "GEMINI_OVO_QUEST_SERVER" : "GEMINI_OVO_VERIFY_SERVER";
   const source = path.resolve(process.env[env]);
   const held = ctx.mode === "held";
-  const required = quests ? dependencies : ctx.mode === "slots" ? ["ironfurnaces-1.20.1-4.1.8.jar"] : held ?
+  const required = quests ? dependencies : ctx.mode === "tap" ?
+    ["functionalstorage-1.20.1-1.2.13.jar", "titanium-1.20.1-3.8.34.jar"] : ctx.mode === "slots" ? ["ironfurnaces-1.20.1-4.1.8.jar"] : held ?
     ["Cucumber-1.20.1-7.0.16.jar", "MysticalAgriculture-1.20.1-7.0.23.jar"] : [];
   const witness = ctx.mode === "supply" ? "Probe107" : teams ? "Probe112" : quests ? "Probe88" : ctx.mode === "slots" ? "Probe106" : "Probe103";
   const prefix = witness.toUpperCase() + "=";
@@ -231,6 +232,11 @@ export async function verifyReleaseServers(ctx) {
   if (ctx.mode === "slots") {
     const { verifySlots } = await import("../owner/slots.mjs");
     return run("modded", verifySlots);
+  }
+  if (ctx.mode === "tap") {
+    const { verifyTap, verifyTapAreas } = await import("../owner/tap.mjs");
+    await run("plain", verifyTap);
+    return run("modded", verifyTapAreas);
   }
   if (held) {
     const { verifyHeld, verifyModded } = await import("../owner/held.mjs");

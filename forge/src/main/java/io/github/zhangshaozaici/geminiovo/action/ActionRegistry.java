@@ -52,15 +52,15 @@ public final class ActionRegistry {
     private static final Set<String> VALID_HARVEST_ORDERS = Set.of("nearest", "bottom_up", "top_down");
     public static final List<String> VALID_ON_FAIL = List.of("fail", "skip");
     private static final Set<String> AUTO_APPROACH_ACTIONS = Set.of(
-        "break_block", "place_block", "use_block", "harvest_blocks",
+        "break_block", "left_click_block", "place_block", "use_block", "harvest_blocks",
         "open_container", "craft", "smelt", "attack_entity", "use_entity", "sleep", "mount_entity"
     );
     private static final Set<String> TRAVERSAL_ACTIONS = Set.of(
         "move_to", "follow", "deliver_to_owner",
-        "break_block", "place_block", "use_block", "harvest_blocks",
+        "break_block", "left_click_block", "place_block", "use_block", "harvest_blocks",
         "open_container", "craft", "smelt", "attack_entity", "use_entity", "sleep", "mount_entity"
     );
-    private static final Set<String> SNEAK_ACTIONS = Set.of("move_to", "place_block", "use_block");
+    private static final Set<String> SNEAK_ACTIONS = Set.of("move_to", "place_block", "use_block", "left_click_block");
     private static final Set<String> VALID_EQUIP_SLOTS = Set.of(
         "mainhand", "offhand", "head", "chest", "legs", "feet", "auto"
     );
@@ -242,6 +242,12 @@ public final class ActionRegistry {
             "Break an unprotected block using break_budget. auto_equip=true chooses a usable tool, optionally of exact item_id. ensure=true skips existing air and rechecks at settlement. on_fail='skip' handles a miss before any write."
         ));
         register(m, new ActionSpec(
+            "left_click_block", "world", false, true, true, true, false, false,
+            ActionRegistry::validateBlockClick,
+            s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
+            "Left-click once and let go immediately. Main hand only. Optional item_id requires the held item, empty_hand=true clears it first. Optional face + aim uses local u,v (N/S=x,y E/W=z,y up/down=x,z). Instant mining requires break_budget. An accepted tap alone does not confirm a change. Use break_block to keep mining."
+        ));
+        register(m, new ActionSpec(
             "place_block", "world", false, true, true, true, false, true,
             ActionRegistry::validatePlaceBlock,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
@@ -249,7 +255,7 @@ public final class ActionRegistry {
         ));
         register(m, new ActionSpec(
             "use_block", "world", false, true, true, true, false, false,
-            ActionRegistry::validateUseBlock,
+            ActionRegistry::validateBlockClick,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
             "Right-click pos. use_ticks holds native use until release (default) or cancel, otherwise repeats each 4 ticks after verified changes. item_id requires that held item. For one main-hand click, auto_equip=true selects a usable tool of that exact ID and allows one distinct spare only after verified rejection. empty_hand=true instead keeps the main hand empty via a free slot, even after pickups. Stop on target/menu changes or unexpected hand changes. Optional face plus aim uses block-local u,v (N/S=x,y E/W=z,y up/down=x,z), tolerance defaults to 1/16. View limits in degrees."
         ));
@@ -397,6 +403,11 @@ public final class ActionRegistry {
             List.of("face", "aim", "ensure", "item_id", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_clear", "allow_place"),
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
             List.of(), Map.of("id", "bb1", "type", "break_block", "pos", pos)));
+        md.put("left_click_block", new ActionMetadata(List.of("pos"),
+            List.of("face", "aim", "hand", "item_id", "empty_hand", "sneak", "auto_approach", "allow_clear", "allow_place"),
+            Map.of("hand", "main_hand", "auto_approach", true),
+            List.of(List.of("item_id", "empty_hand")), Map.of("id", "tap", "type", "left_click_block", "pos", pos,
+                "face", "north", "aim", Map.of("u", 0.5, "v", 0.75))));
         md.put("place_block", new ActionMetadata(List.of("pos"),
             List.of("face", "aim", "expect_state", "ensure", "require_space", "item_id", "hand", "sneak", "auto_approach", "auto_equip", "allow_clear", "allow_place"),
             Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false),
@@ -691,22 +702,26 @@ public final class ActionRegistry {
         return null;
     }
 
-    private static String validateUseBlock(PlanStepDto s) {
+    private static String validateBlockClick(PlanStepDto s) {
         if (s.targetPos() == null && !refAllowsOmittedPos(s)) {
-            return "use_block step '" + s.id() + "' requires pos";
+            return s.type() + " step '" + s.id() + "' requires pos";
         }
         if (s.face() != null && !VALID_FACES.contains(s.face().trim().toLowerCase(Locale.ROOT))) {
-            return "Invalid use_block face '" + s.face() + "'";
+            return "Invalid " + s.type() + " face '" + s.face() + "'";
         }
         if (s.hand() != null && !VALID_HANDS.contains(s.hand().trim().toLowerCase(Locale.ROOT))) {
-            return "Invalid use_block hand '" + s.hand() + "'";
+            return "Invalid " + s.type() + " hand '" + s.hand() + "'";
         }
         if (requiresEmptyHand(s) && ((s.hand() != null && !"main_hand".equalsIgnoreCase(s.hand().trim()))
             || s.itemId() != null || s.itemTag() != null)) {
-            return "use_block empty_hand=true requires main_hand without item_id or item_tag";
+            return s.type() + " empty_hand=true requires main_hand without item_id or item_tag";
         }
         if (s.itemTag() != null || (s.itemId() != null && !isExactResourceId(s.itemId()))) {
-            return "use_block requires an exact held item_id or empty_hand=true";
+            return s.type() + " requires an exact held item_id or empty_hand=true";
+        }
+        if ("left_click_block".equals(s.type()) && (s.useTicks() != null || s.rawExtras().containsKey("end_mode")
+            || (s.hand() != null && !"main_hand".equalsIgnoreCase(s.hand().trim())))) {
+            return "left_click_block is a single main-hand tap without use_ticks or end_mode";
         }
         if (Boolean.TRUE.equals(s.autoEquip()) && (s.itemId() == null || requiresEmptyHand(s)
             || (s.useTicks() != null && s.useTicks() != 0)
@@ -1019,8 +1034,9 @@ public final class ActionRegistry {
             return "require_space needs a boolean on place_block with face=up";
         }
         if (s.rawExtras().containsKey("empty_hand")
-            && (!"use_block".equals(type) || !(s.rawExtras().get("empty_hand") instanceof Boolean))) {
-            return "empty_hand must be a boolean on use_block step '" + s.id() + "'";
+            && (!"use_block".equals(type) && !"left_click_block".equals(type)
+                || !(s.rawExtras().get("empty_hand") instanceof Boolean))) {
+            return "empty_hand must be a boolean on a use_block or left_click_block step '" + s.id() + "'";
         }
         if (s.rawExtras().containsKey("sneak")) {
             Object rawSneak = s.rawExtras().get("sneak");

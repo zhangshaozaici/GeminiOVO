@@ -49,6 +49,7 @@ class PlanDemand private constructor(val fixed: Cost, val upper: Cost) {
                         }
                     }
                     "break_block" -> if (upper || !optional) breaks = add(breaks, 1, times)
+                    "left_click_block" -> if (upper) breaks = add(breaks, 1, times)
                     "harvest_blocks" -> if (upper) breaks = add(breaks, step.maxBlocks ?: 1, times)
                     "drop_item", "deliver_to_owner", "transfer_item" -> {
                         val id = step.itemId

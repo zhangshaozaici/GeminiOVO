@@ -1585,7 +1585,8 @@ public final class ActionControl {
                 return "Step " + step.id() + " outside current world bounds at " + target.key();
             }
             // A zone restricts direct modifications, not walking, looking, or ordinary container use.
-            boolean modifying = "place_block".equals(step.type()) || "break_block".equals(step.type());
+            boolean modifying = "place_block".equals(step.type()) || "break_block".equals(step.type())
+                || "left_click_block".equals(step.type());
             boolean interacting = modifying || "open_container".equals(step.type()) || "use_block".equals(step.type());
             if (modifying && accessPolicy.isBlockProtectedForModify(level, target)
                 || interacting && accessPolicy.checkContainerAccess(level, target) == AccessPolicy.ContainerAccess.PRIVATE_DENIED) {
@@ -2247,7 +2248,7 @@ public final class ActionControl {
                         if (entry.attempts.size() == 4) entry.attempts.removeFirst();
                         entry.attempts.addLast(Map.of("step_id", nextStep.id(), "type", nextStep.type()));
                         entry.blockInput = switch (nextStep.type()) {
-                            case "place_block", "break_block", "use_block" ->
+                            case "place_block", "break_block", "use_block", "left_click_block" ->
                                 new BlockInput(issue.getStepIndex(), nextStep, "not_issued", null, null);
                             default -> null;
                         };

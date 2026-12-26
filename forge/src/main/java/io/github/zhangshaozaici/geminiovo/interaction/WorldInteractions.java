@@ -39,7 +39,9 @@ import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.common.ForgeHooks;
 import net.minecraftforge.common.capabilities.ForgeCapabilities;
+import net.minecraftforge.eventbus.api.Event;
 import net.minecraftforge.fluids.FluidStack;
 import net.minecraftforge.fluids.capability.IFluidHandler;
 import net.minecraftforge.registries.ForgeRegistries;
@@ -1081,6 +1083,92 @@ public final class WorldInteractions {
         var actual = TargetReachPolicy.resolveLookHitLive(level, companion, kind, pos, null, face, MAX_INTERACT_REACH, fluid, null);
         if (!actual.reachable()) return new ActionResult(Status.FAILED, actual.failureReason(), null, null);
         return useBlockWithHit(level, companion, accessPolicy, pos, face, active, remainingPlaceBudget, actual);
+    }
+
+    /**
+     * A tap uses the Forge START hook and the native attack callback, without arming
+     * ServerPlayerGameMode's multi-tick destroy progress. STOP would finish mining or
+     * schedule a delayed break, so release the Forge input with ABORT instead.
+     */
+    public static ActionResult leftClickBlock(
+        ServerLevel level, CompanionPlayer player, AccessPolicy policy, BlockPosDto pos, Direction face,
+        @Nullable BlockAim aim, int breakBudget, BooleanSupplier current
+    ) {
+        BlockPos target = pos.toBlockPos();
+        if (!level.hasChunkAt(target) || policy.isBlockProtectedForModify(level, pos)
+            || policy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED
+            || !level.mayInteract(player, target)
+            || player.blockActionRestricted(level, target, player.gameMode.getGameModeForPlayer())) {
+            return new ActionResult(Status.PROTECTION_DENIED, "Left click denied at " + pos.key(), null, null);
+        }
+        BlockState before = level.getBlockState(target);
+        String id = blockIdOf(before);
+        boolean instant = player.gameMode.isCreative() || before.getDestroyProgress(player, level, target) >= 1.0F;
+        if (instant && breakBudget <= 0) {
+            return new ActionResult(Status.BUDGET_EXHAUSTED, "Instant break requires break_budget", id, null);
+        }
+        if (instant && wouldBreakRemoveOwnSupport(level, player, target)) {
+            return new ActionResult(Status.FAILED, "Instant break would remove companion footing", id, null);
+        }
+        BooleanSupplier onTarget = () -> level.hasChunkAt(target) && player.serverLevel() == level
+            && !player.isRemoved() && !player.isUsingItem() && player.containerMenu == player.inventoryMenu
+            && player.inventoryMenu.getCarried().isEmpty() && current.getAsBoolean()
+            && !policy.isBlockProtectedForModify(level, pos)
+            && policy.checkContainerAccess(level, pos) == AccessPolicy.ContainerAccess.ALLOWED
+            && level.mayInteract(player, target)
+            && !player.blockActionRestricted(level, target, player.gameMode.getGameModeForPlayer())
+            && player.canReach(target, 0.0D)
+            && TargetReachPolicy.resolveLookHitLive(level, player, TargetReachPolicy.ActionKind.BREAK,
+                pos, null, face, MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null, aim).reachable();
+        if (before.isAir() || !onTarget.getAsBoolean()) {
+            return new ActionResult(Status.ABORTED, "Left click lost its target or hand", id, null);
+        }
+        CompoundTag data = snapshotBlockEntityTag(level, target);
+        long inventory = snapshotInventoryFingerprint(player);
+        AbstractContainerMenu menu = player.containerMenu;
+        AABB dropArea = new AABB(target).inflate(0.6);
+        List<ItemEntity> drops = level.getEntitiesOfClass(ItemEntity.class, dropArea);
+        boolean accepted = false;
+        boolean destroyed = false;
+        player.swing(InteractionHand.MAIN_HAND, true);
+        try {
+            var start = ForgeHooks.onLeftClickBlock(player, target, face, ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK);
+            if (!start.isCanceled() && start.getResult() != Event.Result.DENY && start.getUseBlock() != Event.Result.DENY
+                && onTarget.getAsBoolean()) {
+                if (!player.gameMode.isCreative()) before.attack(level, target, player);
+                accepted = !instant;
+                // A Forge listener or attack can replace the block, hand or native permission.
+                // Never apply the original mining decision to the new situation.
+                if (instant && level.hasChunkAt(target)
+                    && (player.gameMode.isCreative() || before.getDestroyProgress(player, level, target) >= 1.0F)
+                    && onTarget.getAsBoolean() && !wouldBreakRemoveOwnSupport(level, player, target)) {
+                    destroyed = player.gameMode.destroyBlock(target);
+                }
+            }
+        } finally {
+            if (!destroyed) {
+                ForgeHooks.onLeftClickBlock(player, target, face, ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK);
+            }
+        }
+        player.inventoryMenu.broadcastChanges();
+        if (!level.hasChunkAt(target)) {
+            return new ActionResult(Status.UNKNOWN_EFFECT, "Chunk unloaded after left click", id, null);
+        }
+        BlockState after = level.getBlockState(target);
+        // A listener may consume the tap and cancel mining after changing a block entity or the player's inventory.
+        List<String> changes = new ArrayList<>();
+        if (!after.equals(before)) changes.add("block_changed");
+        if (!Objects.equals(data, snapshotBlockEntityTag(level, target))) changes.add("block_entity_changed");
+        if (inventory != snapshotInventoryFingerprint(player)) changes.add("inventory_changed");
+        if (menu != player.containerMenu) changes.add("opened_menu");
+        if (hasNewDrop(level, dropArea, drops)) changes.add("item_spawned");
+        if (!changes.isEmpty()) {
+            return new ActionResult(Status.COMPLETED_ACTION,
+                "Left click verified (" + String.join(",", changes) + ") at " + pos.key(), id, null, false,
+                after.equals(before) ? null : BlockChange.capture(AccessPolicy.dimensionIdOf(level), pos, before, after));
+        }
+        return new ActionResult(accepted ? Status.OK : Status.FAILED,
+            accepted ? "Left click released without a visible change" : "Left click interrupted or denied", id, null);
     }
 
     public static ActionResult useBlockWithHit(
