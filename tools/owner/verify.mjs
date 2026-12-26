@@ -150,6 +150,23 @@ export async function verifyOwner({ probe, call, rpc, check, consoleCmd, sleep, 
   // Only the synthetic binding in this disposable world changes. The player keeps the original UUID.
   const binding = path.join(home, "binding.json");
   const original = await readFile(binding);
+  consoleCmd("setblock 2 -60 2 air");
+  consoleCmd("give @a minecraft:bricks 1");
+  await probe("message");
+  const delayed = await call("plan_submit", { ...plan, after: await cursor(), request_id: "silent-change",
+    steps: [{ ...wait, ticks: 16 }, place(2)] });
+  await until(delayed, "waiting");
+  try {
+    await writeFile(binding, JSON.stringify({ owner_name: "TestHost", owner_uuid: randomUUID() }));
+    await sleep(2000); // No chat, observation, or controller call to refresh the binding.
+    assert.deepEqual(await probe(), { bricks: 1, tile1: "Block{minecraft:bricks}", tile2: "Block{minecraft:air}" });
+  } finally {
+    await writeFile(binding, original);
+  }
+  await sleep(150);
+  assert.equal((await query(delayed)).status, "invalidated");
+  check(!(await call("get_events", { after: 0 })).events.some(e => e.trusted_owner),
+    "a silent binding change stops ordinary writes and retires the former owner's instructions");
   const beforeRevocation = await cursor();
   try {
     await writeFile(binding, JSON.stringify({ owner_name: "TestHost", owner_uuid: randomUUID() }));

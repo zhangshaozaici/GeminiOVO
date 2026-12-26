@@ -274,6 +274,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.actionExecutor = new ActionExecutor(accessPolicy, operationJournal);
         this.idleDropPathFollower = actionExecutor.idleFollower();
         this.eventCursor = new EventCursor();
+        this.ownerRegistry.onIdentityChanged(() -> eventCursor.retireOwner(serverTickCount));
         this.actionControl = new ActionControl(
             ownerRegistry,
             accessPolicy,
@@ -509,7 +510,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             actionExecutor.reconcileClosedExternalMenu(companion);
         }
         ServerLevel compLevel = companionPresent ? companion.serverLevel() : overworld;
-        if (companionPresent) actionControl.invalidateChangedScope(worldId, compLevel, serverTickCount, companion);
+        if (companionPresent && actionControl.getActiveJobId() != null) {
+            refreshBinding();
+            actionControl.invalidateChangedScope(worldId, compLevel, serverTickCount, companion);
+        }
         long spatialStart = diagnostics.start();
         localFacts.activate(companionPresent && ownerRegistry.isBound() ? historyScope(AccessPolicy.dimensionIdOf(compLevel)) : null);
         localFacts.tick(serverTickCount, pos -> LocalBlockFacts.inspect(compLevel, accessPolicy, pos, null));
@@ -1067,7 +1071,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     // --- Accessors ---
     public HomePaths getHomePaths() { return homePaths; }
     public OwnerRegistry getOwnerRegistry() { return ownerRegistry; }
-    @Override public UUID boundOwner() { return ownerRegistry.getOwnerUuid(); }
+    @Override public UUID boundOwner() {
+        ownerRegistry.reload();
+        return ownerRegistry.getOwnerUuid();
+    }
     public AccessPolicy getAccessPolicy() { return accessPolicy; }
     public CompanionStore getCompanionStore() { return companionStore; }
     public PacketEvidenceBus getEvidenceBus() { return evidenceBus; }

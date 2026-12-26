@@ -1884,11 +1884,10 @@ public final class ActionControl {
 
     private boolean directionCurrent(JobEntry entry) {
         // Check the same decision at every dispatch, including repeated input, rescue and preemption.
+        if (entry.scope != null || entry.directionCurrent != null) ownerRegistry.reload();
+        if (entry.scope != null && !ownerRegistry.isBoundOwner(entry.scope.identity().owner())) return false;
         if (entry.ownerIntent != null && !entry.ownerIntent.getAsBoolean()) return false;
         if (entry.directionCurrent == null) return true;
-        // Re-read the local authority before the scoped callback, including rescue and
-        // resumption. Ordinary jobs have no direction and never perform this extra I/O.
-        ownerRegistry.reload();
         if (entry.directionCurrent.getAsBoolean()) return true;
         // Once a check fails, restoring permissions or resuming a suspended step needs a fresh choice.
         entry.directionCurrent = () -> false;
@@ -2244,6 +2243,7 @@ public final class ActionControl {
 
                 if (decision instanceof PlanDecision.IssueAction issue) {
                     if ((companion != null || driverMode) && !cancelling) {
+                        if (invalidateStaleDirection(entry, companion)) return;
                         PlanStepDto nextStep = issue.getStep();
                         if (entry.attempts.size() == 4) entry.attempts.removeFirst();
                         entry.attempts.addLast(Map.of("step_id", nextStep.id(), "type", nextStep.type()));
