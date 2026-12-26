@@ -651,8 +651,14 @@ public final class ActionExecutor {
         @Nullable HarvestLoopPlanner.HarvestSession harvest,
         @Nullable String dimension,
         @Nullable SuspendedSmelt smelt,
-        @Nullable BlockRepeat repeat
+        @Nullable BlockRepeat repeat,
+        @Nullable WorldActionHandler.ToolPress toolPress
     ) {
+        public SuspendedStep(PlanStepDto step, long dispatchedTick, @Nullable HarvestLoopPlanner.HarvestSession harvest,
+                             @Nullable String dimension, @Nullable SuspendedSmelt smelt, @Nullable BlockRepeat repeat) {
+            this(step, dispatchedTick, harvest, dimension, smelt, repeat, null);
+        }
+
         public SuspendedStep(PlanStepDto step, long dispatchedTick, @Nullable HarvestLoopPlanner.HarvestSession harvest,
                              @Nullable String dimension, @Nullable SuspendedSmelt smelt) {
             this(step, dispatchedTick, harvest, dimension, smelt, null);
@@ -717,7 +723,7 @@ public final class ActionExecutor {
                 : null;
             SuspendedStep base = worldHandler.suspend(stepState);
             String dim = smelt != null ? openContainerDimension : base.dimension();
-            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt, base.repeat());
+            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt, base.repeat(), base.toolPress());
         }
         clearStep(companion, true);
         if (companion == null || companion.containerMenu == null || companion.containerMenu.getCarried().isEmpty()) {

@@ -13,6 +13,10 @@ import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.ServerChatEvent;
 import net.minecraftforge.event.entity.EntityJoinLevelEvent;
 import net.minecraftforge.event.entity.living.LivingEntityUseItemEvent;
+import net.minecraftforge.event.entity.player.PlayerInteractEvent;
+import net.minecraftforge.event.TickEvent;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraft.world.entity.projectile.AbstractArrow;
 
@@ -25,8 +29,38 @@ public final class Probe103 {
     private static final UUID OWNER = UUID.fromString(System.getProperty("probe103.owner"));
 
     private static int starts, launches;
+    private static final List<String> presses = new java.util.ArrayList<>();
 
     public Probe103() {
+        MinecraftForge.EVENT_BUS.addListener((PlayerInteractEvent.LeftClickBlock event) -> {
+            if (event.getAction() != PlayerInteractEvent.LeftClickBlock.Action.START) return;
+            var tool = event.getItemStack();
+            var tag = tool.m_41783_();
+            if (tag == null || !tag.m_128461_("Sample").equals("switch")) return;
+            var replacement = tool.m_41777_();
+            replacement.m_41783_().m_128359_("Sample", "changed");
+            event.getEntity().m_21008_(event.getHand(), replacement);
+        });
+        MinecraftForge.EVENT_BUS.addListener((PlayerInteractEvent.RightClickBlock event) -> {
+            var tag = event.getItemStack().m_41783_();
+            if (tag == null || tag.m_128461_("Sample").isEmpty()) return;
+            String item = tag.m_128461_("Sample");
+            presses.add(item);
+            if (item.startsWith("deny") || item.equals("pass") || item.equals("accepted")) {
+                event.setCancellationResult(item.equals("pass") ? InteractionResult.PASS :
+                    item.equals("accepted") ? InteractionResult.SUCCESS : InteractionResult.FAIL);
+                event.setCanceled(true);
+            }
+        });
+        MinecraftForge.EVENT_BUS.addListener((TickEvent.PlayerTickEvent event) -> {
+            if (!(event.player instanceof ServerPlayer player) || !presses.contains("deny_wall")) return;
+            var tag = player.m_21205_().m_41783_();
+            if (tag != null && tag.m_128461_("Sample").equals("backup")) {
+                for (int y = -60; y <= -58; y++) {
+                    player.m_284548_().m_46597_(new BlockPos(0, y, 1), Blocks.f_50069_.m_49966_());
+                }
+            }
+        });
         MinecraftForge.EVENT_BUS.addListener((LivingEntityUseItemEvent.Start event) -> {
             if (event.getEntity() instanceof ServerPlayer) starts++;
         });
@@ -39,7 +73,7 @@ public final class Probe103 {
     private void register(RegisterCommandsEvent event) {
         var command = LiteralArgumentBuilder.<CommandSourceStack>literal("probe103")
             .requires(c -> c.m_81373_() == null && c.m_6761_(4));
-        for (var op : List.of("message", "during", "spoof", "stop", "inspect", "sources", "hand", "replace", "end", "overflow")) {
+        for (var op : List.of("message", "during", "spoof", "stop", "inspect", "sources", "hand", "replace", "end", "overflow", "tools")) {
             command.then(LiteralArgumentBuilder.<CommandSourceStack>literal(op).executes(c -> {
                 try {
                     act(c.getSource().m_81377_(), op);
@@ -54,6 +88,23 @@ public final class Probe103 {
     }
 
     private static void act(MinecraftServer server, String op) throws InterruptedException {
+        if (op.equals("tools")) {
+            var player = server.m_6846_().m_11314_().get(0);
+            var bag = player.m_150109_();
+            var result = new JsonObject();
+            result.addProperty("selected", bag.f_35977_);
+            if (!presses.isEmpty()) result.addProperty("presses", String.join(",", presses));
+            presses.clear();
+            for (int slot = 0; slot < 36; slot++) {
+                var stack = bag.m_8020_(slot);
+                var tag = stack.m_41783_();
+                if (tag == null || tag.m_128461_("Sample").isEmpty()) continue;
+                result.addProperty("slot" + slot, tag.m_128461_("Sample") + "/" + stack.m_41773_());
+            }
+            result.addProperty("target", server.m_129783_().m_8055_(new BlockPos(0, -60, 2)).m_60734_().toString());
+            System.out.println("PROBE103=" + result);
+            return;
+        }
         if (op.equals("hand") || op.equals("replace") || op.equals("end")) {
             var player = server.m_6846_().m_11314_().get(0);
             if (!op.equals("hand")) {
