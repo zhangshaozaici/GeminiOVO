@@ -2,13 +2,15 @@
 
 GeminiOVO is a Forge mod that lets your AI join your Minecraft world as a survival companion.
 
-**[Download the 2.1.0 mod](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.1.0/geminiovo-1.20.1-2.1.0.jar)** · [Release notes](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.1.0) · [简体中文](README.md)
+**[Download the 2.2.0 mod](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.2.0/geminiovo-1.20.1-2.2.0.jar)** · [Release notes](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.2.0) · [简体中文](README.md)
 
 > I'll chop the trees. Can you pick up the logs, make a crafting table and put the rest in the chest by the door?
 
 Your companion has its own inventory. Ask in game chat and you can watch it collect the logs and put them away. Changed your mind? Type `/geminiovo stop` and give it a new job.
 
-**New in 2.1** · If an item drops nearby while your companion is idle, your AI can decide to pick it up without waiting for you to ask. Keep your AI client connected.
+**New in 2.2** · With a compatible version of FTB Quests and your AI client connected, your companion can check visible quests and team progress, then pick a branch to work on while idle. Quest book access is read-only. Your companion won't turn in items or claim rewards for you. FTB Quests is optional.
+
+Your companion also remembers the blocks it changed. When you build a platform together, it can check the spots you've already filled and choose a detour, clear a path or bridge a gap within the permissions and limits you set.
 
 ## Your first game together
 
@@ -18,7 +20,7 @@ You'll also need an AI client that can call MCP tools. Run it on the same comput
 
 **1. Install the mod**
 
-Close Minecraft. Put `geminiovo-1.20.1-2.1.0.jar` in the `mods` folder of the instance you play. Playing a modpack? Your launcher can open the game directory for that specific pack. Remove older GeminiOVO JARs.
+Close Minecraft. Put `geminiovo-1.20.1-2.2.0.jar` in the `mods` folder of the instance you play. Playing a modpack? Your launcher can open the game directory for that specific pack. Remove older GeminiOVO JARs. If you use stdio, update the [bridge script](plugin/forge-mcp-bridge.mjs) too.
 
 **2. Open a singleplayer world**
 
