@@ -13,10 +13,10 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "session", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "session", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner", "teams"].includes(mode)) throw Error("Unknown feature");
 if (mode === "owner" && !process.env.GEMINI_OVO_VERIFY_SERVER)
   throw Error("Set GEMINI_OVO_VERIFY_SERVER to an installed Forge server.");
-if (mode === "quests" && !process.env.GEMINI_OVO_QUEST_SERVER)
+if (["quests", "teams"].includes(mode) && !process.env.GEMINI_OVO_QUEST_SERVER)
   throw Error("Set GEMINI_OVO_QUEST_SERVER to an installed Forge server with the test dependencies.");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
@@ -37,9 +37,9 @@ function check(value, label, data = {}) {
   proof.checks.push({ label, ...data });
   console.log("PASS", label);
 }
-async function rpc(method, params = {}) {
+async function rpc(method, params = {}, signal = AbortSignal.timeout(25000)) {
   const reply = await fetch(endpoint.url, {
-    method: "POST", signal: AbortSignal.timeout(25000),
+    method: "POST", signal,
     headers: { Authorization: "Bearer " + endpoint.token, "Content-Type": "application/json",
       Accept: "application/json, text/event-stream", ...(session && { "MCP-Session-Id": session }) },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++seq, method, params }),
@@ -971,7 +971,7 @@ async function cleanup() {
 }
 try {
   await seed();
-  if (mode === "quests" || mode === "owner") {
+  if (["quests", "owner", "teams"].includes(mode)) {
     const { verifyReleaseServers } = await import("./quests/release.mjs");
     await verifyReleaseServers({ root, dir, mode, version, call, rpc, switchSession, check, sleep,
       consoleCmd: line => child.stdin.write(line + "\n"),

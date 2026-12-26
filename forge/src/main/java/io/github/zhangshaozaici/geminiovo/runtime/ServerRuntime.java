@@ -31,6 +31,7 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobReceiptView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.OperationReceiptView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
 import net.minecraft.world.phys.Vec3;
@@ -44,6 +45,7 @@ import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import io.github.zhangshaozaici.geminiovo.protection.OwnerRegistry;
 import io.github.zhangshaozaici.geminiovo.quest.QuestBook;
 import io.github.zhangshaozaici.geminiovo.quest.QuestDirections;
+import io.github.zhangshaozaici.geminiovo.quest.TeamInvitations;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import io.github.zhangshaozaici.geminiovo.storage.HomePaths;
 import net.minecraft.ChatFormatting;
@@ -141,6 +143,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final OperationJournal operationJournal;
     private final ObservationStore observationStore;
     private final QuestBook questBook = QuestBook.detect();
+    private final TeamInvitations teamInvitations = new TeamInvitations();
     @Nullable private final QuestDirections questDirections = questBook.available() ? new QuestDirections(questBook) : null;
     private final EnvironmentMemory environmentMemory;
     private final BlockHistory blockHistory;
@@ -278,6 +281,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.lastPersistedStopGen = companionStore.getStopGeneration();
         this.actionControl.restoreHistory(lastPersistedStopGen, companionStore.listStoppedTodos());
         this.actionControl.setEvidenceBus(this.evidenceBus);
+        this.actionExecutor.setInvitationHandler((player, step) -> {
+            refreshBinding();
+            var result = teamInvitations.accept(player, ownerRegistry.getOwnerUuid(), serverTickCount,
+                actionControl.submissionEpoch(), step);
+            if (result.effect() != EffectsState.NONE) {
+                questBook.invalidate();
+                idleScene.invalidate();
+                observationStore.invalidateAll();
+            }
+            return result;
+        });
         this.operationJournal.setBlockListener(write -> {
             var change = write.change();
             var current = historyScope(change.dimension());
@@ -994,6 +1008,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     @Override
+    public void onCompanionNotice(Component message) {
+        teamInvitations.onNotice(message);
+    }
+
+    @Override
     public void onCompanionDied(CompanionPlayer player, DamageSource source) {
         observationStore.invalidateSameTickReads();
         lastDecisionRescueKey = null;
@@ -1147,6 +1166,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             "blocks", "schematic", "actions", "decision", "all"
         ));
         if (quests) scopes.add("quests");
+        if (TeamInvitations.available()) scopes.add("teams");
         observeProps.put("scope", Map.of("type", "string", "enum", scopes));
         observeProps.put("radius", Map.of("type", "integer"));
         observeProps.put("vertical_radius", Map.of("type", "integer"));
@@ -1223,6 +1243,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             "Optional final goal. place_block requires item_id and matches its block plus expect_state, break_block requires air. Skip matches and recheck at settlement. Omit for strict input."));
         props.put("empty_hand", Map.of("type", "boolean", "description",
             "use_block only. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
+        if (stepTypes.contains("accept_team_invite")) {
+            props.put("invitation_id", Map.of("type", "string", "description",
+                "accept_team_invite only. Use observe(scope=teams) for the current invitation to the bound owner's party."));
+            props.put("owner_authorized", Map.of("type", "boolean", "description",
+                "Only true with explicit owner approval for this invitation. Progress may merge and claim quotas may change irreversibly."));
+        }
         props.put("condition", Map.of("type", "string", "description",
             "branch or loop. [!]has_item:mod:id:count, block_present (pos + block_ids), drop_present (item_id), entity_present (entity_type or entity_uuid). Unknown pauses."));
         props.put("then_steps", props.get("body_steps"));
@@ -1685,6 +1711,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         String scope = args.get("scope").getAsString().toLowerCase(Locale.ROOT);
         if ("quests".equals(scope) && !questBook.installed())
             return error("INVALID_PARAMS", "Unknown observation scope");
+        if ("teams".equals(scope) && !TeamInvitations.available())
+            return error("INVALID_PARAMS", "Unknown observation scope");
         int radius = args.has("radius") && !args.get("radius").isJsonNull() ? args.get("radius").getAsInt() : 16;
         String itemFilter = args.has("item_filter") && !args.get("item_filter").isJsonNull()
             ? args.get("item_filter").getAsString() : null;
@@ -1743,6 +1771,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 && visibility(selected).details();
             fullPayload = decisionObservation(targetDimId, comp, jobId, selected, readable, watchItems(args), includeInventoryMenu(args));
             normalizedQuery += "|selected=" + (selected == null ? "" : selected.jobId()) + "|readable=" + readable;
+        } else if ("teams".equals(scope)) {
+            refreshBinding();
+            if (comp != null && comp.serverLevel() != targetLevel)
+                return error("INVALID_PARAMS", "teams requires the companion's current dimension");
+            fullPayload = observationHeader(targetDimId);
+            fullPayload.put("teams", teamInvitations.observe(comp, ownerRegistry.getOwnerUuid(), serverTickCount,
+                actionControl.submissionEpoch()));
         } else if ("quests".equals(scope)) {
             ownerRegistry.reload();
             boolean current = running && stateLoaded && ownerRegistry.isBound() && comp != null;
@@ -1808,7 +1843,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public static boolean shouldCacheSameTickObserveScope(@Nullable String scope) {
         return !"container".equals(scope) && !"menu".equals(scope) && !"spatial".equals(scope)
-            && !"quests".equals(scope) && !"decision".equals(scope);
+            && !"quests".equals(scope) && !"teams".equals(scope) && !"decision".equals(scope);
     }
 
     public static String normalizeObserveQueryKey(
@@ -2687,6 +2722,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             var request = actionControl.prepareRequest(requestId, signature, () -> {
                 List<PlanStepDto> steps = input == null ? List.of() :
                     parseSteps(PositionBatch.expand(input, batches, actionControl::findPositionSet), 0);
+                if (scene != null && steps.stream().anyMatch(step -> "accept_team_invite".equals(step.type())))
+                    throw new IllegalArgumentException("Invitation acceptance requires a direct owner-authorized request");
                 return ActionControl.preparePlan(worldId, requestId, goal, budget, steps, priority, objective);
             });
             if (signature == null && questId != null) request = new ActionControl.PreparedRequest(requestId,
@@ -3869,6 +3906,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             String onFail = optStringPair(o, "on_fail", "onFail");
             Boolean allowPlace = optBoolPair(o, "allow_place", "allowPlace");
             Map<String, Object> rawExtras = new LinkedHashMap<>();
+            if ("accept_team_invite".equals(type)) {
+                if (depth > 0) throw new IllegalArgumentException("Invitation acceptance requires a top-level step");
+                JsonElement idArg = o.get("invitation_id");
+                JsonElement approved = o.get("owner_authorized");
+                if (idArg != null && idArg.isJsonPrimitive() && idArg.getAsJsonPrimitive().isString())
+                    rawExtras.put("invitation_id", idArg.getAsString());
+                if (approved != null && approved.isJsonPrimitive() && approved.getAsJsonPrimitive().isBoolean())
+                    rawExtras.put("owner_authorized", approved.getAsBoolean());
+            }
             BlockAim.parse(o, type, face, rawExtras);
             if (o.has("ensure")) {
                 JsonElement ensure = o.get("ensure");
