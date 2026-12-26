@@ -85,6 +85,17 @@ public final class QuestBook {
         return source != null;
     }
 
+    @Nullable FtbView open(@Nullable ServerPlayer player) throws ReflectiveOperationException {
+        try {
+            var view = source == null ? null : source.open(player);
+            if (view == null) invalidate();
+            return view;
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException e) {
+            invalidate();
+            throw e;
+        }
+    }
+
     public Map<String, Object> observe(@Nullable ServerPlayer player, JsonObject args) {
         return read(player, args).payload();
     }
@@ -100,11 +111,8 @@ public final class QuestBook {
         if (!installed) return new Read(Map.of(), 0, "");
         if (source == null) return unavailable("unsupported");
         try {
-            var view = source.open(player);
-            if (view == null) {
-                invalidate();
-                return Read.notReady();
-            }
+            var view = open(player);
+            if (view == null) return Read.notReady();
             long access = accessVersion(view);
             if (nodes(args)) return new Read(QuestNodes.observe(view, args), access, Long.toString(access));
             var visible = new BitSet();

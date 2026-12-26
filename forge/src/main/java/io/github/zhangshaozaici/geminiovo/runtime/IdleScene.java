@@ -7,6 +7,7 @@ import io.github.zhangshaozaici.geminiovo.control.ActionControl.InventorySnapsho
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
+import io.github.zhangshaozaici.geminiovo.quest.QuestDirections;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -24,9 +25,11 @@ final class IdleScene {
     private static final int MAX_KINDS = 8;
     record Facts(BlockPosDto feet, long inventory, int selected, Map<String, Object> signals) {}
     private Facts previous;
+    @Nullable private QuestDirections.Offer offer;
     private String id;
     private UUID binding;
     private long epoch;
+    private long intentVersion;
     private long sampledAt = -1;
 
     boolean due(long tick) {
@@ -34,8 +37,14 @@ final class IdleScene {
     }
 
     void invalidate() {
+        intentVersion++;
         previous = null;
+        offer = null;
         id = null;
+    }
+
+    long intentVersion() {
+        return intentVersion;
     }
 
     // Retire the proposal but remember the facts. An unsuccessful attempt should not
@@ -45,8 +54,19 @@ final class IdleScene {
     }
 
     @Nullable Map<String, Object> change(Facts facts, UUID owner, long generation, long tick) {
+        return change(facts, owner, generation, tick, null);
+    }
+
+    @Nullable QuestDirections.Offer offer(String proposal) {
+        return proposal.equals(id) ? offer : null;
+    }
+
+    @Nullable Map<String, Object> change(Facts facts, UUID owner, long generation, long tick,
+                                          @Nullable QuestDirections.Offer options) {
         sampledAt = tick;
-        if (generation == epoch && owner.equals(binding) && facts.equals(previous)) return null;
+        boolean newOptions = options != null && !options.equals(offer);
+        offer = options;
+        if (!newOptions && generation == epoch && owner.equals(binding) && facts.equals(previous)) return null;
         previous = facts;
         epoch = generation;
         binding = owner;

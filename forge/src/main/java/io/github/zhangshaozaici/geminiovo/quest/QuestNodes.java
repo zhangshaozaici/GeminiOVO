@@ -247,6 +247,7 @@ final class QuestNodes {
         QuestText.title(quest).put(node, "title");
         node.put("dependencies_met", call(view.team(), "areDependenciesComplete", quest));
         node.put("can_progress", true);
+        QuestRewards.appendTracking(view, quest, node);
         return node;
     }
 }

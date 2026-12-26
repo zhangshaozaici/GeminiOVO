@@ -41,6 +41,7 @@ import io.github.zhangshaozaici.geminiovo.perception.WorldObservation;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import io.github.zhangshaozaici.geminiovo.protection.OwnerRegistry;
 import io.github.zhangshaozaici.geminiovo.quest.QuestBook;
+import io.github.zhangshaozaici.geminiovo.quest.QuestDirections;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import io.github.zhangshaozaici.geminiovo.storage.HomePaths;
 import net.minecraft.ChatFormatting;
@@ -138,6 +139,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final OperationJournal operationJournal;
     private final ObservationStore observationStore;
     private final QuestBook questBook = QuestBook.detect();
+    @Nullable private final QuestDirections questDirections = questBook.available() ? new QuestDirections(questBook) : null;
     private final EnvironmentMemory environmentMemory;
     private final BlockHistory blockHistory;
     private final LocalBlockFacts localFacts = new LocalBlockFacts(refreshStrategy());
@@ -644,8 +646,41 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         var player = companionLifecycle.getCompanion();
         if (!canChooseGoal(player)) return;
         var facts = IdleScene.inspect(player, findBoundOwner(), actionControl.inventorySnapshot(player));
-        var changed = idleScene.change(facts, ownerRegistry.getOwnerUuid(), actionControl.submissionEpoch(), serverTickCount);
+        var options = questDirections == null ? null : questDirections.offer(player, questScope(player));
+        var changed = idleScene.change(facts, ownerRegistry.getOwnerUuid(), actionControl.submissionEpoch(), serverTickCount, options);
         if (changed != null) eventCursor.publish("idle_scene", serverTickCount, changed);
+    }
+
+    private QuestDirections.Scope questScope(CompanionPlayer player) {
+        return new QuestDirections.Scope(historyScope(AccessPolicy.dimensionIdOf(player.serverLevel())),
+            observationStore.currentVersion(), actionControl.submissionEpoch(), idleScene.intentVersion());
+    }
+
+    private boolean questCurrent(CompanionPlayer player, QuestDirections.Selection selection) {
+        return questDirections != null && questDirections.current(player, questScope(player), selection);
+    }
+
+    // EventCursor also serves observers, ordinary polls and old cursors. Keep quest data out of its buffer.
+    private void projectIdleQuests(Map<String, Object> result) {
+        if (questDirections == null || !(result.get("events") instanceof List<?> events)) return;
+        for (int index = events.size() - 1; index >= 0; index--) {
+            if (!(events.get(index) instanceof Map<?, ?> event) || !"idle_scene".equals(event.get("type"))
+                || !(event.get("scene_id") instanceof String scene)) continue;
+            var quests = runOnServerThread(() -> {
+                var player = companionLifecycle.getCompanion();
+                var offer = idleScene.offer(scene);
+                return offer == null || !canChooseGoal(player) ? Map.of()
+                    : questDirections.visible(player, questScope(player), offer);
+            });
+            if (!quests.isEmpty()) {
+                var projected = new ArrayList<Object>(events);
+                var current = new LinkedHashMap<Object, Object>(event);
+                current.put("quests", quests);
+                projected.set(index, current);
+                result.put("events", projected);
+            }
+            return;
+        }
     }
 
     private void resetIdleDropSweep() {
@@ -1323,7 +1358,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                         if (idleScene.due(serverTickCount)) publishIdleScene();
                         return null;
                     });
-                    return handleGetEvents(args);
+                    var result = handleGetEvents(args);
+                    projectIdleQuests(result);
+                    return result;
                 } finally {
                     initiativeWaiters.decrementAndGet();
                 }
@@ -2475,7 +2512,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private record Submission(ActionControl.PreparedRequest request, long epoch, String dimension, String owner, String sceneId,
-                              List<PositionSets.Batch> batches) {}
+                              String questId, List<PositionSets.Batch> batches) {}
 
     private Map<String, Object> prepareAndSubmit(JsonObject args) {
         long epoch = actionControl.submissionEpoch();
@@ -2497,16 +2534,27 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 if (budget.maxLoops() < 0) throw new IllegalArgumentException("Expected max_loops >= 0");
             }
             String requestId = optString(args, "request_id"), goal = optString(args, "goal"), priority = optString(args, "priority");
+            String scene = optString(args, "scene_id");
+            if (args.has("scene_id") && (scene == null || scene.isBlank() || !args.getAsJsonPrimitive("scene_id").isString()))
+                throw new IllegalArgumentException("scene_id must be a non-empty string");
+            String questId = null;
+            if (args.has("quest_id")) {
+                var id = args.get("quest_id");
+                if (scene == null || !id.isJsonPrimitive() || !id.getAsJsonPrimitive().isString()
+                    || !id.getAsString().matches("[0-9a-fA-F]{16}"))
+                    throw new IllegalArgumentException("Expected a scene_id and 16-digit hexadecimal quest_id");
+                questId = id.getAsString().toUpperCase(Locale.ROOT);
+            }
             String signature = PositionBatch.referenceSignature(input, worldId, owner, priority, goal, budget);
+            if (signature != null && questId != null) signature += ":quest:" + questId;
             var request = actionControl.prepareRequest(requestId, signature, () -> {
                 List<PlanStepDto> steps = input == null ? List.of() :
                     parseSteps(PositionBatch.expand(input, batches, actionControl::findPositionSet), 0);
                 return ActionControl.preparePlan(worldId, requestId, goal, budget, steps, priority, objective);
             });
-            String scene = optString(args, "scene_id");
-            if (args.has("scene_id") && (scene == null || scene.isBlank() || !args.getAsJsonPrimitive("scene_id").isString()))
-                throw new IllegalArgumentException("scene_id must be a non-empty string");
-            submission = new Submission(request, epoch, dimension, owner, scene, batches);
+            if (signature == null && questId != null) request = new ActionControl.PreparedRequest(requestId,
+                request.signature() + ":quest:" + questId, request.plan());
+            submission = new Submission(request, epoch, dimension, owner, scene, questId, batches);
         } catch (PositionSets.Unavailable expired) {
             return error("POSITION_REF_EXPIRED", expired.getMessage());
         } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException invalid) {
@@ -2530,6 +2578,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         boolean current = submission.sceneId() == null || (canChooseGoal(companion)
             && idleScene.current(submission.sceneId(), ownerRegistry.getOwnerUuid(), submission.epoch(),
                 IdleScene.inspect(companion, findBoundOwner(), actionControl.inventorySnapshot(companion))));
+        var offer = current && submission.questId() != null ? idleScene.offer(submission.sceneId()) : null;
+        var selection = offer == null ? null : offer.select(submission.questId());
+        if (submission.questId() != null) current = selection != null && questCurrent(companion, selection);
         var batches = submission.batches().isEmpty() ? null :
             new PositionSets(historyScope(submission.dimension()), submission.batches());
         ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.request(), companionLifecycle.isAlive(),
