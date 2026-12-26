@@ -72,17 +72,6 @@ public final class DecisionObservation {
             return out;
         }
         var job = ServerRuntime.buildPlanQuerySummary(snapshot, snapshot.receiptVersion());
-        var receipt = snapshot.receipt();
-        job.put("effects", receipt.effects().wire());
-        if (receipt.takenCount() > 0) job.put("taken_count", receipt.takenCount());
-        if (receipt.putCount() > 0) job.put("put_count", receipt.putCount());
-        if (receipt.droppedCount() > 0) job.put("dropped_count", receipt.droppedCount());
-        if (receipt.deficitCount() > 0) job.put("deficit_count", receipt.deficitCount());
-        if (receipt.pendingUnknownCount() > 0 || receipt.deliveredCount() > 0) {
-            // The ledger can settle before a planner transition. Never infer an order quantity from a drop.
-            job.putIfAbsent("delivery", Map.of("received", receipt.deliveredCount(),
-                "pending", receipt.pendingUnknownCount()));
-        }
         if (job.get("blocking_ops") instanceof List<?> operations) {
             for (Object operation : operations) {
                 if (operation instanceof Map<?, ?> fields) fields.remove("reason");
@@ -95,7 +84,6 @@ public final class DecisionObservation {
         if (input != null) {
             job.put("remaining_steps", input.remainingSteps());
             job.put("remaining_ticks", input.remainingTicks());
-            if (input.historyTruncated()) job.put("history_truncated", true);
             if (snapshot.status().isSettled() && snapshot.status() != JobStatus.COMPLETED) {
                 job.put("attempts", input.attempts());
                 job.put("options", options(snapshot));
@@ -113,7 +101,6 @@ public final class DecisionObservation {
             if (step.ticks() != null) current.put("ticks", step.ticks());
             job.put("step", current);
         }
-        if (requirements != null) job.put("requirements", requirements.fields());
         var needed = objective != null ? objective.inventory()
             : requirements != null ? requirements.getFixed().getItems() : Map.<String, Integer>of();
         if (mainCounts != null && !needed.isEmpty()) {
