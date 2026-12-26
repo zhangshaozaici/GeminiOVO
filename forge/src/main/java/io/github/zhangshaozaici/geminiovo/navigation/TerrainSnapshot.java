@@ -43,6 +43,7 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 import javax.annotation.Nullable;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Bounded, immutable local terrain snapshot stored in flat primitive byte arrays.
@@ -581,7 +582,12 @@ public final class TerrainSnapshot {
                                     }
                                 }
                             }
-                            if (!st.isAir() && !isWaterKind(kind)) {
+                            if (kind == CellKind.WATER_FLOWING) {
+                                VoxelShape surface = st.getFluidState().getShape(level, cursor);
+                                if (!surface.isEmpty() && surface != Shapes.block()) {
+                                    snap.putOutlineOverride(x, y, z, List.copyOf(surface.toAabbs()));
+                                }
+                            } else if (!st.isAir() && kind != CellKind.WATER) {
                                 VoxelShape outline = st.getShape(level, cursor);
                                 if (!outline.isEmpty()) {
                                     f |= FLAG_HAS_OUTLINE;
@@ -899,6 +905,21 @@ public final class TerrainSnapshot {
         return y + (surfaceHeightSixteenths(x, y, z) / 16.0);
     }
 
+    // The frontier may have outlived the block its selected stance was based on.
+    // Compare the base column before applying the route's predicted edits.
+    boolean matchesFooting(ServerLevel level, BlockPosDto feet) {
+        BlockPos pos = feet.toBlockPos();
+        if (!level.hasChunkAt(pos)) return false;
+        for (int dy = -1; dy <= 1; dy++) {
+            int x = feet.x(), y = feet.y() + dy, z = feet.z();
+            BlockPos cell = pos.above(dy);
+            int packed = classifyPacked(level, cell, level.getBlockState(cell));
+            if (KINDS[packed & 0xFF] != get(x, y, z)
+                || ((packed >>> 8) & 0xFF) != surfaceHeightSixteenths(x, y, z)) return false;
+        }
+        return true;
+    }
+
     public double standFootY(int x, int y, int z) {
         CellKind kind = get(x, y, z);
         if (kind == CellKind.SLAB_BOTTOM || kind == CellKind.STAIRS) {
@@ -958,14 +979,18 @@ public final class TerrainSnapshot {
 
     private static final List<AABB> WATER_SURFACE_BOX = List.of(new AABB(0.0, 0.0, 0.0, 1.0, 8.0 / 9.0, 1.0));
 
-    private List<AABB> outlineBoxesForFluidMode(int x, int y, int z, ClipContext.Fluid fluidMode) {
+    List<AABB> outlineBoxesForFluidMode(int x, int y, int z, ClipContext.Fluid fluidMode) {
         CellKind kind = get(x, y, z);
         if (isWaterKind(kind)) {
-            if (fluidMode == ClipContext.Fluid.NONE) {
+            if (fluidMode == null || fluidMode == ClipContext.Fluid.NONE) {
                 return List.of();
             }
             if (fluidMode == ClipContext.Fluid.SOURCE_ONLY && kind != CellKind.WATER) {
                 return List.of();
+            }
+            if (outlineBoxOverrides != null) {
+                var surface = outlineBoxOverrides.get(BlockPos.asLong(x, y, z));
+                if (surface != null) return surface;
             }
             return isWaterKind(get(x, y + 1, z)) ? FULL_UNIT_BOX : WATER_SURFACE_BOX;
         }
@@ -981,8 +1006,21 @@ public final class TerrainSnapshot {
     }
 
     public TargetReachPolicy.RaycastPort asRaycastPort(@Nullable ClipContext.Fluid fluidMode) {
+        return asRaycastPort(fluidMode, null);
+    }
+
+    // One eye in one immutable route snapshot. A partially probed face can span
+    // ticks even if only a single ray remains. Never cache live world hits.
+    TargetReachPolicy.RaycastPort asRaycastPort(@Nullable ClipContext.Fluid fluidMode,
+                                               @Nullable Map<Vec3, TargetReachPolicy.RayHit> probes) {
         ClipContext.Fluid effectiveFluid = fluidMode != null ? fluidMode : ClipContext.Fluid.NONE;
         return new TargetReachPolicy.RaycastPort() {
+            @Override
+            public TargetReachPolicy.RayHit probe(Vec3 from, Vec3 to, TargetReachPolicy.TickBudget budget) {
+                if (probes == null) return TargetReachPolicy.RaycastPort.super.probe(from, to, budget);
+                return probes.computeIfAbsent(to, end -> budget.tryConsumeRaycast() ? clipFirstHit(from, end) : null);
+            }
+
             @Override
             public boolean isChunkLoaded(BlockPos pos) {
                 return get(pos.getX(), pos.getY(), pos.getZ()) != CellKind.UNLOADED;
