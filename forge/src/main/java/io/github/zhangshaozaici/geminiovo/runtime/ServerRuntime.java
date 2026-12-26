@@ -1306,7 +1306,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "budget", budgetSchema,
                     "watch_items", watch,
                     "compact", Map.of("type", "boolean"),
-                    "wait_s", Map.of("type", "number", "minimum", 0, "maximum", 45),
+                    "wait_s", Map.of("type", "number", "minimum", 0, "maximum", 45, "description",
+                        "At 0 a new job returns next_cursor for get_events(after=next_cursor,job_id,wait_mode=attention). It does not acknowledge events."),
                     "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed cursor. Defaults to acknowledged progress in automatic mode, otherwise request arrival. On STALE_INTENT read messages and progress again."),
                     "objective", Map.of("type", "object", "additionalProperties", false,
                         "description", "Instead of steps, require final main inventory counts, held item and/or feet cell. Only allow_craft permits spending materials. pickup_radius enables filtered nearby pickups.",
@@ -2725,9 +2726,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> accepted = submit.get();
         if (!Boolean.TRUE.equals(accepted.get("ok"))) return accepted;
         if (seconds == 0) {
-            if (!reportCursor) return accepted;
+            // A fresh job can resume from the same boundary as an inline wait. A replay
+            // must not advance past events emitted since the original submission.
+            if (!reportCursor && !Boolean.FALSE.equals(accepted.get("deduplicated"))) return accepted;
             Map<String, Object> out = new LinkedHashMap<>(accepted);
-            out.put("submit_cursor", start);
+            out.put(reportCursor ? "submit_cursor" : "next_cursor", start);
             return out;
         }
 

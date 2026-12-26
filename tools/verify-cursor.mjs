@@ -2,7 +2,35 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { withBridge } from "./verify-feedback.mjs";
 
+async function verifySplitWait({ call, probe, check, switchSession }) {
+  await switchSession("split-wait");
+  await probe("stop");
+  const prior = await call("get_events");
+  const stop = prior.events.findLast(e => e.type === "plan_stopped");
+  const submit = (request_id, ticks, after) => call("plan_submit", { request_id, wait_s: 0, after,
+    steps: [{ id: "hold", type: "wait", ticks }] });
+  const resume = job => call("get_events", { after: job.next_cursor, job_id: job.job_id,
+    wait_mode: "attention", wait_s: 4, brief_state: true });
+  const fresh = await submit("split-new", 8);
+  const done = await resume(fresh);
+  check(stop && fresh.next_cursor === prior.cursor && done.brief_state.job.status === "completed" &&
+    done.events.every(e => e.seq > prior.cursor), "a new split wait starts before admission and sleeps past earlier stops");
+
+  const next = await submit("split-explicit", 200, prior.cursor);
+  const waiting = resume(next);
+  await sleep(100);
+  await probe("message");
+  const woken = await waiting;
+  const message = woken.events.find(e => e.type === "owner_chat" && e.trusted_owner);
+  const unread = await call("get_events", { wait_s: 0 });
+  check(next.next_cursor === prior.cursor && woken.events.some(e => e.type === "plan_completed" && e.job_id === fresh.job_id) &&
+    message?.seq > done.cursor && unread.events.some(e => e.seq === message.seq) && unread.events.some(e => e.seq === stop.seq),
+    "an explicit split cursor preserves intervening results and a new owner message wakes without acknowledging either batch");
+  await call("stop");
+}
+
 export async function verifyEventReader({ call, rpc, check, probe, switchSession, home, consoleCmd }) {
+  await verifySplitWait({ call, probe, check, switchSession });
   await switchSession("reader");
   const read = (args = {}) => call("get_events", { wait_s: 0, ...args });
   const beginning = (await read()).cursor;
