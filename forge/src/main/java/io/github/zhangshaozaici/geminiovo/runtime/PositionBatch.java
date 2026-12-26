@@ -93,16 +93,9 @@ final class PositionBatch {
             checkCount(body.size(), MAX_EXPANDED_STEPS - out.size());
             int limit = (MAX_EXPANDED_STEPS - out.size()) / body.size();
             JsonElement spec = group.get("for_each_pos");
-            Selection source = null;
-            List<BlockPosDto> positions;
-            if (spec.isJsonObject() && spec.getAsJsonObject().has("ref")) {
-                var layout = spec.getAsJsonObject();
-                source = selection(layout, lookup);
-                checkCount(source.points().size(), limit);
-                positions = layout.has("offset") ? translated(source.points(), triple(layout.get("offset"))) : source.points();
-            } else {
-                positions = positions(spec, limit);
-            }
+            var resolved = resolve(spec, limit, lookup);
+            var positions = resolved.points();
+            var source = resolved.source();
             for (JsonElement raw : body) {
                 if (!raw.isJsonObject()) throw new IllegalArgumentException("Batch action must be an object");
                 JsonObject action = raw.getAsJsonObject();
@@ -166,6 +159,17 @@ final class PositionBatch {
                 rejectNestedAliases(child, generated, depth + 1);
             }
         }
+    }
+
+    record Layout(List<BlockPosDto> points, Selection source) {}
+
+    static Layout resolve(JsonElement spec, int limit, Function<String, Published> lookup) {
+        if (!spec.isJsonObject() || !spec.getAsJsonObject().has("ref")) return new Layout(positions(spec, limit), null);
+        var layout = spec.getAsJsonObject();
+        var source = selection(layout, lookup);
+        checkCount(source.points().size(), limit);
+        var points = layout.has("offset") ? translated(source.points(), triple(layout.get("offset"))) : source.points();
+        return new Layout(points, source);
     }
 
     private static Selection selection(JsonObject layout, Function<String, Published> lookup) {

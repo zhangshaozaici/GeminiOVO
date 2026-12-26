@@ -168,7 +168,7 @@ public final class LocalBlockFacts {
     }
 
     /** Dynamic shapes can consult adjacent cells. Never let a shape load a missing chunk. */
-    private record LoadedView(ServerLevel level, AccessPolicy access) implements BlockGetter {
+    record LoadedView(ServerLevel level, AccessPolicy access) implements BlockGetter {
         private LevelChunk loaded(BlockPos pos) {
             var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
             if (chunk == null || access.isBlockProtectedForModify(level, BlockPosDto.from(pos))) {
@@ -211,15 +211,21 @@ public final class LocalBlockFacts {
         }
         var view = new LoadedView(level, access);
         var collision = List.copyOf(state.getCollisionShape(view, bp).toAabbs());
-        Double surfaceY = null;
-        for (AABB box : collision) {
-            if (box.maxX <= 0.2 || box.minX >= 0.8 || box.maxZ <= 0.2 || box.minZ >= 0.8) continue;
-            double height = pos.y() + box.maxY;
-            if (surfaceY == null || height > surfaceY) surfaceY = height;
-        }
+        Double surfaceY = centeredSurface(pos.y(), collision);
         var fluid = state.getFluidState();
         String id = fluid.isEmpty() ? "" : Objects.toString(ForgeRegistries.FLUIDS.getKey(fluid.getType()), "");
         return new Sample(new BlockHistory.Reading(true, confirmed != null ? confirmed : BlockChange.State.capture(state)),
             surfaceY, collision, List.copyOf(state.getShape(view, bp).toAabbs()), id, fluid.getAmount(), contents);
+    }
+
+    @Nullable
+    static Double centeredSurface(int baseY, List<AABB> collision) {
+        Double surfaceY = null;
+        for (AABB box : collision) {
+            if (box.maxX <= 0.2 || box.minX >= 0.8 || box.maxZ <= 0.2 || box.minZ >= 0.8) continue;
+            double height = baseY + box.maxY;
+            if (surfaceY == null || height > surfaceY) surfaceY = height;
+        }
+        return surfaceY;
     }
 }

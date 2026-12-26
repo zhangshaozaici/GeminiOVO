@@ -1164,7 +1164,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> observeProps = new LinkedHashMap<>();
         var scopes = new ArrayList<>(List.of(
             "world", "inventory", "container", "recipes", "menu", "catalog", "memory", "spatial",
-            "blocks", "schematic", "actions", "decision", "all"
+            "blocks", "schematic", "actions", "decision", "space", "all"
         ));
         if (quests) scopes.add("quests");
         if (TeamInvitations.available()) scopes.add("teams");
@@ -1172,6 +1172,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("radius", Map.of("type", "integer"));
         observeProps.put("vertical_radius", Map.of("type", "integer"));
         observeProps.put("block_pos", Map.of("type", "object"));
+        observeProps.put("for_each_pos", Map.of("description",
+            "space: plan_submit layout or settled ref, 1..256 points within 128 per axis, mask up to 4096 cells. Reads up to 32 in order. "
+            + "Use limit=1 for first usable, omit for full pages. When space.truncated use offset=space.next_offset."));
+        observeProps.put("space_for", Map.of("type", "string", "enum", List.of("stand", "place"), "description",
+            "space: dry, safe footing with standing clearance (partial floor or air above it), or replaceable cell for face=up. "
+            + "Use only space.points with usable=true. Current tick only. Recheck with place_block face=up require_space=true."));
         observeProps.put("block_positions", Map.of("type", "array", "minItems", 1, "maxItems", MAX_CONTAINER_POSITIONS,
             "items", Map.of("type", "object"), "description", "container only, returns containers in request order instead of container."));
         observeProps.put("source", Map.of("type", "string", "description",
@@ -1240,6 +1246,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             "Allow route clearing within break_budget on movement or auto-approach. Default false."));
         props.put("allow_place", Map.of("type", "boolean", "description",
             "Allow route supports within place_budget on movement or auto-approach. Default false."));
+        props.put("require_space", Map.of("type", "boolean", "description",
+            "place_block face=up only. Recheck space_for=place before approach and input, even after waiting."));
         props.put("ensure", Map.of("type", "boolean", "description",
             "Optional final goal. place_block requires item_id and matches its block plus expect_state, break_block requires air. Skip matches and recheck at settlement. Omit for strict input."));
         props.put("end_mode", Map.of("type", "string", "enum", List.of("release", "cancel", "hold"),
@@ -1813,16 +1821,42 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ? args.get("want_delta").getAsBoolean() : baseId != null && !baseId.isBlank();
         BlockPosDto openContainerPos = actionExecutor.getOpenContainerPos();
         String normalizedQuery;
+        Map<String, Object> spaceRead = null;
         try {
-            normalizedQuery = normalizeObserveQueryKey(
-                scope, args, center, requestedDim, blockPos, openContainerPos, environmentMemory.revision()
-            );
+            if ("space".equals(scope)) {
+                ownerRegistry.reload();
+                if (!running || !stateLoaded || !ownerRegistry.isBound() || comp == null || comp.isRemoved()
+                    || comp.serverLevel() != targetLevel) {
+                    return error("WORLD_NOT_READY", "space requires a bound companion in the current dimension");
+                }
+                var space = SpaceQuery.parse(args, center, ref -> {
+                    var published = actionControl.findPositionSet(ref);
+                    if (published == null) throw new PositionSets.Unavailable();
+                    var job = actionControl.queryJobOffThread(ref.split("/", 2)[0], null);
+                    if (!historyScope(targetDimId).equals(published.scope()) || job == null || !visibility(job).details())
+                        throw new SpaceQuery.Forbidden();
+                    return published;
+                });
+                normalizedQuery = wantDelta || baseId != null ? space.key() : "";
+                spaceRead = space.read(targetLevel, accessPolicy, comp);
+            } else {
+                normalizedQuery = normalizeObserveQueryKey(
+                    scope, args, center, requestedDim, blockPos, openContainerPos, environmentMemory.revision()
+                );
+            }
+        } catch (PositionSets.Unavailable expired) {
+            return error("POSITION_REF_EXPIRED", expired.getMessage());
+        } catch (SpaceQuery.Forbidden denied) {
+            return error("POSITION_REF_FORBIDDEN", denied.getMessage());
         } catch (IllegalArgumentException invalid) {
             return error("INVALID_PARAMS", invalid.getMessage());
         }
         Map<String, Object> fullPayload;
         QuestBook.Read questRead = null;
-        if ("decision".equals(scope)) {
+        if (spaceRead != null) {
+            fullPayload = observationHeader(targetDimId);
+            fullPayload.put("space", spaceRead);
+        } else if ("decision".equals(scope)) {
             ownerRegistry.reload();
             if (comp != null && comp.serverLevel() != targetLevel)
                 return error("INVALID_PARAMS", "decision requires the companion's current dimension");
@@ -1905,7 +1939,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public static boolean shouldCacheSameTickObserveScope(@Nullable String scope) {
-        return !"container".equals(scope) && !"menu".equals(scope) && !"spatial".equals(scope)
+        return !"container".equals(scope) && !"menu".equals(scope) && !"spatial".equals(scope) && !"space".equals(scope)
             && !"quests".equals(scope) && !"teams".equals(scope) && !"decision".equals(scope);
     }
 
@@ -1989,6 +2023,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 yield "kind=" + kind + "|q=" + query + "|mod=" + modId + "|tag=" + tag
                     + "|detail=" + detail + "|lim=" + limit + "|off=" + offset;
             }
+            case "space" -> SpaceQuery.parse(args, center, ref -> null).key();
             case "spatial" -> PRETTY_GSON.toJson(spatialQuery(args, center));
             case "memory" -> {
                 String dimFilter = (requestedDim == null || requestedDim.isBlank())
@@ -3989,6 +4024,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     rawExtras.put("owner_authorized", approved.getAsBoolean());
             }
             BlockAim.parse(o, type, face, rawExtras);
+            if (o.has("require_space")) {
+                var required = o.get("require_space");
+                if (!"place_block".equals(type) || !"up".equalsIgnoreCase(face)
+                    || !required.isJsonPrimitive() || !required.getAsJsonPrimitive().isBoolean()) {
+                    throw new IllegalArgumentException("require_space needs a boolean on place_block with face=up");
+                }
+                if (required.getAsBoolean()) rawExtras.put("require_space", true);
+            }
             if (o.has("ensure")) {
                 JsonElement ensure = o.get("ensure");
                 if (!ensure.isJsonPrimitive() || !ensure.getAsJsonPrimitive().isBoolean()

@@ -25,6 +25,8 @@ public final class Probe103 {
     private static final UUID OWNER = UUID.fromString(System.getProperty("probe103.owner"));
 
     private static int starts, launches;
+    private static boolean watching, moved;
+    private static double x, y, z;
 
     public Probe103() {
         MinecraftForge.EVENT_BUS.addListener((LivingEntityUseItemEvent.Start event) -> {
@@ -33,13 +35,19 @@ public final class Probe103 {
         MinecraftForge.EVENT_BUS.addListener((EntityJoinLevelEvent event) -> {
             if (event.getEntity() instanceof AbstractArrow arrow && arrow.m_19749_() instanceof ServerPlayer) launches++;
         });
+        MinecraftForge.EVENT_BUS.addListener((net.minecraftforge.event.TickEvent.PlayerTickEvent event) -> {
+            if (watching && event.player instanceof ServerPlayer player) {
+                moved |= Math.abs(x - player.m_20185_()) > 1e-4 || Math.abs(y - player.m_20186_()) > 1e-4
+                    || Math.abs(z - player.m_20189_()) > 1e-4;
+            }
+        });
         MinecraftForge.EVENT_BUS.addListener(this::register);
     }
 
     private void register(RegisterCommandsEvent event) {
         var command = LiteralArgumentBuilder.<CommandSourceStack>literal("probe103")
             .requires(c -> c.m_81373_() == null && c.m_6761_(4));
-        for (var op : List.of("message", "during", "spoof", "stop", "inspect", "sources", "hand", "replace", "end", "overflow")) {
+        for (var op : List.of("message", "during", "spoof", "stop", "inspect", "sources", "hand", "replace", "end", "overflow", "track", "motion", "remote")) {
             command.then(LiteralArgumentBuilder.<CommandSourceStack>literal(op).executes(c -> {
                 try {
                     act(c.getSource().m_81377_(), op);
@@ -69,6 +77,26 @@ public final class Probe103 {
             result.addProperty("arrows", player.m_21206_().m_41613_());
             result.addProperty("count", player.m_21205_().m_41613_());
             result.addProperty("item", player.m_21211_().m_41720_().toString());
+            System.out.println("PROBE103=" + result);
+            return;
+        }
+        if (op.equals("track") || op.equals("motion")) {
+            watching = op.equals("track");
+            if (watching) {
+                var player = server.m_6846_().m_11314_().get(0);
+                x = player.m_20185_();
+                y = player.m_20186_();
+                z = player.m_20189_();
+                moved = false;
+            }
+            var result = new JsonObject();
+            result.addProperty("moved", moved);
+            System.out.println("PROBE103=" + result);
+            return;
+        }
+        if (op.equals("remote")) {
+            var result = new JsonObject();
+            result.addProperty("tile", server.m_129783_().m_8055_(new BlockPos(1008, -60, 0)).m_60734_().toString());
             System.out.println("PROBE103=" + result);
             return;
         }
