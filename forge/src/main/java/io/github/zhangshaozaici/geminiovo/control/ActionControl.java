@@ -292,6 +292,7 @@ public final class ActionControl {
 
     public static final class JobEntry {
         @Nullable private JobScope scope;
+        @Nullable private BooleanSupplier ownerIntent;
         @Nullable private BooleanSupplier directionCurrent;
         private final BlockGoals goals = new BlockGoals();
         @Nullable private BlockInput blockInput;
@@ -1439,6 +1440,12 @@ public final class ActionControl {
     public SubmitOutcome submitPrepared(PreparedRequest request, boolean companionPresent, @Nullable CompanionPlayer companion,
                                         boolean currentContext, boolean hasPositionBatch, @Nullable PositionSets batches,
                                         @Nullable BooleanSupplier directionCurrent) {
+        return submitPrepared(request, companionPresent, companion, currentContext, hasPositionBatch, batches, directionCurrent, null);
+    }
+
+    public SubmitOutcome submitPrepared(PreparedRequest request, boolean companionPresent, @Nullable CompanionPlayer companion,
+                                        boolean currentContext, boolean hasPositionBatch, @Nullable PositionSets batches,
+                                        @Nullable BooleanSupplier directionCurrent, @Nullable BooleanSupplier ownerIntent) {
         synchronized (this) {
             String requestId = request.requestId(), payloadHash = request.signature();
             RequestDedupIndex.LookupResult dup = dedupIndex.lookup(requestId, payloadHash);
@@ -1466,6 +1473,11 @@ public final class ActionControl {
             if (!currentContext) {
                 return new SubmitOutcome(false, "STALE_SCENE",
                     "Idle context changed. Read new events and choose from current facts.",
+                    null, requestId, false, 0, null);
+            }
+            if (ownerIntent != null && !ownerIntent.getAsBoolean()) {
+                return new SubmitOutcome(false, "STALE_INTENT",
+                    "Read owner messages and check confirmed progress before choosing again. Pass the processed cursor as after.",
                     null, requestId, false, 0, null);
             }
             if (!companionPresent) {
@@ -1500,6 +1512,7 @@ public final class ActionControl {
                     .withSteps(plan.steps);
             }
             entry.batches = batches;
+            entry.ownerIntent = ownerIntent;
             entry.directionCurrent = directionCurrent;
             if (objective != null) entry.objectiveMemory = new ObjectiveController.Memory();
             jobsById.put(jobId, entry);
@@ -1661,6 +1674,10 @@ public final class ActionControl {
                 return new ModifyOutcome(false, "REV_CONFLICT", "Plan revision conflict",
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
             }
+            if (entry.ownerIntent != null && !entry.ownerIntent.getAsBoolean()) {
+                return new ModifyOutcome(false, "STALE_INTENT", "Owner instructions changed. Check the job before choosing again.",
+                    jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
+            }
             if (entry.state.getStatus().isTerminal() || entry.state.getStatus() == JobStatus.BLOCKED) {
                 return new ModifyOutcome(false, "INVALID_PARAMS", "Cannot modify terminal or blocked plan",
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
@@ -1728,6 +1745,7 @@ public final class ActionControl {
     ) {
         StopOutcome outcome;
         synchronized (this) {
+            ownerRegistry.reload();
             if (speakerUuid == null || !ownerRegistry.isBoundOwner(speakerUuid)) {
                 return null;
             }
@@ -1843,6 +1861,8 @@ public final class ActionControl {
     }
 
     private boolean directionCurrent(JobEntry entry) {
+        // Check the same decision at every dispatch, including repeated input, rescue and preemption.
+        if (entry.ownerIntent != null && !entry.ownerIntent.getAsBoolean()) return false;
         if (entry.directionCurrent == null) return true;
         // Re-read the local authority before the scoped callback, including rescue and
         // resumption. Ordinary jobs have no direction and never perform this extra I/O.
@@ -2847,6 +2867,7 @@ public final class ActionControl {
     }
 
     private void clearJobVolatileState(JobEntry entry) {
+        entry.ownerIntent = null;
         entry.directionCurrent = null;
         entry.objectiveMemory = null;
         entry.suspendedStep = null;

@@ -107,6 +107,7 @@ public final class EventCursor {
     private final Semaphore blockingPollPermits;
     private long nextSeq = 1L;
     private long latestAttentionSeq = 0L;
+    private long latestOwnerSeq;
     private long latestSceneSeq = 0L;
     private final List<EventItem> buffer = new ArrayList<>();
     private final LinkedHashSet<String> settledJobIds = new LinkedHashSet<>();
@@ -145,6 +146,9 @@ public final class EventCursor {
             latestAttentionSeq = seq;
         }
         if ("idle_scene".equals(type)) latestSceneSeq = seq;
+        if ("owner_chat".equals(type) || ("plan_stopped".equals(type) && safeFields.containsKey("stop_generation"))) {
+            latestOwnerSeq = seq;
+        }
         while (buffer.size() > MAX_BUFFER) {
             buffer.remove(0);
         }
@@ -195,6 +199,11 @@ public final class EventCursor {
 
     public synchronized long currentCursor() {
         return currentCursorLocked();
+    }
+
+    /** Progress may outlive the event buffer. Only owner chat or a new stop supersedes an authorized decision. */
+    public synchronized boolean ownerIntentCurrent(long processedThrough) {
+        return processedThrough >= latestOwnerSeq && processedThrough <= currentCursorLocked();
     }
 
     public synchronized long earliestSeq() {
