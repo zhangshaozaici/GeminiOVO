@@ -137,6 +137,7 @@ final class QuestNodes {
         links(view, quest, node, false);
         QuestText.describe(quest, node);
         QuestTasks.append(view, quest, node);
+        QuestRewards.append(view, quest, node);
     }
 
     static Object field(Object target, String name) {
