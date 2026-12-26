@@ -254,6 +254,10 @@ export async function verifyReleaseServers(ctx) {
       const { verifyLocalDecisions } = await import("../owner/local-decision.mjs");
       await verifyLocalDecisions(flags);
       await verifyOwner(flags);
+      const { verifyIdlePickup } = await import("../owner/idle-pickup.mjs");
+      await verifyIdlePickup(flags);
+      const { verifyWaitBudget } = await import("../owner/wait-budget.mjs");
+      await verifyWaitBudget(flags);
       await verifyEventReader(flags);
     });
   }

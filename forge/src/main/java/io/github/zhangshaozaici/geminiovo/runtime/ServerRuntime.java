@@ -681,6 +681,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (questDirections != null && player != null && actionControl.getActiveJobId() == null
             && (ownerRegistry.isBound() || serverTickCount % 20 == 0)) refreshBinding();
         if (!canChooseGoal(player)) return;
+        if (idleDropTargetUuid != null) {
+            player.releaseAutonomousMovement();
+            resetIdleDropSweep();
+            idleScene.deferSweep(serverTickCount);
+        }
+        // Let vanilla friction settle the last stride before sampling the feet.
+        // Water and knockback may persist, so never wait beyond one sample interval.
+        if (idleScene.sweepDeferred(serverTickCount) && player.getDeltaMovement().horizontalDistanceSqr() > 1e-6) return;
         var facts = IdleScene.inspect(player, findBoundOwner(), actionControl.inventorySnapshot(player));
         var options = questDirections == null ? null : idleScene.options(questDirections, player, questScope(player), facts);
         var changed = idleScene.change(facts, ownerRegistry.getOwnerUuid(), actionControl.submissionEpoch(), serverTickCount, options);
@@ -727,6 +735,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private boolean tickIdleDropSweep(ServerLevel level, CompanionPlayer companion) {
+        if (idleScene.sweepDeferred(serverTickCount)) return false;
         if (companion.containerMenu != companion.inventoryMenu
             || companion.isSleeping()
             || companion.isPassenger()
