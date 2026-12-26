@@ -90,14 +90,21 @@ public final class QuestBook {
     }
 
     /** Only payload goes on the wire. Use the matching epoch for this exact read's delta identity. */
-    public record Read(Map<String, Object> payload, long accessVersion, String deltaEpoch) {}
+    public record Read(Map<String, Object> payload, long accessVersion, String deltaEpoch) {
+        public static Read notReady() {
+            return unavailable("not_ready");
+        }
+    }
 
     public Read read(@Nullable ServerPlayer player, JsonObject args) {
         if (!installed) return new Read(Map.of(), 0, "");
         if (source == null) return unavailable("unsupported");
         try {
             var view = source.open(player);
-            if (view == null) return unavailable("not_ready");
+            if (view == null) {
+                invalidate();
+                return Read.notReady();
+            }
             long access = accessVersion(view);
             if (nodes(args)) return new Read(QuestNodes.observe(view, args), access, Long.toString(access));
             var visible = new BitSet();
@@ -112,8 +119,7 @@ public final class QuestBook {
         }
     }
 
-    private Read unavailable(String status) {
-        invalidate();
+    private static Read unavailable(String status) {
         return new Read(Map.of("status", status), 0, "");
     }
 
@@ -134,11 +140,11 @@ public final class QuestBook {
                 partial = true;
             }
             // At most 16 x 256 bits. The same totals may describe an entirely different visible subset.
-            int slot = rows.size() * MAX_NODES_PER_CHAPTER;
+            int slot = rows.size() * MAX_NODES_PER_CHAPTER - 1;
             for (Object quest : quests.subList(0, Math.min(quests.size(), MAX_NODES_PER_CHAPTER))) {
                 slot++;
                 if (!view.visible(quest)) continue;
-                visibility.set(slot - 1);
+                visibility.set(slot);
                 if (view.completed(quest)) completed++;
                 else if (view.started(quest)) started++;
                 else remaining++;

@@ -1633,9 +1633,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         QuestBook.Read questRead = null;
         if ("quests".equals(scope)) {
             ownerRegistry.reload();
-            boolean current = running && stateLoaded && ownerRegistry.isBound()
-                && comp != null && comp.serverLevel() == targetLevel;
-            questRead = questBook.read(current ? comp : null, args);
+            boolean current = running && stateLoaded && ownerRegistry.isBound() && comp != null;
+            // Asking about a different dimension cannot revoke a valid local selection.
+            questRead = current && comp.serverLevel() != targetLevel
+                ? QuestBook.Read.notReady() : questBook.read(current ? comp : null, args);
             fullPayload = observationHeader(targetDimId);
             fullPayload.put("quests", questRead.payload());
         } else if (!shouldCacheSameTickObserveScope(scope)) {
