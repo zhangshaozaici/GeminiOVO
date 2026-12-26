@@ -887,6 +887,17 @@ public final class ActionExecutor {
         this.preparedNextStep = nextHint;
     }
 
+    @Nullable
+    private static TargetReachPolicy.ActionKind approachKind(PlanStepDto step) {
+        return switch (step.type()) {
+            case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
+            case "place_block" -> TargetReachPolicy.ActionKind.PLACE;
+            case "use_block" -> step.leftClickBlock() ? TargetReachPolicy.ActionKind.BREAK : TargetReachPolicy.ActionKind.USE_BLOCK;
+            case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
+            default -> null;
+        };
+    }
+
     /**
      * Preview one known step. A plain walk may lead with the view on its final approach.
      * This never gives a preview permission to click, equip, change the route or start another task.
@@ -929,14 +940,7 @@ public final class ActionExecutor {
         boolean moving = companion.getDeltaMovement().horizontalDistanceSqr() > 0.0004;
         if (moving && !leadView) return;
         String type = nextStep.type();
-        TargetReachPolicy.ActionKind kind = switch (type) {
-            case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
-            case "place_block" -> TargetReachPolicy.ActionKind.PLACE;
-            case "use_block" -> nextStep.leftClickBlock() ? TargetReachPolicy.ActionKind.BREAK : TargetReachPolicy.ActionKind.USE_BLOCK;
-            case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
-            case "move_to" -> null;
-            default -> null;
-        };
+        TargetReachPolicy.ActionKind kind = approachKind(nextStep);
         boolean isMove = "move_to".equals(type);
         // Plain previews cannot compare edits with the inventory, heading and
         // remaining budget at dispatch. Leave those routes to the active search.
@@ -1080,7 +1084,8 @@ public final class ActionExecutor {
             InteractionHand stepHand = step != null ? parseHand(step.hand()) : null;
             InteractionHand effectiveStepHand = stepHand != null ? stepHand : InteractionHand.MAIN_HAND;
             InteractionHand hintHand = hint.hand() != null ? hint.hand() : InteractionHand.MAIN_HAND;
-            ClipContext.Fluid expectedFluid = (step != null && "use_block".equals(step.type()) && !step.leftClickBlock()
+            TargetReachPolicy.ActionKind kind = step == null ? null : approachKind(step);
+            ClipContext.Fluid expectedFluid = (kind == TargetReachPolicy.ActionKind.USE_BLOCK
                 && companion != null && stepHand != null && !ActionRegistry.requiresEmptyHand(step))
                 ? TargetReachPolicy.fluidModeForHeldItem(companion.getItemInHand(stepHand), TargetReachPolicy.ActionKind.USE_BLOCK)
                 : ClipContext.Fluid.NONE;
@@ -1099,13 +1104,6 @@ public final class ActionExecutor {
             if (valid && !hint.waypoints().isEmpty()) {
                 PathFollower.GoalMode mode = "move_to".equals(step.type())
                     ? PathFollower.GoalMode.MOVE_TO : PathFollower.GoalMode.INTERACTION;
-                TargetReachPolicy.ActionKind kind = switch (step.type()) {
-                    case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
-                    case "place_block" -> TargetReachPolicy.ActionKind.PLACE;
-                    case "use_block" -> step.leftClickBlock() ? TargetReachPolicy.ActionKind.BREAK : TargetReachPolicy.ActionKind.USE_BLOCK;
-                    case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
-                    default -> null;
-                };
                 boolean accepted = this.pathFollower.seedPreparedRoute(
                     hint.targetPos(), mode, kind, hint.requestedFace(), null, hint.fluidMode(),
                     hint.standPos(), hint.hitCandidate(), hint.waypoints(), hint.actions(),
