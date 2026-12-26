@@ -302,7 +302,7 @@ public final class ActionRegistry {
             "use_entity", "world", false, false, true, true, false, false,
             ActionRegistry::validateUseEntity,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Interact with a targeted entity by entity_uuid or entity_type."
+            "Interact with an entity. If the click starts native use, hold for use_ticks, then release or cancel."
         ));
         register(m, new ActionSpec(
             "sleep", "survival", false, false, true, false, false, false,
@@ -439,8 +439,8 @@ public final class ActionRegistry {
             Map.of("range", 3.0, "auto_approach", true), List.of(),
             Map.of("id", "ae1", "type", "attack_entity", "entity_type", "minecraft:zombie", "range", 3.0)));
         md.put("use_entity", new ActionMetadata(List.of("entity_uuid|entity_type"),
-            List.of("hand", "auto_approach", "allow_clear", "allow_place"),
-            Map.of("hand", "main_hand", "auto_approach", true), List.of(),
+            List.of("hand", "auto_approach", "allow_clear", "allow_place", "use_ticks", "end_mode"),
+            Map.of("hand", "main_hand", "auto_approach", true, "end_mode", "release"), List.of(),
             Map.of("id", "ue1", "type", "use_entity", "entity_type", "minecraft:villager", "hand", "main_hand")));
         md.put("sleep", new ActionMetadata(List.of(), List.of("pos", "max_wait_ticks", "auto_approach", "allow_clear", "allow_place"),
             Map.of("auto_approach", true), List.of(), Map.of("id", "sl1", "type", "sleep", "pos", pos)));
@@ -757,10 +757,14 @@ public final class ActionRegistry {
             || (s.hand() != null && !"main_hand".equalsIgnoreCase(s.hand().trim())))) {
             return "use_block auto_equip requires an exact tool item_id and a single main_hand click";
         }
-        if (s.useTicks() != null && s.useTicks() < 0) return "use_block requires non-negative use_ticks";
+        return validateClickDuration(s);
+    }
+
+    private static String validateClickDuration(PlanStepDto s) {
+        if (s.useTicks() != null && s.useTicks() < 0) return s.type() + " requires non-negative use_ticks";
         Object end = s.rawExtras().get("end_mode");
         if (end != null && !"release".equals(end) && !"cancel".equals(end)) {
-            return "use_block supports release or cancel. Use use_item for cross-step hold";
+            return s.type() + " supports release or cancel. Use use_item for cross-step hold";
         }
         return null;
     }
@@ -1040,7 +1044,7 @@ public final class ActionRegistry {
         if (s.hand() != null && !VALID_HANDS.contains(s.hand().trim().toLowerCase(Locale.ROOT))) {
             return "Invalid use_entity hand '" + s.hand() + "'";
         }
-        return null;
+        return validateClickDuration(s);
     }
 
     static boolean requiresEmptyHand(PlanStepDto step) {

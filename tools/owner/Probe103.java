@@ -60,6 +60,13 @@ public final class Probe103 {
             replacement.m_41783_().m_128359_("Sample", "changed");
             event.getEntity().m_21008_(event.getHand(), replacement);
         });
+        MinecraftForge.EVENT_BUS.addListener((PlayerInteractEvent.EntityInteractSpecific event) -> {
+            var tag = event.getItemStack().m_41783_();
+            if (tag == null || !"entity_hold".equals(tag.m_128461_("Sample"))) return;
+            event.getEntity().m_6672_(event.getHand());
+            event.setCancellationResult(InteractionResult.SUCCESS);
+            event.setCanceled(true);
+        });
         MinecraftForge.EVENT_BUS.addListener((PlayerInteractEvent.RightClickBlock event) -> {
             var tag = event.getItemStack().m_41783_();
             if (tag == null || tag.m_128461_("Sample").isEmpty()) return;
