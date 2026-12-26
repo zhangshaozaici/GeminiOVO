@@ -105,9 +105,12 @@ export async function verifyFeedback({ call, check, command, home, switchSession
   check(query.receipt.operations.filter(op => op.kind === "place_block").length === 1 &&
     query.step_input.actual_block === dirt && query.receipt_version === job.receipt_version,
     "full detail remains available for independent verification");
+  const { verifyDecision, verifyDecisionObserver } = await import("./verify-decision.mjs");
+  const jobId = await verifyDecision({ call, check, command, query, item, dirt, cells, key, after: response.cursor });
 
   // Keep verification reads out of both counters. Only the real stdio bridge owns the writer here.
   await switchSession("geminiovo-telemetry-recorder");
+  await verifyDecisionObserver({ call, check, jobId, after: response.cursor });
   const metrics = async () => (await call("companion_status", { include_metrics: true })).metrics;
   const guide = await readFile(new URL("../plugin/skills/play-minecraft/SKILL.md", import.meta.url), "utf8");
   const sample = [...guide.matchAll(/```json\s*([\s\S]*?)\s*```/g)]
