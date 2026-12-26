@@ -931,10 +931,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     public void handleItemPickup(ServerPlayer picker, ItemEntity originalEntity, ItemStack pickedStack) {
         if (picker == null || originalEntity == null || pickedStack == null || pickedStack.isEmpty()) return;
         observationStore.invalidateSameTickReads();
-        if (ownerRegistry.isBoundOwner(picker.getUUID())) {
+        if (operationJournal.isDeliveryEntityTracked(originalEntity.getUUID())) {
             String itemId = PacketEvidenceBus.itemIdOf(pickedStack);
             UUID entityUuid = originalEntity.getUUID();
-            operationJournal.onOwnerPickedUpDelivery(entityUuid, itemId, pickedStack.getCount(), serverTickCount);
+            operationJournal.onOwnerPickedUpDelivery(entityUuid, itemId, pickedStack.getCount(), serverTickCount, picker.getUUID());
             CompanionPlayer comp = companionLifecycle.getCompanion();
             if (comp != null && !comp.isRemoved() && !operationJournal.isDeliveryEntityTracked(entityUuid)) {
                 comp.unignorePickupForDeliveryEntity(entityUuid);
