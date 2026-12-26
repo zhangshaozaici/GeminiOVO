@@ -646,7 +646,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         var player = companionLifecycle.getCompanion();
         if (!canChooseGoal(player)) return;
         var facts = IdleScene.inspect(player, findBoundOwner(), actionControl.inventorySnapshot(player));
-        var options = questDirections == null ? null : questDirections.offer(player, questScope(player));
+        var options = questDirections == null ? null : idleScene.options(questDirections, player, questScope(player), facts);
         var changed = idleScene.change(facts, ownerRegistry.getOwnerUuid(), actionControl.submissionEpoch(), serverTickCount, options);
         if (changed != null) eventCursor.publish("idle_scene", serverTickCount, changed);
     }
@@ -1304,7 +1304,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
         if ("get_events".equals(name)) {
             if (quests) description += " Choose from idle_scene.quests.candidates using inventory, nearby resources and known places. "
-                + "Recheck quests.direction or switch. No feasible progress: wait. Guidance: references/quests.md.";
+                + "Recheck quests.direction or switch. Wait when blocked. See skills/play-minecraft/quests.md.";
             properties.put("base_id", Map.of("type", "string", "description",
                 "Match brief_state.base_id before applying patch/unset and deltas.job. Full replaces, unchanged reuses. On mismatch omit base_id, request want_delta=true."));
         }
@@ -2591,7 +2591,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
         if (!res.deduplicated()) {
             if (submission.sceneId() == null) idleScene.invalidate();
-            else idleScene.consume();
+            else idleScene.consume(selection);
             totalModelWakeups.incrementAndGet();
         }
         Map<String, Object> out = new LinkedHashMap<>();
