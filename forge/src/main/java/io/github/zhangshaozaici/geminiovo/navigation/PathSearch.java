@@ -16,7 +16,9 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Predicate;
 
 /**
@@ -536,210 +538,176 @@ public final class PathSearch {
         InteractionGoal goal,
         @Nullable BlockAim aim
     ) {
-        if (goal == null) {
-            return InteractionPathResult.blocked(0, "interaction_goal_missing");
-        }
-        int tx = target.x();
-        int ty = target.y();
-        int tz = target.z();
-        if (terrain.get(tx, ty, tz) == TerrainSnapshot.CellKind.UNLOADED) {
-            return InteractionPathResult.blocked(0, "Target chunk is unloaded");
-        }
-        if (goal.actionKind() == TargetReachPolicy.ActionKind.PLACE && terrain.isProtected(tx, ty, tz)) {
-            return InteractionPathResult.blocked(0, "Placement position " + target.key() + " is protected");
-        }
-        if (goal.actionKind() == TargetReachPolicy.ActionKind.PLACE && !terrain.isReplaceableForPlace(tx, ty, tz)) {
-            return InteractionPathResult.blocked(0, "Placement position " + target.key() + " is occupied");
+        if (goal == null) return InteractionPathResult.blocked(0, "interaction_goal_missing");
+        var search = new InteractionSearch(terrain, start, target, maxNodes, rawOptions, goal, aim);
+        return search.advance(goal.budget() == null ? TargetReachPolicy.TickBudget.defaultTick() : goal.budget(),
+            goal.supportFilter());
+    }
+
+    /** One task's resumable A*. Retain only snapshot data, never the live support check or a level. */
+    public static final class InteractionSearch {
+        final TerrainSnapshot terrain;
+        final BlockPosDto start;
+        final SearchOptions options;
+        final BlockPosDto target;
+        final InteractionGoal goal;
+        private final BlockAim aim;
+        private final int maxBreaks, maxPlaces, placeStride, nodeCap;
+        private final double eyeHeight, effectiveReach;
+        private final GoalBound bound;
+        private final NodeArena arena;
+        private final IntMinHeap open = new IntMinHeap(128);
+        private final Long2DoubleOpenHashMap[] gScoreByBudget;
+        private final Long2IntOpenHashMap[] minPlacesClosedByBreaks;
+        private int expanded;
+        private boolean pending;
+        private String lastReachFailure;
+        private Map<Vec3, TargetReachPolicy.RayHit> probes;
+
+        public InteractionSearch(TerrainSnapshot terrain, BlockPosDto start, BlockPosDto target, int maxNodes,
+                                 SearchOptions rawOptions, InteractionGoal goal, @Nullable BlockAim aim) {
+            this.terrain = terrain;
+            this.start = start;
+            this.target = target;
+            this.aim = aim;
+            this.goal = new InteractionGoal(goal.actionKind(), goal.requestedFace(), goal.maxReachOverride(),
+                goal.crouching(), goal.avoidEdgeDrop(), goal.bonusTargets() == null ? null : List.copyOf(goal.bonusTargets()),
+                goal.preferredStandPos(), null, null, goal.fluidMode());
+            options = rawOptions == null ? SearchOptions.DEFAULT : rawOptions;
+            maxBreaks = !options.mounted() && options.canClear() ? Math.min(options.remainingBreakBudget(), MAX_CLEAR_BUDGET) : 0;
+            maxPlaces = !options.mounted() && options.canPlace() ? Math.min(options.placeBudget(), MAX_PLACE_BUDGET) : 0;
+            placeStride = maxPlaces + 1;
+            nodeCap = Math.max(0, Math.min(maxNodes, 6000));
+            eyeHeight = goal.crouching() ? TargetReachPolicy.CROUCHING_EYE_HEIGHT : TargetReachPolicy.STANDING_EYE_HEIGHT;
+            effectiveReach = TargetReachPolicy.effectiveReach(goal.actionKind(), goal.maxReachOverride());
+            arena = new NodeArena(256, options.costs());
+            arena.interactionTarget = target;
+            gScoreByBudget = new Long2DoubleOpenHashMap[(maxBreaks + 1) * placeStride];
+            minPlacesClosedByBreaks = new Long2IntOpenHashMap[maxBreaks + 1];
+            int sx = start.x(), sz = start.z(), sy = startFootCellY(terrain, sx, start.y(), sz);
+            long key = BlockPos.asLong(sx, sy, sz);
+            int root = arena.add(key, NO_PARENT, initialActionFor(terrain, sx, sy, sz), 0, 0, terrain);
+            gScoreMap(gScoreByBudget, 0, 0, placeStride).put(arena.visitKey(terrain, key, NO_PARENT), 0.0);
+            double radius = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE ? 1.5 : 0.5;
+            bound = new GoalBound(target.x(), target.z(), effectiveReach + 0.05 + Math.sqrt(2.0) * radius);
+            open.push(root, 0.0, bound.estimate(sx, sz));
         }
 
-        SearchOptions options = rawOptions == null ? SearchOptions.DEFAULT : rawOptions;
-        boolean allowClear = !options.mounted() && options.canClear();
-        int maxBreaks = allowClear ? Math.min(options.remainingBreakBudget(), MAX_CLEAR_BUDGET) : 0;
-        boolean allowPlace = !options.mounted() && options.canPlace();
-        int maxPlaces = allowPlace ? Math.min(options.placeBudget(), MAX_PLACE_BUDGET) : 0;
-        int placeStride = maxPlaces + 1;
-        int nodeCap = Math.max(0, Math.min(maxNodes, 6000));
-        double eyeHeight = goal.crouching()
-            ? TargetReachPolicy.CROUCHING_EYE_HEIGHT
-            : TargetReachPolicy.STANDING_EYE_HEIGHT;
-        double effectiveReach = TargetReachPolicy.effectiveReach(goal.actionKind(), goal.maxReachOverride());
-        TargetReachPolicy.TickBudget budget = goal.budget() != null
-            ? goal.budget()
-            : TargetReachPolicy.TickBudget.defaultTick();
-        TargetReachPolicy.RaycastPort port = terrain.asRaycastPort(
-            goal.fluidMode() != null ? goal.fluidMode() : ClipContext.Fluid.NONE
-        );
-        Predicate<BlockPosDto> supportFilter = buildSupportFilter(terrain, goal);
+        public boolean pending() { return pending; }
 
-        int sx = start.x();
-        int sz = start.z();
-        int sy = startFootCellY(terrain, sx, start.y(), sz);
-
-        // 1. Always evaluate current stand position first and reuse without moving if already reachable.
-        String lastReachFailure = null;
-        boolean startOverlapsPlace = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE
-            && standOverlapsPlaceTarget(sx, terrain.standFootY(sx, sy, sz), sz, tx, ty, tz, goal.crouching());
-        if (!startOverlapsPlace && isSafeInteractionStand(terrain, sx, sy, sz, goal.avoidEdgeDrop())) {
-            Vec3 eye = new Vec3(sx + 0.5, terrain.standFootY(sx, sy, sz) + eyeHeight, sz + 0.5);
-            if (minAimDistance(terrain, eye, tx, ty, tz, goal) <= effectiveReach + 0.05) {
-                if (!budget.tryConsumeCandidate()) {
-                    return InteractionPathResult.blocked(0, "candidate_budget_exhausted");
-                }
-                if (budget.raycastsRemaining() <= 0) {
-                    return InteractionPathResult.blocked(0, "raycast_budget_exhausted");
-                }
-                TargetReachPolicy.HitCandidate currentHit = TargetReachPolicy.resolve(
-                    port, eye, goal.actionKind(), target, null, goal.requestedFace(),
-                    goal.maxReachOverride(), budget, supportFilter, aim
-                );
-                if (currentHit.reachable()) {
-                    BlockPosDto curPos = new BlockPosDto(sx, sy, sz);
-                    int bonus = countBonusTargets(port, eye, goal, budget, supportFilter);
-                    double score = scoreStandCandidate(terrain, curPos, 0.0, bonus, goal.preferredStandPos());
-                    WaypointAction initial = initialActionFor(terrain, sx, sy, sz);
-                    return new InteractionPathResult(
-                        PathResult.success(List.of(curPos), List.of(initial), 0),
-                        curPos,
-                        currentHit,
-                        1 + bonus,
-                        score,
-                        true
-                    );
-                }
-                lastReachFailure = currentHit.failureReason();
-                if ("raycast_budget_exhausted".equals(lastReachFailure)) {
-                    return InteractionPathResult.blocked(0, lastReachFailure);
-                }
+        public InteractionPathResult advance(TargetReachPolicy.TickBudget budget, @Nullable Predicate<BlockPosDto> filter) {
+            pending = false;
+            int tx = target.x(), ty = target.y(), tz = target.z();
+            if (terrain.get(tx, ty, tz) == TerrainSnapshot.CellKind.UNLOADED) {
+                return InteractionPathResult.blocked(expanded, "Target chunk is unloaded");
             }
-        }
+            boolean placing = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE;
+            if (placing && terrain.isProtected(tx, ty, tz)) {
+                return InteractionPathResult.blocked(expanded, "Placement position " + target.key() + " is protected");
+            }
+            if (placing && !terrain.isReplaceableForPlace(tx, ty, tz)) {
+                return InteractionPathResult.blocked(expanded, "Placement position " + target.key() + " is occupied");
+            }
+            Predicate<BlockPosDto> supportFilter = placing
+                ? pos -> !terrain.isProtected(pos.x(), pos.y(), pos.z()) && (filter == null || filter.test(pos))
+                : filter;
 
-        // 2. Bounded A* search for safe, loaded stand positions within eye-to-hit reach.
-        NodeArena arena = new NodeArena(256, options.costs());
-        arena.interactionTarget = target;
-        IntMinHeap open = new IntMinHeap(128);
-        Long2DoubleOpenHashMap[] gScoreByBudget = new Long2DoubleOpenHashMap[(maxBreaks + 1) * placeStride];
-        Long2IntOpenHashMap[] minPlacesClosedByBreaks = new Long2IntOpenHashMap[maxBreaks + 1];
+            int expandedAfterBest = 0, validCandidates = 0, bestReachCount = 0;
+            double firstValidG = Double.POSITIVE_INFINITY, bestScore = Double.POSITIVE_INFINITY, bestG = Double.POSITIVE_INFINITY;
+            BlockPosDto bestPos = null;
+            int bestNodeId = NO_PARENT;
+            TargetReachPolicy.HitCandidate bestHit = null;
+            String wait = null;
 
-        long startKey = BlockPos.asLong(sx, sy, sz);
-        WaypointAction startAction = initialActionFor(terrain, sx, sy, sz);
-        int startNode = arena.add(startKey, NO_PARENT, startAction, 0, 0, terrain);
-        gScoreMap(gScoreByBudget, 0, 0, placeStride).put(arena.visitKey(terrain, startKey, NO_PARENT), 0.0);
-        double boxExpand = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE ? 1.0 : 0.0;
-        // The hit may be on a corner or on an adjacent support face.
-        GoalBound bound = new GoalBound(tx, tz, effectiveReach + 0.05 + Math.sqrt(2.0) * (0.5 + boxExpand));
-        open.push(startNode, 0.0, bound.estimate(sx, sz));
-
-        int expanded = 0;
-        int expandedAfterBest = 0;
-        int validCandidates = 0;
-        double firstValidG = Double.POSITIVE_INFINITY;
-        double bestScore = Double.POSITIVE_INFINITY;
-        double bestG = Double.POSITIVE_INFINITY;
-        BlockPosDto bestPos = null;
-        int bestNodeId = NO_PARENT;
-        TargetReachPolicy.HitCandidate bestHit = null;
-        int bestReachCount = 0;
-
-        while (!open.isEmpty() && expanded < nodeCap) {
-            int curId = open.popNodeId();
-            double curG = open.popG();
-            open.removeMin();
-
-            if (bestNodeId != NO_PARENT) {
-                if (validCandidates >= MAX_STAND_CANDIDATES || expandedAfterBest >= 64) {
+            // Leave an unfinished candidate at the head, unclosed. Once a legal hit
+            // exists the remaining work is only ranking, and can stop at any limit.
+            while (!open.isEmpty() && expanded < nodeCap) {
+                if (bestNodeId != NO_PARENT && (validCandidates >= MAX_STAND_CANDIDATES || expandedAfterBest >= 64)) break;
+                if (!budget.tryConsumeNode()) {
+                    wait = "tick_node_budget_exhausted";
                     break;
                 }
-                if (curG > firstValidG + STAND_SEARCH_EXTRA_COST) {
+                int curId = open.popNodeId();
+                double curG = open.popG();
+                if (bestNodeId != NO_PARENT) {
+                    expandedAfterBest++;
+                    if (curG > firstValidG + STAND_SEARCH_EXTRA_COST) {
+                        open.removeMin();
+                        continue;
+                    }
+                }
+                TerrainSnapshot route = arena.routes[curId];
+                long curKey = arena.pos[curId];
+                int curBreaks = arena.breaksUsed[curId], curPlaces = arena.placesUsed[curId];
+                long visit = arena.visitKey(route, curKey, arena.parent[curId]);
+                if (isClosedDominated(minPlacesClosedByBreaks, visit, curBreaks, curPlaces)) {
+                    open.removeMin();
                     continue;
                 }
-                expandedAfterBest++;
-            }
 
-            terrain = arena.routes[curId];
-            long curKey = arena.pos[curId];
-            int curBreaks = arena.breaksUsed[curId];
-            int curPlaces = arena.placesUsed[curId];
-            long visit = arena.visitKey(terrain, curKey, arena.parent[curId]);
-            if (isClosedDominated(minPlacesClosedByBreaks, visit, curBreaks, curPlaces)) {
-                continue;
-            }
-            markClosed(minPlacesClosedByBreaks, visit, curBreaks, curPlaces);
-            expanded++;
-
-            int cx = BlockPos.getX(curKey);
-            int cy = BlockPos.getY(curKey);
-            int cz = BlockPos.getZ(curKey);
-
-            boolean overlapsPlace = goal.actionKind() == TargetReachPolicy.ActionKind.PLACE
-                && standOverlapsPlaceTarget(cx, terrain.standFootY(cx, cy, cz), cz, tx, ty, tz, goal.crouching());
-            if (!overlapsPlace && isSafeInteractionStand(terrain, cx, cy, cz, goal.avoidEdgeDrop())
-                && curId != startNode) {
-                Vec3 eye = new Vec3(cx + 0.5, terrain.standFootY(cx, cy, cz) + eyeHeight, cz + 0.5);
-                if (minAimDistance(terrain, eye, tx, ty, tz, goal) <= effectiveReach + 0.05) {
+                int cx = BlockPos.getX(curKey), cy = BlockPos.getY(curKey), cz = BlockPos.getZ(curKey);
+                double feet = route.standFootY(cx, cy, cz);
+                Vec3 eye = new Vec3(cx + 0.5, feet + eyeHeight, cz + 0.5);
+                if ((!placing || !standOverlapsPlaceTarget(cx, feet, cz, tx, ty, tz, goal.crouching()))
+                    && isSafeInteractionStand(route, cx, cy, cz, goal.avoidEdgeDrop())
+                    && canAim(route, eye, target, goal, effectiveReach)) {
                     if (!budget.tryConsumeCandidate()) {
-                        if (bestNodeId == NO_PARENT) {
-                            lastReachFailure = "candidate_budget_exhausted";
-                        }
+                        wait = "candidate_budget_exhausted";
                         break;
                     }
-                    if (budget.raycastsRemaining() <= 0) {
-                        if (bestNodeId == NO_PARENT) {
-                            lastReachFailure = "raycast_budget_exhausted";
-                        }
-                        break;
+                    if (probes == null && budget.raycastsRemaining() < FACES.length * TargetReachPolicy.MAX_PROBES_PER_FACE) {
+                        probes = new HashMap<>();
                     }
-                    port = terrain.asRaycastPort(goal.fluidMode());
-                    TargetReachPolicy.HitCandidate hit = TargetReachPolicy.resolve(
-                        port, eye, goal.actionKind(), target, null, goal.requestedFace(),
-                        goal.maxReachOverride(), budget, supportFilter, aim
-                    );
+                    var port = route.asRaycastPort(goal.fluidMode(), probes);
+                    var hit = TargetReachPolicy.resolve(port, eye, goal.actionKind(), target, null,
+                        goal.requestedFace(), goal.maxReachOverride(), budget, supportFilter, aim);
                     if (hit.reachable()) {
-                        BlockPosDto candidatePos = new BlockPosDto(cx, cy, cz);
+                        var pos = new BlockPosDto(cx, cy, cz);
                         int bonus = countBonusTargets(port, eye, goal, budget, supportFilter);
-                        double score = scoreStandCandidate(terrain, candidatePos, curG, bonus, goal.preferredStandPos());
-                        if (validCandidates == 0) {
-                            firstValidG = curG;
+                        double score = scoreStandCandidate(route, pos, curG, bonus, goal.preferredStandPos());
+                        if (arena.parent[curId] == NO_PARENT) {
+                            return new InteractionPathResult(PathResult.success(List.of(pos),
+                                List.of(initialActionFor(route, cx, cy, cz)), 0), pos, hit, 1 + bonus, score, true);
                         }
-                        validCandidates++;
-                        if (isBetterStandCandidate(score, curG, candidatePos, bestScore, bestG, bestPos)) {
+                        if (validCandidates++ == 0) firstValidG = curG;
+                        if (isBetterStandCandidate(score, curG, pos, bestScore, bestG, bestPos)) {
                             bestScore = score;
                             bestG = curG;
-                            bestPos = candidatePos;
+                            bestPos = pos;
                             bestNodeId = curId;
                             bestHit = hit;
                             bestReachCount = 1 + bonus;
                         }
+                    } else if ("raycast_budget_exhausted".equals(hit.failureReason())) {
+                        wait = hit.failureReason();
+                        break;
                     } else {
                         lastReachFailure = hit.failureReason();
-                        if ("raycast_budget_exhausted".equals(lastReachFailure)) {
-                            break;
-                        }
                     }
                 }
+                probes = null;
+                open.removeMin();
+                markClosed(minPlacesClosedByBreaks, visit, curBreaks, curPlaces);
+                expanded++;
+                expandNeighbors(curId, curG, curBreaks, curPlaces, cx, cy, cz, bound,
+                    route, options, maxBreaks > 0, maxBreaks, maxPlaces > 0, maxPlaces,
+                    arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
             }
 
-            expandNeighbors(curId, curG, curBreaks, curPlaces, cx, cy, cz, bound,
-                terrain, options, allowClear, maxBreaks, allowPlace, maxPlaces,
-                arena, gScoreByBudget, placeStride, minPlacesClosedByBreaks, open);
+            if (bestNodeId != NO_PARENT) {
+                return new InteractionPathResult(reconstruct(arena, bestNodeId, expanded, options.costs(), bestG),
+                    bestPos, bestHit, bestReachCount, bestScore, false);
+            }
+            if (wait != null) {
+                pending = true;
+                return InteractionPathResult.blocked(expanded, wait);
+            }
+            if (!open.isEmpty()) {
+                return InteractionPathResult.blocked(expanded, "node_budget_exhausted (expanded=" + expanded + ")");
+            }
+            return InteractionPathResult.blocked(expanded, "No safe reachable stand position for " + target.key()
+                + " (expanded=" + expanded + ")" + (lastReachFailure != null ? ": " + lastReachFailure : ""));
         }
-
-        if (bestNodeId != NO_PARENT && bestHit != null && bestPos != null) {
-            return new InteractionPathResult(
-                reconstruct(arena, bestNodeId, expanded, options.costs(), bestG),
-                bestPos,
-                bestHit,
-                bestReachCount,
-                bestScore,
-                false
-            );
-        }
-        if (!open.isEmpty() && expanded >= nodeCap && (lastReachFailure == null || !lastReachFailure.endsWith("budget_exhausted"))) {
-            return InteractionPathResult.blocked(expanded, "node_budget_exhausted (expanded=" + expanded + ")");
-        }
-        String reason = lastReachFailure != null
-            ? lastReachFailure
-            : "No safe reachable stand position for " + target.key() + " (expanded=" + expanded + ")";
-        return InteractionPathResult.blocked(expanded, reason);
     }
 
     public static boolean standOverlapsPlaceTarget(int sx, int sy, int sz, int tx, int ty, int tz) {
@@ -772,14 +740,6 @@ public final class PathSearch {
             return false;
         }
         return !avoidEdgeDrop || !terrain.isEdgeDropRisk(x, y, z);
-    }
-
-    private static Predicate<BlockPosDto> buildSupportFilter(TerrainSnapshot terrain, InteractionGoal goal) {
-        if (goal.actionKind() != TargetReachPolicy.ActionKind.PLACE) {
-            return goal.supportFilter();
-        }
-        Predicate<BlockPosDto> extra = goal.supportFilter();
-        return pos -> !terrain.isProtected(pos.x(), pos.y(), pos.z()) && (extra == null || extra.test(pos));
     }
 
     private static int countBonusTargets(
@@ -850,25 +810,35 @@ public final class PathSearch {
 
     private static final Direction[] FACES = Direction.values();
 
-    private static double minAimDistance(TerrainSnapshot terrain, Vec3 eye, int x, int y, int z, InteractionGoal goal) {
-        // Charge the candidate allowance only for positions that might reach a selectable support.
-        if (goal.actionKind() != TargetReachPolicy.ActionKind.PLACE) return minDistToTargetBox(eye, x, y, z);
-        double distance = Double.POSITIVE_INFINITY;
+    // Only eliminate impossible eyes. Inset and multipart outlines can expose a face
+    // inside the unit cell. Visibility, protection and the exact aim still need a ray.
+    private static boolean canAim(TerrainSnapshot terrain, Vec3 eye, BlockPosDto target,
+                                  InteractionGoal goal, double reach) {
+        if (goal.actionKind() != TargetReachPolicy.ActionKind.PLACE) {
+            return canSeeSide(terrain, eye, target.x(), target.y(), target.z(), goal.requestedFace(), reach, goal.fluidMode());
+        }
         for (Direction face : FACES) {
             if (goal.requestedFace() != null && face != goal.requestedFace()) continue;
-            int sx = x - face.getStepX(), sy = y - face.getStepY(), sz = z - face.getStepZ();
-            if (terrain.hasOutline(sx, sy, sz)) {
-                distance = Math.min(distance, minDistToTargetBox(eye, sx, sy, sz));
-            }
+            if (canSeeSide(terrain, eye, target.x() - face.getStepX(), target.y() - face.getStepY(),
+                target.z() - face.getStepZ(), face, reach, ClipContext.Fluid.NONE)) return true;
         }
-        return distance;
+        return false;
     }
 
-    private static double minDistToTargetBox(Vec3 eye, int tx, int ty, int tz) {
-        double dx = Math.max(0.0, Math.max(tx - eye.x, eye.x - (tx + 1.0)));
-        double dy = Math.max(0.0, Math.max(ty - eye.y, eye.y - (ty + 1.0)));
-        double dz = Math.max(0.0, Math.max(tz - eye.z, eye.z - (tz + 1.0)));
-        return Math.sqrt(dx * dx + dy * dy + dz * dz);
+    private static boolean canSeeSide(TerrainSnapshot terrain, Vec3 eye, int x, int y, int z,
+                                      @Nullable Direction face, double reach, ClipContext.Fluid fluid) {
+        var boxes = terrain.outlineBoxesForFluidMode(x, y, z, fluid);
+        if (boxes.isEmpty()) return false;
+        Vec3 local = eye.subtract(x, y, z);
+        for (var box : boxes) {
+            if (box.distanceToSqr(local) > (reach + 1e-6) * (reach + 1e-6)) continue;
+            if (face == null || box.contains(local)) return true;
+            Direction.Axis axis = face.getAxis();
+            if (face.getAxisDirection() == Direction.AxisDirection.POSITIVE
+                ? local.get(axis) >= box.max(axis) - 1e-6
+                : local.get(axis) <= box.min(axis) + 1e-6) return true;
+        }
+        return false;
     }
 
     private static void expandNeighbors(

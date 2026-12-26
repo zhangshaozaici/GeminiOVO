@@ -1569,12 +1569,11 @@ public final class ActionExecutor {
                 if (pathFollower.hasUnconfirmedTraversal()) {
                     return finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, reason));
                 }
-                // A replacement search already ran at the current position. Keep the failed dependency.
-                if (pathFollower.failedRouteRepair()) {
+                // A completed search has either exhausted the frontier or its total allowance.
+                if (pathFollower.routeSearchExhausted()) {
                     return finishStep(companion, new TickOutcome(StepExecutionStatus.PATH_BLOCKED, reason));
                 }
-                // Retrying the same occluded stand search can spend the full ray allowance every tick.
-                // Use the normal bounded relocation retry and keep the precise exhaustion reason.
+                // A traversal can still fail after a successful search. Bound those retries.
                 pathFollower.resetWithAbort(level, companion);
                 stepState.atomicRelocateAttempts++;
                 if (stepState.atomicRelocateAttempts >= HarvestLoopPlanner.MAX_RELOCATES_PER_TARGET) {
