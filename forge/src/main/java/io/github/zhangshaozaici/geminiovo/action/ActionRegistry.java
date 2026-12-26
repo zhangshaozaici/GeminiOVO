@@ -65,7 +65,7 @@ public final class ActionRegistry {
         "mainhand", "offhand", "head", "chest", "legs", "feet", "auto"
     );
     private static final Set<String> VALID_USE_END_MODES = Set.of("release", "cancel", "hold");
-    private static final Set<String> AUTO_EQUIP_ACTIONS = Set.of("break_block", "place_block", "harvest_blocks");
+    private static final Set<String> AUTO_EQUIP_ACTIONS = Set.of("break_block", "place_block", "harvest_blocks", "use_block");
     private static final Set<String> SKIP_IF_AIR_ACTIONS = Set.of("break_block", "harvest_blocks");
     public static final Set<String> SKIPPABLE_ON_FAIL_ACTIONS = Set.of("break_block", "harvest_blocks");
     public static final Set<String> LOCAL_WATCH_WAKE_TYPES = Set.of(
@@ -239,7 +239,7 @@ public final class ActionRegistry {
             "break_block", "world", false, false, true, true, true, false,
             ActionRegistry::validateRequirePos,
             UnaryOperator.identity(),
-            "Break an unprotected block using break_budget. ensure=true skips existing air and rechecks at settlement. on_fail='skip' handles a miss before any write."
+            "Break an unprotected block using break_budget. auto_equip=true chooses a usable tool, optionally of exact item_id. ensure=true skips existing air and rechecks at settlement. on_fail='skip' handles a miss before any write."
         ));
         register(m, new ActionSpec(
             "place_block", "world", false, true, true, true, false, true,
@@ -251,7 +251,7 @@ public final class ActionRegistry {
             "use_block", "world", false, true, true, true, false, false,
             ActionRegistry::validateUseBlock,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Right-click pos. use_ticks holds native use until release (default) or cancel, otherwise repeats each 4 ticks after verified changes. item_id requires that held item. empty_hand=true instead keeps the main hand empty via a free slot, even after pickups. Stop on target/menu changes or unexpected hand changes. Optional face plus aim uses block-local u,v (N/S=x,y E/W=z,y up/down=x,z), tolerance defaults to 1/16. View limits in degrees."
+            "Right-click pos. use_ticks holds native use until release (default) or cancel, otherwise repeats each 4 ticks after verified changes. item_id requires that held item. For one main-hand click, auto_equip=true selects a usable tool of that exact ID and allows one distinct spare only after verified rejection. empty_hand=true instead keeps the main hand empty via a free slot, even after pickups. Stop on target/menu changes or unexpected hand changes. Optional face plus aim uses block-local u,v (N/S=x,y E/W=z,y up/down=x,z), tolerance defaults to 1/16. View limits in degrees."
         ));
         register(m, new ActionSpec(
             "select_hotbar", "inventory", false, true, false, false, false, false,
@@ -394,7 +394,7 @@ public final class ActionRegistry {
             Map.of("click_type", "PICKUP"), List.of(),
             Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
         md.put("break_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "aim", "ensure", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_clear", "allow_place"),
+            List.of("face", "aim", "ensure", "item_id", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_clear", "allow_place"),
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
             List.of(), Map.of("id", "bb1", "type", "break_block", "pos", pos)));
         md.put("place_block", new ActionMetadata(List.of("pos"),
@@ -403,8 +403,8 @@ public final class ActionRegistry {
             List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand",
                 "face", "up", "require_space", true)));
         md.put("use_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "aim", "hand", "item_id", "empty_hand", "sneak", "auto_approach", "allow_clear", "allow_place", "use_ticks", "end_mode"),
-            Map.of("hand", "main_hand", "auto_approach", true),
+            List.of("face", "aim", "hand", "item_id", "empty_hand", "sneak", "auto_approach", "auto_equip", "allow_clear", "allow_place", "use_ticks", "end_mode"),
+            Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false),
             List.of(), Map.of("id", "ub1", "type", "use_block", "pos", pos, "face", "north", "hand", "main_hand")));
         md.put("select_hotbar", new ActionMetadata(List.of("hotbar_slot"), Map.of(), List.of(),
             Map.of("id", "sh1", "type", "select_hotbar", "hotbar_slot", 0)));
@@ -707,6 +707,11 @@ public final class ActionRegistry {
         }
         if (s.itemTag() != null || (s.itemId() != null && !isExactResourceId(s.itemId()))) {
             return "use_block requires an exact held item_id or empty_hand=true";
+        }
+        if (Boolean.TRUE.equals(s.autoEquip()) && (s.itemId() == null || requiresEmptyHand(s)
+            || (s.useTicks() != null && s.useTicks() != 0)
+            || (s.hand() != null && !"main_hand".equalsIgnoreCase(s.hand().trim())))) {
+            return "use_block auto_equip requires an exact tool item_id and a single main_hand click";
         }
         if (s.useTicks() != null && s.useTicks() < 0) return "use_block requires non-negative use_ticks";
         Object end = s.rawExtras().get("end_mode");

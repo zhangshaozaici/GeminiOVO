@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verifyTools } from "./tools.mjs";
 
 const pos = { x: 0, y: -61, z: 2 };
 
@@ -113,6 +114,7 @@ export async function verifyHeld(ctx) {
   check(eaten.status === "completed" && !ended.active && ended.count === 1 &&
     food.receipt.operations.length === 1 && food.receipt.operations[0].effects === "confirmed",
     "natural completion consumes one item and does not start another press");
+  await verifyTools(ctx);
 }
 
 export async function verifyModded(ctx) {

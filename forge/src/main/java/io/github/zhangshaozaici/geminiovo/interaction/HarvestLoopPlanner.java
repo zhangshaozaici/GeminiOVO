@@ -314,13 +314,13 @@ public final class HarvestLoopPlanner {
         if (Math.abs(speedA - speedB) > SPEED_EPSILON) {
             return Double.compare(speedB, speedA);
         }
-        int swapCmp = Integer.compare(a.slotKind().swapCost(), b.slotKind().swapCost());
-        if (swapCmp != 0) {
-            return swapCmp;
-        }
         int durCmp = Integer.compare(b.remainingDurability(), a.remainingDurability());
         if (durCmp != 0) {
             return durCmp;
+        }
+        int swapCmp = Integer.compare(a.slotKind().swapCost(), b.slotKind().swapCost());
+        if (swapCmp != 0) {
+            return swapCmp;
         }
         int menuCmp = Integer.compare(a.menuSlotIndex(), b.menuSlotIndex());
         if (menuCmp != 0) {

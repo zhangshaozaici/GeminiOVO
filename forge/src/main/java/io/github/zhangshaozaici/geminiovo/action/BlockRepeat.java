@@ -11,14 +11,22 @@ import javax.annotation.Nullable;
 
 /** Frozen after each settled press. Never retain a live target, ray or menu across ticks. */
 public record BlockRepeat(long nextTick, int remainingTicks, String dimension, String state,
-                          PacketEvidenceBus.SlotItemSnapshot held) {
+                          PacketEvidenceBus.SlotItemSnapshot held, int slot) {
     static final int INTERVAL = 4;
+
+    public BlockRepeat(long nextTick, int remainingTicks, String dimension, String state, PacketEvidenceBus.SlotItemSnapshot held) {
+        this(nextTick, remainingTicks, dimension, state, held, held.slot());
+    }
+
+    static int handSlot(CompanionPlayer player, InteractionHand hand) {
+        return hand == InteractionHand.MAIN_HAND ? player.getInventory().selected : 40;
+    }
 
     static BlockRepeat afterClick(ServerLevel level, CompanionPlayer player, InteractionHand hand,
                                   BlockPosDto pos, long tick, int remaining) {
         return new BlockRepeat(tick + INTERVAL, remaining - INTERVAL, AccessPolicy.dimensionIdOf(level),
             level.getBlockState(pos.toBlockPos()).toString(),
-            PacketEvidenceBus.captureItemStack(-1, player.getItemInHand(hand)));
+            PacketEvidenceBus.captureItemStack(-1, player.getItemInHand(hand)), handSlot(player, hand));
     }
 
     boolean matchesTarget(ServerLevel level, BlockPosDto pos) {

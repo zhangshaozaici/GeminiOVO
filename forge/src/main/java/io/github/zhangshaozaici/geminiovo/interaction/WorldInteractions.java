@@ -155,6 +155,8 @@ public final class WorldInteractions {
         public final int sequence;
         public final String initialToolId;
         public final int initialHotbarSlot;
+        private ItemStack pressedStack;
+        private ItemStack initialStack;
         public float progress;
         public boolean started;
         public int ticksElapsed;
@@ -245,8 +247,18 @@ public final class WorldInteractions {
         @Nullable String beforeBlockId,
         @Nullable String expectedAfterBlockId,
         boolean placedSideEffect,
-        @Nullable BlockChange change
+        @Nullable BlockChange change,
+        boolean rejectedUnchanged
     ) {
+        public ActionResult(Status status, String detail, @Nullable String beforeBlockId,
+                            @Nullable String expectedAfterBlockId, boolean placedSideEffect, @Nullable BlockChange change) {
+            this(status, detail, beforeBlockId, expectedAfterBlockId, placedSideEffect, change, false);
+        }
+
+        public ActionResult withDetail(String text) {
+            return new ActionResult(status, text, beforeBlockId, expectedAfterBlockId, placedSideEffect, change, rejectedUnchanged);
+        }
+
         public ActionResult(Status status, String detail, @Nullable String beforeBlockId,
                             @Nullable String expectedAfterBlockId, boolean placedSideEffect) {
             this(status, detail, beforeBlockId, expectedAfterBlockId, placedSideEffect, null);
@@ -439,9 +451,14 @@ public final class WorldInteractions {
         String currentToolId = PacketEvidenceBus.itemIdOf(companion.getMainHandItem());
         int currentHotbarSlot = companion.getInventory().selected;
         if (existingSession != null && existingSession.started
-            && (!existingSession.targetPos.equals(pos)
-                || !Objects.equals(existingSession.initialToolId, currentToolId)
-                || existingSession.initialHotbarSlot != currentHotbarSlot)) {
+            && (existingSession.initialHotbarSlot != currentHotbarSlot
+                || existingSession.pressedStack != companion.getMainHandItem()
+                || !ItemStack.matches(existingSession.initialStack, companion.getMainHandItem()))) {
+            abortBlockBreak(companion, level, existingSession);
+            return new BreakTickResult(Status.ABORTED,
+                "Tool changed mid-break; inspect inventory and aim before starting a new break", null);
+        }
+        if (existingSession != null && existingSession.started && !existingSession.targetPos.equals(pos)) {
             abortBlockBreak(companion, level, existingSession);
             existingSession = null;
         }
@@ -505,6 +522,8 @@ public final class WorldInteractions {
             companion.swing(InteractionHand.MAIN_HAND, true);
             int seq = ACTION_SEQ.getAndIncrement();
             BreakSession session = new BreakSession(pos, effectiveFace, currentBlockId, seq, currentToolId, currentHotbarSlot);
+            session.pressedStack = companion.getMainHandItem();
+            session.initialStack = session.pressedStack.copy();
             companion.gameMode.handleBlockBreakAction(
                 mcPos,
                 ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
@@ -1132,6 +1151,7 @@ public final class WorldInteractions {
             return new ActionResult(Status.FAILED, "Hand changed before use_block", check.beforeBlockId(), null);
         }
         InteractionResult result = companion.gameMode.useItemOn(companion, level, held, effectiveHand, hit);
+        boolean rejected = result == InteractionResult.FAIL;
         companion.inventoryMenu.broadcastChanges();
         if (companion.containerMenu != null) {
             companion.containerMenu.broadcastChanges();
@@ -1213,13 +1233,15 @@ public final class WorldInteractions {
                 change
             );
         }
-        return new ActionResult(
-            Status.FAILED,
-            "useItemOn caused no change at " + pos.key() + " (" + result + ")",
-            check.beforeBlockId(),
-            null,
-            placedSideEffect
-        );
+        // PASS (even with a later failed air-use), acceptance and incomplete reads never authorize another click.
+        boolean complete = !targetBefore.hasBlockEntity() || beBefore != null;
+        for (int i = 0; i < dirs.length && complete; i++) {
+            complete = neighborsBefore[i] != null && level.hasChunkAt(mcPos.relative(dirs[i]));
+        }
+        return new ActionResult(Status.FAILED, "useItemOn caused no change at " + pos.key() + " (" + result + ")",
+            check.beforeBlockId(), null, placedSideEffect, null, rejected && complete && !placedSideEffect
+                && !companion.isUsingItem() && held == companion.getItemInHand(effectiveHand)
+                && companion.containerMenu == companion.inventoryMenu && companion.inventoryMenu.getCarried().isEmpty());
     }
 
     private static boolean hasNewDrop(ServerLevel level, AABB area, List<ItemEntity> before) {
