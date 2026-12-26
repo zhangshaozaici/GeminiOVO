@@ -75,6 +75,7 @@ export async function verifyHeld(ctx) {
     "explicit cancellation ends one sustained use without another arrow or press");
   for (const [reason, perturbation] of [
     ["switch", "item replace entity @a weapon.mainhand with minecraft:bow{Damage:2}"],
+    ["target", "setblock 0 -61 2 minecraft:stone"],
     ["obstacle", "fill 0 -60 1 0 -58 1 minecraft:stone"]
   ]) {
     const started = await call("plan_submit", { request_id: reason, steps: [draw] });

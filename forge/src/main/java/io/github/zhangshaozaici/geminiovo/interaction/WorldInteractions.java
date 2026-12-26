@@ -1123,7 +1123,7 @@ public final class WorldInteractions {
         // PASS can itself start native use. Never press a second time after that transition.
         if (changes.isEmpty() && !companion.isUsingItem() && result == InteractionResult.PASS && canFallbackToItemUse) {
             ItemStack currentHeld = companion.getItemInHand(effectiveHand);
-            if (!companion.isRemoved()
+            if (!companion.isRemoved() && currentHeld == held
                 && !currentHeld.isEmpty()
                 && PacketEvidenceBus.captureItemStack(-1, currentHeld).equals(handBefore)) {
                 result = companion.gameMode.useItem(companion, level, currentHeld, effectiveHand);

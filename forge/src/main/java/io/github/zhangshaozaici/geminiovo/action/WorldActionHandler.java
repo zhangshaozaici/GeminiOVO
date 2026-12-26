@@ -25,6 +25,7 @@ import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.Vec3;
@@ -55,7 +56,7 @@ public final class WorldActionHandler {
     private int aimWaitTicks = 0;
     private int placeLeanTicks = 0;
     @Nullable private BlockRepeat repeat;
-    private record HeldClick(long until, PacketEvidenceBus.SlotItemSnapshot handAfterPress,
+    private record HeldClick(long until, Block target, PacketEvidenceBus.SlotItemSnapshot handAfterPress,
                              String op, WorldInteractions.EffectOutcome effect) {}
     @Nullable private HeldClick heldClick;
     private int supportRelocateTicks = 0;
@@ -827,14 +828,14 @@ public final class WorldActionHandler {
         }
         int remaining = repeat == null ? (step.useTicks() == null ? 0 : step.useTicks()) : repeat.remainingTicks();
         if (companion.isUsingItem() && companion.getUsedItemHand() == hand) {
+            companion.startSustainedItemUse(hand, 0, false);
             exec.stepState.activeSustainedUse = true;
             if (res.ok()) {
-                companion.startSustainedItemUse(hand, 0, false);
                 companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
                 exec.markWorldWrite(currentTick);
                 var effect = WorldInteractions.classifyActionEffect(res);
                 String op = exec.recordBlockOp("use_block", "target", effect, res.detail(), currentTick, res.change());
-                heldClick = new HeldClick(currentTick + Math.max(1, remaining),
+                heldClick = new HeldClick(currentTick + Math.max(1, remaining), beforeBlock,
                     PacketEvidenceBus.captureItemStack(-1, companion.getUseItem()), op, effect.outcome());
                 repeat = null;
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), op, effect.outcome());
@@ -860,7 +861,8 @@ public final class WorldActionHandler {
         var pos = step.targetPos();
         var kind = TargetReachPolicy.ActionKind.USE_BLOCK;
         boolean active = player.isUsingItem();
-        if (active && (player.getUsedItemHand() != hand || player.containerMenu != player.inventoryMenu
+        if (active && (!level.getBlockState(pos.toBlockPos()).is(press.target())
+            || player.getUsedItemHand() != hand || player.containerMenu != player.inventoryMenu
             || !player.inventoryMenu.getCarried().isEmpty()
             || exec.accessPolicy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED
             || !TargetReachPolicy.resolveLookHitLive(level, player, kind, pos, null, face, null,
