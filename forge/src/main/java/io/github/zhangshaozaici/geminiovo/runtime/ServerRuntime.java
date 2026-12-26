@@ -1275,7 +1275,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
             toolDef("observe", "decision: active or last settled job, optional job_id, watch_items and include_menu. Expand via plan_query(job_id,detail=full). Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, exact block_pos also returns current cell and detection tick, radius box or item_filter before/after, source, job_id, limit <=64. Check stale, unreadable, truncated and history_incomplete (older entries expired).",
                 observeProps, List.of("scope")),
-            toolDef("plan_submit", "Batch authorized steps or for_each_pos with request_id and budgets. wait_s=15, after, compact=true and want_delta=true give one brief_state.job with job_id, status, step_input, delivery and reusable position_sets. Use this result directly. Never replay unknown effects or timeouts.",
+            toolDef("plan_submit", "Batch authorized steps or for_each_pos with request_id and budgets. wait_s=15, after, compact=true and want_delta=true give one brief_state.job with job_id, status, step_input, delivery and reusable position_sets. Use observe(scope=decision) for fixed/upper requirements, inventory_gap, attempts and options. Never replay unknown effects or timeouts.",
                 Map.of(
                     "request_id", Map.of("type", "string"),
                     "goal", Map.of("type", "string"),
@@ -2171,6 +2171,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         boolean needsInventory = !watch.isEmpty() || input != null && (
             input.objective() != null && !input.objective().inventory().isEmpty()
             || input.step() != null && input.step().itemId() != null
+            || input.requirements() != null && !input.requirements().getFixed().getItems().isEmpty()
             || DecisionObservation.supplyItem(selected) != null);
         var inventory = present && needsInventory ? actionControl.inventorySnapshot(comp) : null;
         out.putAll(DecisionObservation.read(jobId, selected, readable, watch, inventory == null ? null : inventory.mainCounts()));

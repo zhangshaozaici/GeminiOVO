@@ -7,6 +7,7 @@ import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting;
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
+import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
 import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions.EffectOutcome;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.DecisionTraceView;
@@ -24,6 +25,7 @@ import io.github.zhangshaozaici.geminiovo.perception.WorldObservation;
 import io.github.zhangshaozaici.geminiovo.planning.PlanDecision;
 import io.github.zhangshaozaici.geminiovo.planning.Objective;
 import io.github.zhangshaozaici.geminiovo.planning.PlanEngine;
+import io.github.zhangshaozaici.geminiovo.planning.PlanDemand;
 import io.github.zhangshaozaici.geminiovo.planning.PlanModifyResult;
 import io.github.zhangshaozaici.geminiovo.planning.PlanState;
 import io.github.zhangshaozaici.geminiovo.planning.PlanTickInput;
@@ -300,6 +302,7 @@ public final class ActionControl {
         @Nullable private PositionSets batches;
         private Map<String, PositionSets.Published> positionSets = Map.of();
         private ObjectiveController.Memory objectiveMemory;
+        private final Deque<Map<String, String>> attempts = new ArrayDeque<>();
         public final String jobId;
         public final String requestId;
         public final String payloadHash;
@@ -419,15 +422,17 @@ public final class ActionControl {
     /** Inputs frozen alongside the receipt, including remaining authorizations for the published revision. */
     public record DecisionInputs(@Nullable Objective objective, @Nullable PlanStepDto step, boolean started,
                                  @Nullable Integer remainingSteps, @Nullable Integer remainingTicks,
-                                 boolean historyTruncated) {
-        static DecisionInputs from(PlanState state, boolean historyTruncated) {
+                                 boolean historyTruncated, @Nullable PlanDemand requirements,
+                                 List<Map<String, String>> attempts) {
+        static DecisionInputs from(JobEntry entry, boolean historyTruncated) {
+            var state = entry.state;
             var budget = state.getBudget();
             int index = state.getStepIndex();
             var step = index >= 0 && index < state.getSteps().size() ? state.getSteps().get(index) : null;
             return new DecisionInputs(state.getObjective(), step, state.getStepStarted(),
                 budget.maxSteps() > 0 ? Math.max(0, budget.maxSteps() - state.getExecutedActionCount()) : null,
                 budget.maxTicks() > 0 ? Math.max(0, budget.maxTicks() - state.getTicksElapsed()) : null,
-                historyTruncated);
+                historyTruncated, PlanDemand.remaining(state), List.copyOf(entry.attempts));
         }
     }
 
@@ -1109,7 +1114,7 @@ public final class ActionControl {
             receiptVersion,
             entry.blockGoals, entry.positionSets, entry.blockInput, entry.scope,
             journal.budgetBalance(entry.jobId, entry.state.getBudget().breakBudget() - entry.pathClearBlocksUsed,
-                entry.state.getBudget().placeBudget()), DecisionInputs.from(entry.state, journal.historyTruncated(entry.jobId))
+                entry.state.getBudget().placeBudget()), DecisionInputs.from(entry, journal.historyTruncated(entry.jobId))
         );
         publishedJobSnapshots.put(entry.jobId, snap);
         // Only the foreground transition changes the default decision. A later pickup,
@@ -2146,7 +2151,7 @@ public final class ActionControl {
 
                 Objective.Advice advice = null;
                 if (curState.getObjective() != null && currentPlanStep == null && !cancelling
-                    && companion != null && companion.isAlive() && latestReceipt.pendingUnknownCount() == 0) {
+                    && companion != null && companion.isAlive() && !latestReceipt.hasUnresolvedEffects()) {
                     try {
                         advice = objectives.decide(curState, entry.objectiveMemory, companion, level,
                             invSnap.mainCounts(), accessPolicy, currentTick);
@@ -2155,6 +2160,16 @@ public final class ActionControl {
                         advice = Objective.Advice.blocked(PauseReason.RECIPE_UNAVAILABLE,
                             "Failed to inspect objective inputs: " + failure.getClass().getSimpleName());
                     }
+                }
+                var mainStock = companion == null ? null : invSnap.mainCounts();
+                // With an empty hand the current target may already forbid placement. Keep
+                // the executor's more specific denial instead of blaming inventory.
+                if (mainStock != null && !curState.getStepStarted() && currentPlanStep != null
+                    && "place_block".equals(currentPlanStep.type()) && !currentPlanStep.ensureBlock()
+                    && currentPlanStep.targetPos() != null && currentPlanStep.itemId() != null
+                    && !mainStock.containsKey(currentPlanStep.itemId())
+                    && WorldInteractions.placementDenial(level, accessPolicy, currentPlanStep.targetPos(), remPlace) != null) {
+                    mainStock = null;
                 }
                 PlanTickInput input = new PlanTickInput(
                     worldId,
@@ -2193,7 +2208,8 @@ public final class ActionControl {
                     ownerSameDim,
                     inventoryChangeSeq,
                     menuChangeSeq,
-                    advice
+                    advice,
+                    mainStock
                 );
 
                 PlanTickOutput output = PlanEngine.tick(curState, input);
@@ -2213,6 +2229,8 @@ public final class ActionControl {
                 if (decision instanceof PlanDecision.IssueAction issue) {
                     if ((companion != null || driverMode) && !cancelling) {
                         PlanStepDto nextStep = issue.getStep();
+                        if (entry.attempts.size() == 4) entry.attempts.removeFirst();
+                        entry.attempts.addLast(Map.of("step_id", nextStep.id(), "type", nextStep.type()));
                         entry.blockInput = switch (nextStep.type()) {
                             case "place_block", "break_block", "use_block" ->
                                 new BlockInput(issue.getStepIndex(), nextStep, "not_issued", null, null);

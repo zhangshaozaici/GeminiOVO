@@ -350,6 +350,10 @@ public final class ReceiptModels {
             operations = operations == null ? List.of() : List.copyOf(operations);
         }
 
+        public boolean hasUnresolvedEffects() {
+            return effects == EffectsState.UNKNOWN || pendingUnknownCount > 0;
+        }
+
         public static JobReceiptView empty() {
             return new JobReceiptView(
                 EffectsState.NONE,
