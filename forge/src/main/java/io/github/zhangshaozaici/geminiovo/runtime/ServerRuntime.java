@@ -1283,7 +1283,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "watch_items", watch,
                     "compact", Map.of("type", "boolean"),
                     "wait_s", Map.of("type", "number", "minimum", 0, "maximum", 45),
-                    "after", Map.of("type", "integer", "minimum", 0, "description", "Pass the last processed event cursor. On STALE_INTENT read owner messages and confirmed progress before choosing again. Defaults to request arrival."),
+                    "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed cursor. Defaults to acknowledged progress in automatic mode, otherwise request arrival. On STALE_INTENT read messages and progress again."),
                     "objective", Map.of("type", "object", "additionalProperties", false,
                         "description", "Instead of steps, require final main inventory counts, held item and/or feet cell. Only allow_craft permits spending materials. pickup_radius enables filtered nearby pickups.",
                         "properties", Map.of("inventory", Map.of("type", "object", "additionalProperties", integer),
@@ -1307,7 +1307,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 ), List.of("job_id", "expected_rev", "tail_steps")),
             toolDef("stop", "Cancel current and queued work and release inputs. Fresh plans can start immediately.",
                 Map.of("reason", Map.of("type", "string")), List.of()),
-            toolDef("get_events", "Idle: wait_mode=initiative returns a new idle_scene. Submit that scene_id with your plan. Active: attention with job_id, summary, compact and same watch_items. base_id=last brief_state.snapshot_id for scoped changes. Handle owner messages and resync first.",
+            toolDef("get_events", "Use wait_s alone to resume the task and its watch_items. Acknowledge processed batches via ack_cursor, deduplicate by seq. Explicit after reads from that position. On resync check status and job, then read from earliest_seq minus one. Opt into idle_scene via wait_mode=initiative. Submit its scene_id. Stop ends initiative. base_id=last brief_state.snapshot_id for scoped changes.",
                 Map.of(
                     "after", Map.of("type", "integer"),
                     "wait_s", Map.of("type", "number"),
@@ -1345,8 +1345,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                                                 List<String> required, boolean quests) {
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
-        if ("plan_submit".equals(name) || "get_events".equals(name)) {
+        if ("plan_submit".equals(name) || "plan_modify".equals(name) || "get_events".equals(name)) {
             properties = new LinkedHashMap<>(properties);
+            properties.put("ack_cursor", Map.of("type", "integer", "minimum", 0, "description",
+                "Confirm a cursor processed in this session. Unconfirmed events replay. Explicit after takes precedence."));
+        }
+        if ("plan_submit".equals(name) || "get_events".equals(name)) {
             properties.put("want_delta", Map.of("type", "boolean", "description",
                 "Start a compact job baseline during a wait. Read job fields only in brief_state.job when present."));
         }
@@ -1383,7 +1387,27 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     @Override
     public Map<String, Object> callTool(String toolName, JsonObject args, McpSessions.Call call) {
-        return dispatchTool(toolName, args, call.observer(), call);
+        if ("get_events".equals(toolName) || "plan_submit".equals(toolName) || "plan_modify".equals(toolName)) {
+            if (call.events() == null && args.has("ack_cursor")) return error("SESSION_REQUIRED", "Initialize before acknowledging events");
+            if (call.events() != null) {
+                try {
+                    Long ack = args.has("ack_cursor") ? eventOffset(args.get("ack_cursor")) : null;
+                    call.events().prepare(toolName, args, ack, (String) cachedBriefStateSnapshot.get("active_job_id"),
+                        eventCursor, "get_events".equals(toolName) ? watchItems(args) : Set.of());
+                } catch (IllegalArgumentException invalid) {
+                    return error("INVALID_PARAMS", invalid.getMessage());
+                }
+            }
+        }
+        var result = dispatchTool(toolName, args, call.observer(), call);
+        if (call.events() != null && Boolean.TRUE.equals(result.get("resync_required"))
+            && result.get("cursor") instanceof Number cursor) {
+            call.events().reconcile(cursor.longValue(), id -> {
+                var job = actionControl.queryJobOffThread(id, null);
+                return job == null || job.status().isSettled();
+            });
+        }
+        return result;
     }
 
     private Map<String, Object> dispatchTool(String toolName, JsonObject args, boolean observerSession,
@@ -1411,6 +1435,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             if (args != null && "initiative".equalsIgnoreCase(optString(args, "wait_mode"))) {
                 if (call == null || args.has("job_id") || args.has("continuation") || server.isSameThread())
                     return error("INVALID_PARAMS", "Use initiative on an idle HTTP controller without job_id");
+                if (call.mutating() && call.events() != null) {
+                    try {
+                        call.events().enableInitiative(decisionCursor(args, eventCursor.currentCursor()));
+                    } catch (IllegalArgumentException invalid) {
+                        return error("INVALID_PARAMS", invalid.getMessage());
+                    }
+                }
                 initiativeWaiters.add(call);
                 try {
                     runOnServerThread(() -> {
@@ -1517,7 +1548,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     case "companion_leave" -> handleCompanionLeave();
                     case "companion_status" -> handleCompanionStatus(args);
                     case "observe" -> handleObserve(args);
-                    case "plan_submit" -> handlePlanSubmit(submission);
+                    case "plan_submit" -> {
+                        var accepted = handlePlanSubmit(submission);
+                        if (call != null && call.events() != null && Boolean.FALSE.equals(accepted.get("deduplicated"))) {
+                            call.events().track((String) accepted.get("job_id"), watchItems(args), eventCursor.currentCursor());
+                        }
+                        yield accepted;
+                    }
                     case "plan_query" -> handlePlanQuery(args);
                     case "plan_modify" -> handlePlanModify(args, modifyReceivedAt);
                     case "stop" -> handleStop(args);

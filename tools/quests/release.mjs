@@ -167,7 +167,11 @@ export async function verifyReleaseServers(ctx) {
   }
   if (ctx.mode === "owner") {
     const { verifyOwner } = await import("../owner/verify.mjs");
-    return run("plain", verifyOwner);
+    const { verifyEventReader } = await import("../verify-cursor.mjs");
+    return run("plain", async flags => {
+      await verifyOwner(flags);
+      await verifyEventReader(flags);
+    });
   }
   await run("plain", plainJourney);
   await run("book", smoke);

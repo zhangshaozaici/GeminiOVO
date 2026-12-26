@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "session", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner", "teams", "held"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "session", "cursor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner", "teams", "held"].includes(mode)) throw Error("Unknown feature");
 if (["owner", "held"].includes(mode) && !process.env.GEMINI_OVO_VERIFY_SERVER)
   throw Error("Set GEMINI_OVO_VERIFY_SERVER to an installed Forge server.");
 if (["quests", "teams"].includes(mode) && !process.env.GEMINI_OVO_QUEST_SERVER)
@@ -135,6 +135,11 @@ async function drive() {
   const status = await call("companion_status");
   check(status.companion_present && status.alive && status.position, "join visible in companion_status");
   let origin = status.position;
+  if (mode === "all" || mode === "cursor") {
+    const { verifyCursor } = await import("./verify-cursor.mjs");
+    await verifyCursor({ home, call, switchSession, check, command: line => child.stdin.write(line + "\n") });
+    await switchSession("verify-geminiovo");
+  }
   if (mode === "all" || mode === "session") {
     const { verifySession } = await import("./verify-session.mjs");
     await verifySession({ endpoint, session, home, call, check, command: line => child.stdin.write(line + "\n") });

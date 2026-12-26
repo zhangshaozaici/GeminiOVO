@@ -33,6 +33,7 @@ public final class McpSessions {
         final String id = UUID.randomUUID().toString();
         final long number;
         final boolean observer;
+        final EventReader events = new EventReader();
         long checked;
         long touched;
 
@@ -138,6 +139,7 @@ public final class McpSessions {
         }
 
         public boolean observer() { return session != null && session.observer; }
+        public EventReader events() { return session == null ? null : session.events; }
         public long controlGeneration() { return started; }
         public boolean mutating() { return mutating; }
 
@@ -165,6 +167,11 @@ public final class McpSessions {
             synchronized (McpSessions.this) {
                 verify();
                 if (session == null) return result;
+                if (Boolean.TRUE.equals(result.get("ok")) && result.get("events") instanceof java.util.List<?> events
+                    && result.get("cursor") instanceof Number cursor && !Boolean.TRUE.equals(result.get("long_poll_busy"))
+                    && !Boolean.TRUE.equals(result.get("resync_required"))) {
+                    session.events.offered(cursor.longValue(), events);
+                }
                 long now = clock.getAsLong();
                 if (!"companion_status".equals(tool) || !Boolean.TRUE.equals(result.get("ok"))) return result;
                 if (started != generation) throw new Rejected(409, "SESSION_CHECK_REQUIRED", "Read companion_status again");
