@@ -804,27 +804,19 @@ public final class WorldActionHandler {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
                 "Block at " + pos.key() + " denied by protection (" + access.wire() + ")"));
         }
-        if (left) {
+        if (left || autoTool) {
             if (exec.accessPolicy.isBlockProtectedForModify(level, pos)) {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
-                    "Left click at " + pos.key() + " is protected"));
+                    step.type() + " at " + pos.key() + " is protected"));
             }
-            if (toolPress == null) toolPress = ToolPress.capture(level, pos.toBlockPos(), companion, face, ToolStage.READY);
-            if (!toolPress.matches(level, pos.toBlockPos(), companion)) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                    "Hand or target changed before left click"));
-            }
-        }
-        if (autoTool) {
-            if (exec.accessPolicy.isBlockProtectedForModify(level, pos)) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.PROTECTION_DENIED,
-                    "Tool use at " + pos.key() + " is protected"));
+            if (left && toolPress == null) {
+                toolPress = ToolPress.capture(level, pos.toBlockPos(), companion, face, ToolStage.READY);
             }
             if (toolPress != null && !toolPress.matches(level, pos.toBlockPos(), companion)) {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                     "Tool or target changed; inspect inventory and target before continuing"));
             }
-            if (toolPress == null || toolPress.stage() == ToolStage.REJECTED) {
+            if (autoTool && (toolPress == null || toolPress.stage() == ToolStage.REJECTED)) {
                 TickOutcome preparing = prepareTool(level, companion, step, currentTick);
                 if (preparing != null) return preparing;
             }
@@ -882,7 +874,8 @@ public final class WorldActionHandler {
             + (beforeStack.hasTag() ? " nbt_hash=" + Integer.toHexString(beforeStack.getTag().hashCode()) : "");
         WorldInteractions.ActionResult res = left
             ? WorldInteractions.leftClickBlock(level, companion, exec.accessPolicy, pos, liveLook.face(), BlockAim.of(step),
-                exec.remainingBreakBudgetSupplier.getAsInt(), () -> !exec.isStoppedSupplier.getAsBoolean() && toolPress.matches(level, pos.toBlockPos(), companion))
+                exec.remainingBreakBudgetSupplier.getAsInt(), () -> !exec.isStoppedSupplier.getAsBoolean()
+                    && toolPress != null && toolPress.matches(level, pos.toBlockPos(), companion))
             : WorldInteractions.useBlockWithHit(level, companion, exec.accessPolicy, pos, face, hand, remainingPlaceBudget,
                 liveLook, held);
         res = res.withDetail(res.detail() + " [" + choice + "]");
@@ -918,8 +911,8 @@ public final class WorldActionHandler {
                 return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()),
                     res.detail(), null, effect.outcome(), res.beforeBlockId()));
             }
-            if (res.change() != null && !res.change().before().blockId().equals(res.change().after().blockId())
-                || res.status() == WorldInteractions.Status.UNKNOWN_EFFECT) {
+            if (res.status() == WorldInteractions.Status.UNKNOWN_EFFECT
+                || (res.change() != null && !res.change().before().blockId().equals(res.change().after().blockId()))) {
                 exec.recordBreakUsed(1);
             }
             exec.markWorldWrite(currentTick);

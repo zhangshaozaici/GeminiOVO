@@ -244,7 +244,7 @@ public final class ActionRegistry {
         register(m, new ActionSpec(
             "left_click_block", "world", false, true, true, true, false, false,
             ActionRegistry::validateBlockClick,
-            UnaryOperator.identity(),
+            s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
             "Left-click once and let go immediately. Main hand only. Optional item_id requires the held item, empty_hand=true clears it first. Optional face + aim uses local u,v (N/S=x,y E/W=z,y up/down=x,z). Instant mining requires break_budget. An accepted tap alone does not confirm a change. Use break_block to keep mining."
         ));
         register(m, new ActionSpec(

@@ -10,7 +10,7 @@ async function act(call, request_id, step = tap, break_budget = 0) {
   return call("plan_query", { job_id: job.job_id });
 }
 
-export async function verifyTap({ call, check, consoleCmd, probe }) {
+export async function verifyTap({ call, check, consoleCmd, probe, sleep }) {
   const description = await call("observe", { scope: "actions", query: tap.type });
   assert.ok(description.actions.actions.some(a => a.type === tap.type && a.example?.type === tap.type));
   consoleCmd("tp @a 0.5 -60 0.5");
@@ -63,6 +63,7 @@ export async function verifyTap({ call, check, consoleCmd, probe }) {
   assert.equal(destroyed.state, "Block{minecraft:air}");
   assert.equal(destroyed.actions, "START");
   assert.equal((await act(call, "instant", tap, 2)).job_id, instant.job_id);
+  assert.equal((await act(call, "instant", { ...tap, hand: "main_hand" }, 2)).job_id, instant.job_id);
   assert.equal((await probe("tap")).actions, "");
   check(true, "one authorized instant break uses one budget unit and a replay never presses again");
 
@@ -82,6 +83,45 @@ export async function verifyTap({ call, check, consoleCmd, probe }) {
     assert.equal((await probe("mining")).ticks, 0);
     check(true, id + " during the Forge press blocks the attack and leaves no mining in progress");
   }
+  consoleCmd("fill 0 -60 1 0 -58 1 air");
+  for (const id of ["switch", "target", "stop"]) {
+    consoleCmd("tp @a 0.5 -60 -12.5");
+    consoleCmd("setblock 0 -60 2 minecraft:redstone_ore");
+    consoleCmd('item replace entity @a weapon.mainhand with minecraft:stick{Sample:"first"}');
+    await probe("tap");
+    let cursor = (await call("get_events")).cursor;
+    const walking = await call("plan_submit", { request_id: "approach-" + id,
+      steps: [{ ...fixed, auto_approach: true }], budget: { break_budget: 1, place_budget: 0 } });
+    let moved = false;
+    for (let i = 0; i < 50 && !moved; i++) {
+      await sleep(50);
+      moved = (await call("companion_status")).position.z >= -11;
+    }
+    assert.ok(moved, id + " must occur during an active approach");
+    if (id === "stop") await call("stop");
+    if (id === "target") consoleCmd("setblock 0 -60 2 minecraft:slime_block");
+    if (id === "switch") consoleCmd('item replace entity @a weapon.mainhand with minecraft:stick{Sample:"second"}');
+    let result;
+    for (let i = 0; i < 6; i++) {
+      const events = await call("get_events", { after: cursor, job_id: walking.job_id, wait_mode: "attention", wait_s: 1 });
+      cursor = events.cursor;
+      result = await call("plan_query", { job_id: walking.job_id });
+      if (!["running", "waiting", "queued"].includes(result.status)) break;
+    }
+    assert.equal(result.status, id === "stop" ? "stopped" : "failed", id + " " + result.detail);
+    assert.equal(result.remaining_break_budget, 1);
+    const now = await probe("tap");
+    assert.equal(now.actions, "");
+    assert.match(now.state, id === "target" ? /slime_block/ : /redstone_ore.*lit=false/);
+    assert.equal((await probe("mining")).ticks, 0);
+    check(true, id + " while approaching prevents the press and leaves the current target intact");
+  }
+  consoleCmd("tp @a 0.5 -60 0.5");
+  await probe("tap");
+  const resume = await act(call, "after-stop", fixed);
+  assert.equal(resume.status, "completed", resume.detail);
+  assert.match((await probe("tap")).state, /redstone_ore.*lit=true/);
+  check(true, "a fresh request immediately after stop operates on the live target");
 }
 
 export async function verifyTapAreas({ call, check, consoleCmd, probe }) {

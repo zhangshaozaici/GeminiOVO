@@ -28,7 +28,8 @@ import java.util.UUID;
 public final class Probe103 {
     private static final UUID OWNER = UUID.fromString(System.getProperty("probe103.owner"));
 
-    private static int starts, launches, miningTicks;
+    private static int starts, launches, miningTicks, lastMiningTick = -1;
+    private static final BlockPos TAP_TARGET = new BlockPos(0, -60, 2);
     private static final List<String> digs = new java.util.ArrayList<>();
     private static final List<String> presses = new java.util.ArrayList<>();
     private static boolean watching, moved;
@@ -36,7 +37,11 @@ public final class Probe103 {
 
     public Probe103() {
         MinecraftForge.EVENT_BUS.addListener((net.minecraftforge.event.entity.player.PlayerEvent.BreakSpeed event) -> {
-            if (event.getPosition().filter(new BlockPos(0, -60, 2)::equals).isPresent()) miningTicks++;
+            int tick = event.getEntity().f_19797_;
+            if (lastMiningTick != tick && event.getPosition().filter(TAP_TARGET::equals).isPresent()) {
+                lastMiningTick = tick;
+                miningTicks++;
+            }
         });
         MinecraftForge.EVENT_BUS.addListener(net.minecraftforge.eventbus.api.EventPriority.LOWEST, true,
             (PlayerInteractEvent.LeftClickBlock event) -> digs.add(event.getAction().name()));
@@ -118,8 +123,7 @@ public final class Probe103 {
 
     private static void act(MinecraftServer server, String op) throws InterruptedException {
         if (op.equals("stock") || op.equals("storage")) {
-            var pos = new BlockPos(0, -60, 2);
-            var block = server.m_129783_().m_7702_(pos);
+            var block = server.m_129783_().m_7702_(TAP_TARGET);
             var result = new JsonObject();
             var provider = (net.minecraftforge.common.capabilities.ICapabilityProvider) block;
             var handler = provider.getCapability(net.minecraftforge.common.capabilities.ForgeCapabilities.ITEM_HANDLER)
@@ -146,7 +150,7 @@ public final class Probe103 {
         }
         if (op.equals("tap")) {
             var result = new JsonObject();
-            result.addProperty("state", server.m_129783_().m_8055_(new BlockPos(0, -60, 2)).toString());
+            result.addProperty("state", server.m_129783_().m_8055_(TAP_TARGET).toString());
             result.addProperty("actions", String.join(",", digs));
             digs.clear();
             System.out.println("PROBE103=" + result);
