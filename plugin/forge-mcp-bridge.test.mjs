@@ -539,3 +539,60 @@ test("an unrelated settlement cannot replace an accepted job, its cursor, or new
     assert.deepEqual(mock.calls.map(c => c.name), ["plan_submit", "get_events"]);
   });
 });
+
+test("old status after expiry cannot clear recovery or turn a disconnected stop into a sessionless write", async () => {
+  const reading = Promise.withResolvers();
+  const delayed = Promise.withResolvers();
+  await withBridge({ hooks: {
+    companion_status: async (_, req, mock) => {
+      if (mock.count("companion_status") > 1) return { ok: true, world_id: "new" };
+      reading.resolve();
+      return delayed.promise;
+    },
+  } }, {}, async (bridge, mock) => {
+    const old = bridge.tool("late", "companion_status");
+    await reading.promise;
+    const original = mock.handle.bind(mock);
+    mock.handle = (req, res) => {
+      mock.handle = original;
+      req.resume();
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: "gone", error: { code: -32001, message: "Session expired" } }));
+    };
+    assert.ok((await bridge.tool("gone", "observe")).rpc.error);
+    delayed.resolve({ ok: true, world_id: "old" });
+    assert.match((await old).rpc.error?.message ?? "", /Session changed/i);
+    assert.match((await bridge.tool("stale", "stop")).rpc.error?.message ?? "", /Session changed/i);
+    assert.match((await bridge.tool("blocked", "say")).rpc.error?.message ?? "", /Session changed/i);
+    assert.equal(mock.count("stop") + mock.count("say"), 0);
+    assert.ok((await bridge.tool("recovered", "companion_status")).payload.ok);
+    assert.ok((await bridge.tool("say", "say")).payload.ok);
+  });
+});
+
+test("queued writes from the old connection cannot run after the new status succeeds", async () => {
+  const started = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  await withBridge({ hooks: { say: args => {
+    if (args.text === "old") { started.resolve(); return done.promise; }
+    return { ok: true };
+  } } }, {}, async (bridge, mock) => {
+    const first = bridge.tool("old", "say", { text: "old" });
+    await started.promise;
+    const queued = bridge.tool("queued", "say", { text: "queued" });
+    const original = mock.handle.bind(mock);
+    mock.handle = (req, res) => {
+      mock.handle = original;
+      req.resume();
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: "gone", error: { code: -32001, message: "Session expired" } }));
+    };
+    assert.ok((await bridge.tool("gone", "observe")).rpc.error);
+    assert.ok((await bridge.tool("fresh", "companion_status")).payload.ok);
+    done.resolve({ ok: true });
+    assert.match((await first).rpc.error?.message ?? "", /Session changed/i);
+    assert.match((await queued).rpc.error?.message ?? "", /Session changed/i);
+    assert.equal(mock.count("say", args => args.text === "queued"), 0);
+    assert.ok((await bridge.tool("new", "say", { text: "new" })).payload.ok);
+  });
+});

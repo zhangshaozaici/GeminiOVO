@@ -29,6 +29,8 @@ export async function withBridge(home, run) {
   });
   try {
     await request("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "play-test", version: "1" } });
+    const status = await request("tools/call", { name: "companion_status", arguments: {} });
+    if (!status.structuredContent?.world_ready) throw Error("Bridge handoff needs a ready world");
     await run(async (name, args, measure) => {
       const result = await request("tools/call", { name, arguments: args });
       if (args.compact && result.structuredContent) throw Error("Repeated bridge JSON");

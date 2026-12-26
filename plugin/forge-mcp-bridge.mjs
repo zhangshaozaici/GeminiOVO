@@ -9,6 +9,7 @@ const endpointPath = path.join(homeDir, "runtime-endpoint.json");
 const tokenPaths = [path.join(homeDir, "mcp-token"), path.join(homeDir, "token")];
 
 let sessionId = null;
+let sessionGeneration = 0;
 let sessionEndpoint = null;
 let lastEndpointKey = null;
 let lastInitialize = null;
@@ -86,11 +87,10 @@ function abortableSleep(ms, signal) {
   });
 }
 
-function isAllowedDuringSessionChange(tool, msg) {
-  if (!tool) return true;
-  if (tool === "stop" || tool === "get_events") return true;
-  if (tool === "observe" || tool === "plan_query" || tool === "companion_status" || tool === "companion_join") return true;
-  return isProtectionListTool(msg);
+function requireCurrentWriter(queuedGeneration) {
+  if (!sessionId || sessionChangePending || queuedGeneration !== sessionGeneration) {
+    throw new Error("Session changed. Check companion_status and prior results before writing.");
+  }
 }
 
 function readEndpoint() {
@@ -117,6 +117,7 @@ function readEndpoint() {
       sessionChangePending = true;
     }
     sessionId = null;
+    sessionGeneration++;
     lastEndpointKey = key;
   }
   return { url, token, key };
@@ -150,8 +151,10 @@ async function post(ep, msg, opts = {}) {
     Authorization: `Bearer ${ep.token}`,
   };
   const initializing = msg.method === "initialize";
+  const generation = initializing ? ++sessionGeneration : sessionGeneration;
   const tool = msg.method === "tools/call" ? msg.params?.name : null;
-  const sentSession = initializing ? null : (sentSessionOverride !== undefined ? sentSessionOverride : sessionId);
+  const sentSession = sentSessionOverride !== undefined ? sentSessionOverride : sessionId;
+  if (sentSession !== sessionId || ep.key !== lastEndpointKey) throw new Error("Session changed. Check companion_status.");
   if (sentSession) headers["MCP-Session-Id"] = sentSession;
   const controller = new AbortController();
   inflight.add(controller);
@@ -162,23 +165,17 @@ async function post(ep, msg, opts = {}) {
       method: "POST", headers, body: JSON.stringify(msg),
       signal: AbortSignal.any(signals),
     });
-    if (initializing && res.ok && ep.key === lastEndpointKey) {
-      sessionId = res.headers.get("mcp-session-id");
-      sessionEndpoint = ep;
-      if (!internal) sessionChangePending = false;
-    } else if (!internal && res.ok && ep.key === lastEndpointKey && (tool === "companion_status" || tool === "companion_join")) {
-      sessionChangePending = false;
+    const body = await res.text();
+    if (generation !== sessionGeneration || sentSession !== sessionId || ep.key !== lastEndpointKey) {
+      throw new Error("Session changed. Check companion_status and prior results before writing.");
     }
-    if (res.status === 404 && sentSession && sessionId === sentSession) {
+    if (res.status === 404 && sentSession) {
       sessionId = null;
+      sessionGeneration++;
       sessionChangePending = true;
     }
+    if (internal && (!res.ok || !body.trim())) throw new Error("Session initialization failed");
     if (res.status === 202 || res.status === 204) return null;
-    const body = await res.text();
-    if (internal) {
-      if (!res.ok || !sessionId) throw new Error("Session initialization failed");
-      return null;
-    }
     if (!body.trim()) {
       if (capture) throw new Error("Empty MCP response (HTTP " + res.status + ")");
       if (msg.id !== undefined) sendRpcError(msg.id, "Empty MCP response (HTTP " + res.status + ")");
@@ -190,6 +187,20 @@ async function post(ep, msg, opts = {}) {
       return null;
     }
     const parsed = JSON.parse(body);
+    if (initializing && res.ok && parsed.result && !parsed.error) {
+      sessionId = res.headers.get("mcp-session-id");
+      sessionEndpoint = ep;
+      if (!sessionId) throw new Error("Session initialization failed");
+      if (sentSession) sessionChangePending = true;
+    }
+    if (internal) {
+      if (!res.ok || !sessionId) throw new Error("Session initialization failed");
+      return null;
+    }
+    if (sentSession && res.ok && tool === "companion_status" && !parsed.result?.isError) {
+      const status = extractToolPayload(parsed);
+      if (status?.ok === true && status.world_ready !== false) sessionChangePending = false;
+    }
     if (capture) {
       if (!res.ok && !parsed.jsonrpc) {
         throw new Error("HTTP " + res.status + ": " + (parsed.error_code || "MCP error"));
@@ -254,19 +265,14 @@ function buildInterruptedResult(payload, after) {
   return out;
 }
 
-async function submitSplitPlan(msg, generation) {
+async function submitSplitPlan(msg, generation, queuedGeneration) {
   if (closing) return null;
   try {
     if (generation !== stopGeneration) {
       throw new Error("Cancelled by a newer stop. Query current state before retrying.");
     }
     const ep = readEndpoint();
-    if (sessionChangePending) {
-      throw new Error("Session changed. Check companion_status and prior results before writing.");
-    }
-    if (!sessionId && lastInitialize) {
-      await ensureSession(ep);
-    }
+    requireCurrentWriter(queuedGeneration);
     if (closing || generation !== stopGeneration) throw new Error("Cancelled by stop");
     const args = msg.params?.arguments ?? {};
     const waitS = args.wait_s;
@@ -420,6 +426,8 @@ rl.on("line", (raw) => {
   const splitSubmit = isSplitPlanSubmit(tool, msg);
   if (stop) stopGeneration++;
   const generation = stopGeneration;
+  const queuedGeneration = sessionGeneration;
+  const write = tool && !readOnly && (!poll || String(msg.params?.arguments?.wait_mode).toLowerCase() === "initiative");
   const run = async () => {
     if (closing) return;
     try {
@@ -428,14 +436,8 @@ rl.on("line", (raw) => {
       }
       if (msg.method === "initialize") lastInitialize = msg;
       const ep = readEndpoint();
-      if (msg.method !== "initialize" && !stop) {
-        if (sessionChangePending && !isAllowedDuringSessionChange(tool, msg)) {
-          throw new Error("Session changed. Check companion_status and prior results before writing.");
-        }
-        if (!sessionId && lastInitialize) {
-          await ensureSession(ep);
-        }
-      }
+      if (write) requireCurrentWriter(queuedGeneration);
+      else if (msg.method !== "initialize" && !sessionId && lastInitialize) await ensureSession(ep);
       if (closing || (generation !== stopGeneration && !poll && !stop)) throw new Error("Cancelled by stop");
       await post(ep, msg);
     } catch (err) {
@@ -454,7 +456,7 @@ rl.on("line", (raw) => {
   } else if (poll || readOnly) {
     void initialized.then(run);
   } else if (splitSubmit) {
-    const submitPromise = serial.then(() => submitSplitPlan(msg, generation));
+    const submitPromise = serial.then(() => submitSplitPlan(msg, generation, queuedGeneration));
     serial = submitPromise.then(() => {});
     void submitPromise.then((ctx) => (ctx ? waitForSplitPlan(ctx) : undefined));
   } else {
