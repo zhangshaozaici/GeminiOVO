@@ -28,7 +28,7 @@ public final class Probe103 {
     private void register(RegisterCommandsEvent event) {
         var command = LiteralArgumentBuilder.<CommandSourceStack>literal("probe103")
             .requires(c -> c.m_81373_() == null && c.m_6761_(4));
-        for (var op : List.of("message", "during", "spoof", "stop", "inspect", "sources")) {
+        for (var op : List.of("message", "during", "spoof", "stop", "inspect", "sources", "overflow")) {
             command.then(LiteralArgumentBuilder.<CommandSourceStack>literal(op).executes(c -> {
                 try {
                     act(c.getSource().m_81377_(), op);
@@ -63,7 +63,7 @@ public final class Probe103 {
             System.out.println("PROBE103=" + result);
             return;
         }
-        boolean spoof = op.equals("spoof");
+        boolean spoof = op.equals("spoof") || op.equals("overflow");
         var host = new ServerPlayer(server, server.m_129783_(),
             new GameProfile(spoof ? UUID.randomUUID() : OWNER, "TestHost"));
         if (op.equals("during")) {
@@ -72,7 +72,10 @@ public final class Probe103 {
             Thread.sleep(1000);
         }
         String message = spoof || op.equals("stop") ? "stop" : "Change of plan";
-        MinecraftForge.EVENT_BUS.post(new ServerChatEvent(host, message, Component.m_237113_(message)));
+        int count = op.equals("overflow") ? 520 : 1;
+        for (int i = 0; i < count; i++) {
+            MinecraftForge.EVENT_BUS.post(new ServerChatEvent(host, message, Component.m_237113_(message)));
+        }
         if (!op.equals("during")) System.out.println("PROBE103=" + new JsonObject());
     }
 }

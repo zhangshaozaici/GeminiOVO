@@ -327,7 +327,8 @@ public final class LocalMcpEndpoint {
             + "用 DELETE 和原 MCP-Session-Id 释放控制，闲置两分钟后重新初始化。" + PLAY_GUIDANCE
             + " plan_submit(request_id,budget,wait_s=30,after,compact=true,watch_items) 一次交目标 objective 或连续 steps。"
             + "用 branch/loop 就地判断，空手右键用 empty_hand=true。读 events、brief_state.job.delivery 和 inventory_counts。"
-            + "有同任务有效摘要就直接决策。等待加 want_delta=true 后从 brief_state.job 取任务号，续等 attention 用该任务号和 base_id=brief_state.snapshot_id。未知效果勿重发。observe 可带 after，只查缺项。");
+            + "get_events(wait_s=30) 续等同任务及关注物品。处理完消息才在等待、提交或修改时传 ack_cursor=上次 cursor，未确认可重读，按 seq 去重。显式 after 优先。"
+            + "增量等待加 want_delta=true，再用 base_id=brief_state.snapshot_id。未知效果勿重发。observe 可带 after，只查缺项。");
         sendJson(ex, 200, jsonRpcResult(idEl, result));
     }
 
