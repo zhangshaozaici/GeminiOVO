@@ -13,7 +13,7 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner", "held"].includes(mode)) throw Error("Unknown feature");
+if (!["all", "doctor", "session", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner", "held"].includes(mode)) throw Error("Unknown feature");
 if (["owner", "held"].includes(mode) && !process.env.GEMINI_OVO_VERIFY_SERVER)
   throw Error("Set GEMINI_OVO_VERIFY_SERVER to an installed Forge server.");
 if (mode === "quests" && !process.env.GEMINI_OVO_QUEST_SERVER)
@@ -63,6 +63,7 @@ async function switchSession(name) {
   if (!response.ok) throw Error("Unable to release isolated MCP controller");
   session = undefined;
   await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name, version: "1" } });
+  check((await call("companion_status")).instance_id === endpoint.instance_id, "new session checked the current world");
 }
 async function seed() {
   await mkdir(home);
@@ -134,6 +135,12 @@ async function drive() {
   const status = await call("companion_status");
   check(status.companion_present && status.alive && status.position, "join visible in companion_status");
   let origin = status.position;
+  if (mode === "all" || mode === "session") {
+    const { verifySession } = await import("./verify-session.mjs");
+    await verifySession({ endpoint, session, home, call, check, command: line => child.stdin.write(line + "\n") });
+    await switchSession("verify-geminiovo");
+    origin = (await call("companion_status")).position;
+  }
   if (mode === "profile") {
     await measure("idle", () => sleep(3000));
     await measure("warm_idle", () => sleep(5000));
@@ -872,7 +879,7 @@ async function drive() {
     checkRouteAfterRestart = await verifyReroute({ call, check, child });
     origin = (await call("companion_status")).position;
   }
-  if (mode === "all" || mode === "stop" || mode === "memory" || mode === "reroute" || mode === "journey") {
+  if (mode === "all" || mode === "stop" || mode === "session" || mode === "memory" || mode === "reroute" || mode === "journey") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });
     await call("stop");
     const state = await call("companion_status");
@@ -887,12 +894,20 @@ async function drive() {
     const persisted = await readFile(path.join(dir, "world", "data", "geminiovo_world.dat"));
     check(persisted.length > 0, "companion history saved before server shutdown");
     const instance = endpoint.instance_id;
+    const retired = session;
     const world = endpoint.world_id;
     await shutdown();
     await rm(endpointFile, { force: true });
     await launch();
     await doctor(true);
     check(instance !== endpoint.instance_id && world === endpoint.world_id, "same saved world in a new server process");
+    if (mode === "session" || mode === "all") {
+      const response = await fetch(endpoint.url, { method: "POST", signal: AbortSignal.timeout(3000),
+        headers: { Authorization: "Bearer " + endpoint.token, "Content-Type": "application/json", "MCP-Session-Id": retired },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "stop", arguments: {} } }) });
+      check(response.status === 404 && (await response.json()).error?.data?.error_code === "SESSION_EXPIRED",
+        "a pre-restart controller cannot write to the new instance");
+    }
     await call("companion_join");
     check((await nextPlan("after-restart")).status === "completed", "fresh work runs after restart without resume");
     if (checkRouteAfterRestart) await checkRouteAfterRestart();

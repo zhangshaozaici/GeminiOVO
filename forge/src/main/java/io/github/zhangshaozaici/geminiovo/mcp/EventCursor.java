@@ -254,6 +254,11 @@ public final class EventCursor {
     }
 
     private PollResult poll(long afterSeq, double waitSeconds, String waitMode, boolean summary, String jobId) {
+        return poll(afterSeq, waitSeconds, waitMode, summary, jobId, null);
+    }
+
+    public PollResult poll(long afterSeq, double waitSeconds, String waitMode, boolean summary,
+                           @Nullable String jobId, @Nullable Runnable verifySession) {
         boolean initiative = "initiative".equalsIgnoreCase(waitMode);
         boolean attention = initiative || "attention".equalsIgnoreCase(waitMode);
         double safeWait = Double.isFinite(waitSeconds) ? waitSeconds : 0.0;
@@ -263,6 +268,8 @@ public final class EventCursor {
 
         try {
             while (true) {
+                // Check outside the cursor monitor. The game thread can publish while retiring a session.
+                if (verifySession != null) verifySession.run();
                 synchronized (this) {
                     long earliest = earliestSeqLocked();
                     boolean resyncRequired = isResyncRequiredLocked(afterSeq);

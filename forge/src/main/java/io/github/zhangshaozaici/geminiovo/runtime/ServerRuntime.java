@@ -22,6 +22,7 @@ import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuSession;
 import io.github.zhangshaozaici.geminiovo.mcp.EventCursor;
 import io.github.zhangshaozaici.geminiovo.mcp.LocalMcpEndpoint;
+import io.github.zhangshaozaici.geminiovo.mcp.McpSessions;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ItemView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.DecisionTraceView;
@@ -151,7 +152,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final ActionControl actionControl;
     private final EventCursor eventCursor;
     private final IdleScene idleScene = new IdleScene();
-    private final AtomicInteger initiativeWaiters = new AtomicInteger();
+    private final Set<McpSessions.Call> initiativeWaiters = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private long sceneControlGeneration;
     private final ReceiptVersionTracker receiptVersionTracker = new ReceiptVersionTracker();
     private final LocalMcpEndpoint mcpEndpoint;
     public enum TickIntentOwner {
@@ -609,7 +611,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
         long publishStart = System.nanoTime();
         publishStatusSnapshot();
-        if (initiativeWaiters.get() > 0 && idleScene.due(serverTickCount)) publishIdleScene();
+        if (!initiativeWaiters.isEmpty() && idleScene.due(serverTickCount)
+            && initiativeWaiters.stream().anyMatch(McpSessions.Call::current)) publishIdleScene();
         timings.publish.record(publishStart, serverTickCount);
         timings.tickEnd.record(endStart, serverTickCount);
         if (tickStartNs != 0L) {
@@ -1030,6 +1033,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         try {
             return fut.get(25, TimeUnit.SECONDS);
         } catch (Exception e) {
+            if (e.getCause() instanceof McpSessions.Rejected rejected) throw rejected;
             throw new RuntimeException("Server thread execution failed: " + e.getMessage(), e);
         }
     }
@@ -1037,6 +1041,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     // --- Accessors ---
     public HomePaths getHomePaths() { return homePaths; }
     public OwnerRegistry getOwnerRegistry() { return ownerRegistry; }
+    @Override public UUID boundOwner() { return ownerRegistry.getOwnerUuid(); }
     public AccessPolicy getAccessPolicy() { return accessPolicy; }
     public CompanionStore getCompanionStore() { return companionStore; }
     public PacketEvidenceBus getEvidenceBus() { return evidenceBus; }
@@ -1347,6 +1352,16 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     @Override
     public Map<String, Object> callTool(String toolName, JsonObject args, boolean observerSession) {
+        return dispatchTool(toolName, args, observerSession, null);
+    }
+
+    @Override
+    public Map<String, Object> callTool(String toolName, JsonObject args, McpSessions.Call call) {
+        return dispatchTool(toolName, args, call.observer(), call);
+    }
+
+    private Map<String, Object> dispatchTool(String toolName, JsonObject args, boolean observerSession,
+                                             @Nullable McpSessions.Call call) {
         boolean splitWaitContinuation = isSplitWaitContinuationCall(toolName, args, observerSession);
         if (observerSession) {
             totalRecorderMcpCalls.incrementAndGet();
@@ -1363,30 +1378,35 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     args,
                     () -> runOnServerThread(() -> handleCompanionStatus(new JsonObject())),
                     () -> cachedBriefStateSnapshot,
-                    this::publishedJobSummary
+                    this::publishedJobSummary,
+                    call
                 ));
             }
             if (args != null && "initiative".equalsIgnoreCase(optString(args, "wait_mode"))) {
-                if (args.has("job_id") || args.has("continuation") || server.isSameThread())
+                if (call == null || args.has("job_id") || args.has("continuation") || server.isSameThread())
                     return error("INVALID_PARAMS", "Use initiative on an idle HTTP controller without job_id");
-                initiativeWaiters.incrementAndGet();
+                initiativeWaiters.add(call);
                 try {
                     runOnServerThread(() -> {
-                        if (idleScene.due(serverTickCount)) publishIdleScene();
-                        return null;
+                        ownerRegistry.reload();
+                        return call.onGameThread(() -> {
+                            checkSceneGeneration(call);
+                            if (idleScene.due(serverTickCount)) publishIdleScene();
+                            return null;
+                        });
                     });
-                    var result = handleGetEvents(args);
+                    var result = handleGetEvents(args, call);
                     projectIdleQuests(result);
                     return result;
                 } finally {
-                    initiativeWaiters.decrementAndGet();
+                    initiativeWaiters.remove(call);
                 }
             }
-            return handleGetEvents(args);
+            return handleGetEvents(args, call);
         }
         if ("companion_status".equals(toolName)) {
             Map<String, Object> snap = cachedStatusSnapshot;
-            if (!snap.isEmpty()) {
+            if (!snap.isEmpty() && Objects.equals(snap.get("owner_uuid"), Objects.toString(boundOwner(), null))) {
                 boolean includeMetrics = args != null && args.has("include_metrics") && !args.get("include_metrics").isJsonNull()
                     && args.get("include_metrics").getAsBoolean();
                 if (!includeMetrics) {
@@ -1405,27 +1425,34 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
         if ("plan_submit".equals(toolName)) {
             return encodeBriefDelta(args, dispatchPlanSubmit(eventCursor, args, server.isSameThread(),
-                () -> prepareAndSubmit(args), () -> cachedBriefStateSnapshot, this::publishedJobSummary));
+                () -> prepareAndSubmit(args, call), () -> cachedBriefStateSnapshot, this::publishedJobSummary, call));
         }
         if ("observe".equals(toolName) && args != null && args.has("after")) {
-            var result = observeWithEvents(eventCursor, args, () -> dispatchOnGameThread(toolName, args, null, null));
+            var result = observeWithEvents(eventCursor, args, () -> dispatchOnGameThread(toolName, args, null, null, call));
             filterTaskEvents(result);
             return result;
         }
         if ("companion_join".equals(toolName) && !server.isSameThread()
             && !Boolean.TRUE.equals(cachedStatusSnapshot.get("companion_present"))) {
             try (var pending = new CompanionConnection.Pending()) {
-                return dispatchOnGameThread(toolName, args, null, pending);
+                return dispatchOnGameThread(toolName, args, null, pending, call);
             }
         }
-        return dispatchOnGameThread(toolName, args, null, null);
+        return dispatchOnGameThread(toolName, args, null, null, call);
+    }
+
+    private void checkSceneGeneration(McpSessions.Call call) {
+        if (sceneControlGeneration != call.controlGeneration()) {
+            idleScene.retireProposal();
+            sceneControlGeneration = call.controlGeneration();
+        }
     }
 
     private Map<String, Object> dispatchOnGameThread(String toolName, JsonObject args, @Nullable Submission submission,
-                                                      @Nullable CompanionConnection.Pending pending) {
+                                                      @Nullable CompanionConnection.Pending pending, @Nullable McpSessions.Call call) {
         long enqueued = System.nanoTime();
         long modifyReceivedAt = "plan_modify".equals(toolName) ? eventCursor.currentCursor() : 0;
-        return runOnServerThread(() -> {
+        java.util.function.Supplier<Map<String, Object>> action = () -> {
             timings.queue.record(enqueued, serverTickCount);
             long started = System.nanoTime();
             boolean isProtectionWrite = "protection".equals(toolName)
@@ -1478,11 +1505,22 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     observationStore.invalidateSameTickReads();
                 }
             }
+        };
+        return runOnServerThread(() -> {
+            if (call == null) {
+                if ("companion_join".equals(toolName) || "plan_submit".equals(toolName)) ownerRegistry.reload();
+                return action.get();
+            }
+            if (!call.mutating()) return action.get();
+            ownerRegistry.reload();
+            return call.onGameThread(() -> {
+                checkSceneGeneration(call);
+                return action.get();
+            });
         });
     }
 
     private Map<String, Object> handleCompanionJoin(@Nullable CompanionConnection.Pending pending) {
-        ownerRegistry.reload();
         if (!ownerRegistry.isBound()) {
             return error("OWNER_NOT_BOUND", "Local owner binding missing; bind owner before joining companion");
         }
@@ -2495,6 +2533,16 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         java.util.function.Supplier<Map<String, Object>> briefState,
         java.util.function.Function<String, Map<String, Object>> jobLookup
     ) {
+        return dispatchPlanSubmit(cursor, args, onGameThread, submit, briefState, jobLookup, null);
+    }
+
+    private static Map<String, Object> dispatchPlanSubmit(
+        EventCursor cursor, JsonObject args, boolean onGameThread,
+        java.util.function.Supplier<Map<String, Object>> submit,
+        java.util.function.Supplier<Map<String, Object>> briefState,
+        java.util.function.Function<String, Map<String, Object>> jobLookup,
+        @Nullable McpSessions.Call call
+    ) {
         JsonElement wait = args.get("wait_s");
         JsonElement after = args.get("after");
         double seconds = 0;
@@ -2538,7 +2586,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             case "queued", "running", "waiting" -> true;
             default -> false;
         };
-        EventCursor.PollResult poll = cursor.pollForJob(start, active && !onGameThread ? seconds : 0, jobId);
+        EventCursor.PollResult poll = cursor.poll(start, active && !onGameThread ? seconds : 0, "attention", true,
+            jobId, call == null ? null : call::verify);
         Map<String, Object> result = new LinkedHashMap<>(accepted);
         result.putAll(pollFields(poll));
         Map<String, Object> brief = new LinkedHashMap<>(briefState.get());
@@ -2606,7 +2655,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return processed <= receivedAt ? processed : -1;
     }
 
-    private Map<String, Object> prepareAndSubmit(JsonObject args) {
+    private Map<String, Object> prepareAndSubmit(JsonObject args, @Nullable McpSessions.Call call) {
         long receivedAt = eventCursor.currentCursor();
         long epoch = actionControl.submissionEpoch();
         String owner = (String) cachedStatusSnapshot.get("owner_uuid");
@@ -2651,11 +2700,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException invalid) {
             return error("INVALID_PARAMS", invalid.getMessage());
         }
-        return dispatchOnGameThread("plan_submit", args, submission, null);
+        return dispatchOnGameThread("plan_submit", args, submission, null, call);
     }
 
     private Map<String, Object> handlePlanSubmit(Submission submission) {
-        ownerRegistry.reload();
         CompanionPlayer companion = companionLifecycle.getCompanion();
         if (companion != null) actionControl.invalidateChangedScope(worldId, companion.serverLevel(), serverTickCount, companion);
         if (!ownerRegistry.isBound()) {
@@ -3197,13 +3245,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             && res.get("events") instanceof List<?> evs && !evs.isEmpty();
     }
 
-    private Map<String, Object> handleGetEvents(JsonObject args) {
+    private Map<String, Object> handleGetEvents(JsonObject args, @Nullable McpSessions.Call call) {
         Map<String, Object> res = dispatchGetEvents(
             eventCursor,
             args,
             () -> runOnServerThread(() -> handleCompanionStatus(new JsonObject())),
             () -> cachedBriefStateSnapshot,
-            this::publishedJobSummary
+            this::publishedJobSummary,
+            call
         );
         if (shouldIncrementModelWakeupForGetEvents(args, res)) {
             totalModelWakeups.incrementAndGet();
@@ -3251,6 +3300,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         java.util.function.Supplier<Map<String, Object>> fullStateSupplier,
         java.util.function.Supplier<Map<String, Object>> briefStateSupplier,
         java.util.function.Function<String, Map<String, Object>> jobSummaryLookup
+    ) {
+        return dispatchGetEvents(cursor, args, fullStateSupplier, briefStateSupplier, jobSummaryLookup, null);
+    }
+
+    private static Map<String, Object> dispatchGetEvents(
+        EventCursor cursor,
+        @Nullable JsonObject args,
+        java.util.function.Supplier<Map<String, Object>> fullStateSupplier,
+        java.util.function.Supplier<Map<String, Object>> briefStateSupplier,
+        java.util.function.Function<String, Map<String, Object>> jobSummaryLookup,
+        @Nullable McpSessions.Call call
     ) {
         long after;
         Set<String> watch;
@@ -3303,9 +3363,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         boolean scopedAttention = jobId != null && "attention".equalsIgnoreCase(waitMode);
         if (incremental && !scopedAttention)
             return error("INVALID_PARAMS", "Incremental job feedback requires job_id and wait_mode=attention");
-        EventCursor.PollResult poll = scopedAttention
-            ? cursor.pollForJob(after, waitS, summary, jobId)
-            : cursor.poll(after, waitS, waitMode, summary);
+        EventCursor.PollResult poll = cursor.poll(after, waitS, waitMode, summary,
+            scopedAttention ? jobId : null, call == null ? null : call::verify);
         return projectBriefState(args, formatPollResult(
             cursor,
             poll,

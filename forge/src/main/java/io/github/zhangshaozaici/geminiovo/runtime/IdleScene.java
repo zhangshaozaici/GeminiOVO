@@ -38,6 +38,11 @@ final class IdleScene {
 
     void invalidate() {
         intentVersion++;
+        retireProposal();
+    }
+
+    // Handoff retires an unsubmitted choice without revoking an already authorized job.
+    void retireProposal() {
         previous = null;
         offer = null;
         id = null;
