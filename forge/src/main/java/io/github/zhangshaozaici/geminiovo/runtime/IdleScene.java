@@ -23,6 +23,7 @@ final class IdleScene {
     private static final int RADIUS = 8;
     private static final int MAX_ENTITIES = 48;
     private static final int MAX_KINDS = 8;
+    private static final int SAMPLE_INTERVAL = 20;
     record Facts(BlockPosDto feet, long inventory, int selected, Map<String, Object> signals) {}
     private Facts previous;
     @Nullable private QuestDirections.Offer offer;
@@ -31,9 +32,18 @@ final class IdleScene {
     private long epoch;
     private long intentVersion;
     private long sampledAt = -1;
+    private long resumeSweepAt;
 
     boolean due(long tick) {
-        return previous == null || tick - sampledAt >= 20;
+        return previous == null || tick - sampledAt >= SAMPLE_INTERVAL;
+    }
+
+    void deferSweep(long tick) {
+        resumeSweepAt = tick + SAMPLE_INTERVAL;
+    }
+
+    boolean sweepDeferred(long tick) {
+        return tick < resumeSweepAt;
     }
 
     void invalidate() {
@@ -46,6 +56,7 @@ final class IdleScene {
         previous = null;
         offer = null;
         id = null;
+        resumeSweepAt = 0;
     }
 
     long intentVersion() {
@@ -60,6 +71,7 @@ final class IdleScene {
 
     void consume(@Nullable QuestDirections.Selection selection) {
         id = null;
+        resumeSweepAt = 0;
         if (offer != null) offer = offer.continuing(selection);
     }
 
@@ -89,6 +101,8 @@ final class IdleScene {
         epoch = generation;
         binding = owner;
         id = UUID.randomUUID().toString();
+        // Polling unchanged facts cannot extend the controller's decision interval.
+        deferSweep(tick);
         var event = new LinkedHashMap<>(facts.signals());
         event.put("scene_id", id);
         return event;

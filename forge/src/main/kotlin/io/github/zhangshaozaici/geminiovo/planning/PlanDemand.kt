@@ -110,6 +110,9 @@ class PlanDemand private constructor(val fixed: Cost, val upper: Cost) {
             val stepsLeft = limits.maxSteps - state.executedActionCount
             if (limits.maxSteps > 0 && fixed.steps > stepsLeft) return PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED,
                 short("max_steps", fixed.steps, stepsLeft), "budget_steps_exhausted")
+            // A passive wait issues no input. Recheck the tail after it wakes,
+            // before any action can consume inventory or edit the world.
+            if (tail.first().type == "wait") return null
             editBudget("break_budget", fixed.breaks, limits.breakBudget - state.breakBudgetUsed,
                 input.remainingBreakBudget, "budget_break_exhausted")?.let { return it }
             editBudget("place_budget", fixed.places, limits.placeBudget - state.placeBudgetUsed,
