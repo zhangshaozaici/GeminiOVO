@@ -1,0 +1,78 @@
+package io.github.zhangshaozaici.geminiovo.quest
+
+import com.google.gson.JsonObject
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+
+class QuestReadBoundTest {
+    // Mirrors 2001.4.21 Chapter.isVisible. A visible target witnesses the anyMatch result.
+    class Chapter {
+        val codeString = "000000000000F000"
+        val quests = mutableListOf<Quest>()
+        var isAlwaysInvisible = false
+        fun hasAnyVisibleChildren() = quests.isNotEmpty()
+        fun isValid() = true
+        fun isVisible(team: Progress) = !isAlwaysInvisible && quests.any { it.isVisible(team) }
+    }
+    @Suppress("UNUSED_PARAMETER")
+    class Entry {
+        val codeString = "000000000000F001"
+        val entity = net.minecraft.resources.ResourceLocation.tryParse("minecraft:zombie")
+        val maxProgress = 3L
+        var progress = 0L
+        fun getType() = this
+        fun getTypeId() = "ftbquests:kill"
+        fun isOptionalForProgression(team: Progress) = false
+    }
+    class Quest(val questChapter: Chapter, val codeString: String, var hidden: Boolean) {
+        val rawTitle = "Survey"
+        val tasksAsList = listOf(Entry())
+        fun isVisible(team: Progress): Boolean {
+            team.reads++
+            return !hidden
+        }
+        fun isValid() = true
+        fun hideDetailsUntilStartable() = false
+        fun getRequireSequentialTasks() = false
+    }
+    @Suppress("UNUSED_PARAMETER")
+    class Progress {
+        var reads = 0
+        fun isLocked() = false
+        fun isCompleted(node: Any) = false
+        fun isStarted(node: Quest) = false
+        fun areDependenciesComplete(quest: Quest) = true
+        fun canStartTasks(quest: Quest) = true
+        fun getProgress(task: Entry) = task.progress
+    }
+    class File(val chapters: List<Chapter>, val target: Quest) {
+        fun getChapterGroups() = listOf(this)
+        fun getQuest(id: Long) = target.takeIf { it.codeString.toLong(16) == id }
+    }
+
+    @Test fun `indexed target and idle checks stay bounded behind a long private prefix`() {
+        val chapter = Chapter()
+        repeat(4096) { chapter.quests += Quest(chapter, "%016X".format(it), true) }
+        val target = Quest(chapter, "000000000000F100", false)
+        chapter.quests += target
+        val progress = Progress()
+        val view = FtbView(File(listOf(chapter), target), progress, null)
+        val book = QuestBook { view }
+        val query = JsonObject().apply { addProperty("kind", "nodes"); addProperty("quest_id", target.codeString) }
+        fun nodes() = book.observe(null, query)["nodes"] as List<*>
+        assertEquals(1, nodes().size)
+        assertTrue(QuestNodes.candidate(view, target.codeString).isNotEmpty())
+        assertTrue(QuestNodes.candidates(view, 4).isEmpty())
+        assertTrue(progress.reads <= 66, "read ${progress.reads} nodes across two exact and one bounded idle lookup")
+        chapter.isAlwaysInvisible = true
+        assertTrue(nodes().isEmpty())
+        assertTrue(QuestNodes.candidate(view, target.codeString).isEmpty())
+        chapter.quests.removeAt(0)
+        chapter.quests.add(0, target)
+        assertTrue(QuestNodes.candidates(view, 4).isEmpty())
+        chapter.isAlwaysInvisible = false
+        target.hidden = true
+        assertTrue(nodes().isEmpty())
+        assertTrue(QuestNodes.candidate(view, target.codeString).isEmpty())
+    }
+}

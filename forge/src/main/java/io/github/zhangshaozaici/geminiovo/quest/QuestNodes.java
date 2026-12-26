@@ -87,7 +87,20 @@ final class QuestNodes {
     // isVisible() on a quest alone doesn't protect an always-invisible chapter.
     private static Object find(FtbView view, String code) throws ReflectiveOperationException {
         Object quest = call(view.file(), "getQuest", Long.parseUnsignedLong(code, 16));
-        return quest != null && chapterVisible(view, call(quest, "getQuestChapter")) && view.visible(quest) ? quest : null;
+        return quest != null && visibleQuest(view, quest) ? quest : null;
+    }
+
+    private static boolean visibleQuest(FtbView view, Object quest) throws ReflectiveOperationException {
+        if (!view.visible(quest)) return false;
+        Object chapter = call(quest, "getQuestChapter");
+        if (!(boolean) call(chapter, "isValid") || !(boolean) call(chapter, "hasAnyVisibleChildren")) return false;
+        // In FTB 2001.4.21 the visible child above already satisfies Chapter.isVisible's
+        // anyMatch. Only the unconditional chapter veto remains. Do not rescan its siblings.
+        try {
+            return !(boolean) call(chapter, "isAlwaysInvisible");
+        } catch (NoSuchMethodException unavailable) {
+            return view.visible(chapter);
+        }
     }
 
     private static boolean chapterVisible(FtbView view, Object chapter) throws ReflectiveOperationException {
@@ -174,7 +187,7 @@ final class QuestNodes {
                 Object other = it.next();
                 String type = (String) call(call(other, "getObjectType"), "getId");
                 if (type.equals("quest")) {
-                    if (!chapterVisible(view, call(other, "getQuestChapter")) || !view.visible(other)
+                    if (!visibleQuest(view, other)
                         || !readable(view, other)
                         || (boolean) call(other, before ? "shouldHideDependentLines" : "shouldHideDependencyLines")) continue;
                 } else if (!type.equals("chapter") || !chapterVisible(view, other)) continue;
@@ -199,7 +212,7 @@ final class QuestNodes {
             if (--budget < 0) break;
             for (Object chapter : (List<?>) call(group, "getChapters")) {
                 if (--budget < 0) break pages;
-                if (chapterVisible(view, chapter)) chapters.add(view.quests(chapter).iterator());
+                chapters.add(view.quests(chapter).iterator());
             }
         }
         int examined = 0;
@@ -212,7 +225,7 @@ final class QuestNodes {
                 }
                 if (++examined > 64) return results;
                 Object quest = tasks.next();
-                if (!view.visible(quest)) continue;
+                if (!visibleQuest(view, quest)) continue;
                 var candidate = candidate(view, quest);
                 if (!candidate.isEmpty()) results.add(candidate);
                 if (results.size() >= Math.min(limit, 4)) return results;
