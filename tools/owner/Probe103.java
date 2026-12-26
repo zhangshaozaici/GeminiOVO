@@ -46,6 +46,14 @@ public final class Probe103 {
             if (tag == null || tag.m_128461_("Sample").isEmpty()) return;
             String item = tag.m_128461_("Sample");
             presses.add(item);
+            if (item.equals("replace")) {
+                var replacement = event.getItemStack().m_41777_();
+                replacement.m_41783_().m_128359_("Sample", "other");
+                event.getEntity().m_21008_(event.getHand(), replacement);
+                event.setCancellationResult(InteractionResult.SUCCESS);
+                event.setCanceled(true);
+                return;
+            }
             if (item.startsWith("deny") || item.equals("pass") || item.equals("accepted")) {
                 event.setCancellationResult(item.equals("pass") ? InteractionResult.PASS :
                     item.equals("accepted") ? InteractionResult.SUCCESS : InteractionResult.FAIL);

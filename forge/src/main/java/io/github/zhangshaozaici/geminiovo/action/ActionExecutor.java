@@ -1754,7 +1754,8 @@ public final class ActionExecutor {
             }
             boolean damageable = stack.isDamageableItem();
             int maxDur = damageable ? stack.getMaxDamage() : 0;
-            int remDur = damageable ? Math.max(0, maxDur - stack.getDamageValue()) : 0;
+            int remDur = damageable ? Math.max(0, maxDur - stack.getDamageValue())
+                : stack.getMaxDamage() > 0 ? Integer.MAX_VALUE : 0;
             boolean usable = !damageable || stack.getDamageValue() < maxDur;
             double speed = targetState != null ? stack.getDestroySpeed(targetState) : 1.0;
             boolean canHarvest = targetState == null || !targetState.requiresCorrectToolForDrops()

@@ -239,7 +239,7 @@ public final class ActionRegistry {
             "break_block", "world", false, false, true, true, true, false,
             ActionRegistry::validateRequirePos,
             UnaryOperator.identity(),
-            "Break an unprotected block using break_budget. ensure=true skips existing air and rechecks at settlement. on_fail='skip' handles a miss before any write."
+            "Break an unprotected block using break_budget. auto_equip=true chooses a usable tool, optionally of exact item_id. ensure=true skips existing air and rechecks at settlement. on_fail='skip' handles a miss before any write."
         ));
         register(m, new ActionSpec(
             "place_block", "world", false, true, true, true, false, true,
@@ -394,7 +394,7 @@ public final class ActionRegistry {
             Map.of("click_type", "PICKUP"), List.of(),
             Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
         md.put("break_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "aim", "ensure", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_clear", "allow_place"),
+            List.of("face", "aim", "ensure", "item_id", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_clear", "allow_place"),
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
             List.of(), Map.of("id", "bb1", "type", "break_block", "pos", pos)));
         md.put("place_block", new ActionMetadata(List.of("pos"),

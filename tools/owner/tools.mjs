@@ -22,9 +22,18 @@ export async function verifyTools({ call, consoleCmd, probe, check }) {
   check(true, "same ID equipment selects the healthier instance and preserves the displaced stack");
   const pos = { x: 0, y: -60, z: 2 };
   const click = { type: "use_block", pos, item_id: axe, auto_equip: true, auto_approach: false };
+  for (const [key, extra] of Object.entries({
+    hold: { use_ticks: 8 }, offhand: { hand: "off_hand" }, no_item: { item_id: undefined },
+    empty: { empty_hand: true, item_id: undefined }
+  })) {
+    await assert.rejects(act("invalid-tool-" + key, { ...click, ...extra }), /INVALID_PARAMS/);
+  }
   put("hotbar.0", "deny", 4);
   put("inventory.3", "backup", 5);
   await probe("tools");
+  const tools = (await call("observe", { scope: "inventory" })).inventory.filter(i => i.item_id === axe);
+  assert.deepEqual(tools.map(i => [i.slot, i.damage, i.max_damage]), [[0, 4, 250], [12, 5, 250]]);
+  assert.notEqual(tools[0].nbt_hash, tools[1].nbt_hash);
   const swapped = await act("substitute", click);
   assert.equal(swapped.status, "completed", swapped.detail);
   assert.deepEqual(await probe("tools"), { selected: 0, slot0: "backup/6", slot12: "deny/4",
@@ -33,6 +42,7 @@ export async function verifyTools({ call, consoleCmd, probe, check }) {
   assert.deepEqual(attempts.map(o => o.effects), ["none", "confirmed"]);
   assert.match(attempts[0].detail, /iron_axe.*slot=0.*damage=4/);
   assert.match(attempts[1].detail, /iron_axe.*slot=0.*damage=5/);
+  for (const [index, op] of attempts.entries()) assert.ok(op.detail.includes("nbt_hash=" + tools[index].nbt_hash));
   check(true, "one native rejection permits one authorized, distinct same-ID replacement");
   assert.equal((await act("substitute", click)).job_id, swapped.job_id);
   assert.equal((await probe("tools")).presses, undefined);
@@ -105,6 +115,23 @@ export async function verifyTools({ call, consoleCmd, probe, check }) {
   assert.equal(interrupted.remaining_break_budget, 1);
   assert.match(interrupted.detail, /tool.*changed/i);
   check(true, "replacing only the tool data cancels an active break without transferring progress");
+  put("hotbar.0", "spent", 250, pick);
+  const spent = await probe("tools");
+  assert.equal(spent.slot0, "spent/250");
+  const refused = await act("spent-break", dig);
+  assert.deepEqual(await probe("tools"), spent);
+  assert.equal(refused.remaining_break_budget, 1);
+  assert.match(refused.detail, /usable.*tool/i);
+  check(true, "auto mining refuses a spent tool without losing the block or spending budget");
+  consoleCmd("setblock 0 -60 2 oak_log");
+  put("hotbar.0", "replace", 10);
+  await probe("tools");
+  const held = await act("hold-replace", { type: "use_block", pos, use_ticks: 12, item_id: axe });
+  assert.deepEqual(await probe("tools"), { selected: 0, slot0: "other/10", target: "Block{minecraft:oak_log}",
+    presses: "replace" });
+  assert.equal(held.receipt.operations.filter(o => o.kind === "use_block" && o.effects === "confirmed").length, 1);
+  assert.match(held.receipt.operations.at(-1).detail, /hand.*changed/i);
+  check(true, "an ordinary hold ends when the first click supplies a different stack with the same ID");
   consoleCmd("clear @a");
   consoleCmd("setblock 0 -60 2 air");
 }

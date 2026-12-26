@@ -803,7 +803,9 @@ public final class WorldActionHandler {
         }
         var held = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(hand));
         var handAction = BlockRepeat.checkHand(repeat, held, emptyHand, step.itemId());
-        if (handAction == BlockRepeat.HandAction.STOP || (emptyHand && hand != InteractionHand.MAIN_HAND)) {
+        int slot = BlockRepeat.handSlot(companion, hand);
+        if (handAction == BlockRepeat.HandAction.STOP || (emptyHand && hand != InteractionHand.MAIN_HAND)
+            || (repeat != null && !emptyHand && repeat.slot() != slot)) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 "use_block hand mismatch: holding " + held.itemId()));
         }
@@ -841,9 +843,9 @@ public final class WorldActionHandler {
         exec.stepState.actionIssued = true;
         var previousMenu = companion.containerMenu;
         var beforeBlock = level.getBlockState(pos.toBlockPos()).getBlock();
-        var beforeItem = companion.getItemInHand(hand).getItem();
-        int slot = hand == InteractionHand.MAIN_HAND ? companion.getInventory().selected : 40;
-        String choice = held.itemId() + " slot=" + slot + " damage=" + held.damage();
+        ItemStack beforeStack = companion.getItemInHand(hand);
+        String choice = held.itemId() + " slot=" + slot + " damage=" + held.damage()
+            + (beforeStack.hasTag() ? " nbt_hash=" + Integer.toHexString(beforeStack.getTag().hashCode()) : "");
         WorldInteractions.ActionResult res = WorldInteractions.useBlockWithHit(
             level, companion, exec.accessPolicy, pos, face, hand, remainingPlaceBudget, liveLook, held
         );
@@ -894,7 +896,9 @@ public final class WorldActionHandler {
         }
         if (remaining > BlockRepeat.INTERVAL && res.status() == WorldInteractions.Status.COMPLETED_ACTION
             && !res.placedSideEffect() && previousMenu == companion.inventoryMenu && companion.containerMenu == previousMenu
-            && !companion.isUsingItem() && (emptyHand || companion.getItemInHand(hand).getItem() == beforeItem)
+            && !companion.isUsingItem() && (emptyHand || (beforeStack == companion.getItemInHand(hand)
+                && slot == BlockRepeat.handSlot(companion, hand)
+                && held.itemId().equals(PacketEvidenceBus.itemIdOf(beforeStack))))
             && level.getBlockState(pos.toBlockPos()).is(beforeBlock)) {
             repeat = BlockRepeat.afterClick(level, companion, hand, pos, currentTick, remaining);
             exec.markWorldWrite(currentTick);
@@ -911,7 +915,8 @@ public final class WorldActionHandler {
     private TickOutcome prepareTool(ServerLevel level, CompanionPlayer player, PlanStepDto step, long tick) {
         boolean retry = toolPress != null;
         var inventory = player.getInventory();
-        int slot = SurvivalActionHandler.findInventorySlotForItem(player, step.itemId(), null,
+        String itemId = PacketEvidenceBus.normalizeItemId(step.itemId());
+        int slot = SurvivalActionHandler.findInventorySlotForItem(player, itemId, null,
             retry ? player.getMainHandItem() : null);
         if (slot < 0 || inventory.getItem(slot).getMaxDamage() <= 0) {
             return exec.finishStep(player, new TickOutcome(StepExecutionStatus.FAILED,
@@ -922,7 +927,7 @@ public final class WorldActionHandler {
         int selected = inventory.selected;
         var before = ToolPress.capture(level, step.targetPos().toBlockPos(), player,
             retry ? toolPress.face() : null, retry ? ToolStage.SPARE : ToolStage.READY);
-        var equipped = exec.survivalHandler.equipSlot(level, player, step.id(), step.itemId(), null, slot, tick);
+        var equipped = exec.survivalHandler.equipSlot(level, player, step.id(), itemId, null, slot, tick);
         if (!equipped.ok()) return exec.finishStep(player, equipped.outcome());
         int target = equipped.targetHotbar();
         toolPress = new ToolPress(before.dimension(), before.target(), before.blockData(), before.face(),
@@ -933,7 +938,7 @@ public final class WorldActionHandler {
         }
         if (slot == selected) return null;
         exec.invalidateBorrowedScaffoldForHotbarSelection(target);
-        exec.recordExplicitToolSelection(player, step.itemId(), target);
+        exec.invalidateBorrowedScaffoldForSlot(slot);
         return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Rechecking selected tool and aim", equipped.opId());
     }
 
@@ -1396,9 +1401,12 @@ public final class WorldActionHandler {
         if ("explicit_tool_cannot_harvest".equals(choice.reason())) {
             return stopHarvest(companion, "explicit_tool_cannot_harvest", StepExecutionStatus.FAILED, null);
         }
+        if (choice.candidate() == null && (requiresCorrect || !ActionExecutor.isStackUsable(companion.getMainHandItem()))) {
+            return stopHarvest(companion, "no_usable_tool_check_inventory", StepExecutionStatus.FAILED, null);
+        }
         if (choice.action() != HarvestLoopPlanner.ToolAction.NONE && choice.candidate() != null) {
             HarvestLoopPlanner.ToolCandidate best = choice.candidate();
-            if (requiresCorrect || best.destroySpeed() > 1.0) {
+            if (requiresCorrect || best.destroySpeed() > 1.0 || !ActionExecutor.isStackUsable(companion.getMainHandItem())) {
                 if (choice.action() == HarvestLoopPlanner.ToolAction.SELECT_HOTBAR) {
                     WorldInteractions.ActionResult sel = ActionExecutor.selectHotbarIfNeeded(companion, best.hotbarIndex());
                     if (!sel.ok()
@@ -1587,10 +1595,15 @@ public final class WorldActionHandler {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
                     SurvivalActionHandler.equipFailureDetail(requestedItem, choice.reason())));
             }
+            if (requiresCorrect || !ActionExecutor.isStackUsable(companion.getMainHandItem())) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                    "No usable harvesting tool; inspect inventory and equip a suitable tool before breaking"));
+            }
             return null;
         }
         HarvestLoopPlanner.ToolCandidate best = choice.candidate();
-        if (requestedItem == null && !requiresCorrect && best.destroySpeed() <= 1.0) return null;
+        if (requestedItem == null && !requiresCorrect && best.destroySpeed() <= 1.0
+            && ActionExecutor.isStackUsable(companion.getMainHandItem())) return null;
         return switch (choice.action()) {
             case KEEP_MAIN_HAND, NONE -> null;
             case SELECT_HOTBAR -> {
