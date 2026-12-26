@@ -972,7 +972,7 @@ final class MenuActionHandler {
         st.dropAimTarget = null;
         int droppedTotal = 0;
         for (ConcreteAllocation alloc : allocs) {
-            int delta = dropMatchingItemsFromCompanion(companion, alloc.itemId(), alloc.count(), dropTarget, false, null, currentTick);
+            int delta = dropMatchingItemsFromCompanion(companion, alloc.itemId(), alloc.count(), dropTarget, null, null, currentTick);
             if (delta < 0) return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 "Unconfirmed drop; inspect before retrying"));
             droppedTotal += delta;
@@ -1068,7 +1068,7 @@ final class MenuActionHandler {
             st.deliveryEntityUuids.clear();
             st.deliveryBatchOpIds.clear();
             int actualDropped = dropMatchingItemsFromCompanion(
-                companion, alloc.itemId(), alloc.count(), dropTarget, true, step.id(), currentTick
+                companion, alloc.itemId(), alloc.count(), dropTarget, boundOwner.getUUID(), step.id(), currentTick
             );
             st.deliveryWaitStartTick = currentTick;
             st.actionIssued = true;
@@ -1140,7 +1140,7 @@ final class MenuActionHandler {
         String itemId,
         int maxCount,
         Vec3 targetPos,
-        boolean trackDelivery,
+        @Nullable UUID recipient,
         @Nullable String stepId,
         long currentTick
     ) {
@@ -1165,11 +1165,11 @@ final class MenuActionHandler {
                         "Unconfirmed drop after inventory change; inspect before retrying", currentTick, itemId);
                     return -1;
                 }
-                if (trackDelivery && exec.journal != null) {
+                if (recipient != null && exec.journal != null) {
                     UUID entityUuid = droppedEntity.getUUID();
                     String opId = exec.journal.beginDeliveryOp(
                         exec.stepState.activeJobId, stepId == null ? "" : stepId,
-                        itemId, removed, removed, entityUuid, currentTick
+                        itemId, removed, removed, entityUuid, currentTick, recipient
                     );
                     if (opId != null && !opId.isBlank()) {
                         exec.stepState.deliveryBatchOpIds.add(opId);

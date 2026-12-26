@@ -274,6 +274,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.actionExecutor = new ActionExecutor(accessPolicy, operationJournal);
         this.idleDropPathFollower = actionExecutor.idleFollower();
         this.eventCursor = new EventCursor();
+        this.ownerRegistry.onIdentityChanged(() -> eventCursor.retireOwner(serverTickCount));
         this.actionControl = new ActionControl(
             ownerRegistry,
             accessPolicy,
@@ -509,7 +510,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             actionExecutor.reconcileClosedExternalMenu(companion);
         }
         ServerLevel compLevel = companionPresent ? companion.serverLevel() : overworld;
-        if (companionPresent) actionControl.invalidateChangedScope(worldId, compLevel, serverTickCount, companion);
+        if (companionPresent && actionControl.getActiveJobId() != null) {
+            refreshBinding();
+            actionControl.invalidateChangedScope(worldId, compLevel, serverTickCount, companion);
+        }
         long spatialStart = diagnostics.start();
         localFacts.activate(companionPresent && ownerRegistry.isBound() ? historyScope(AccessPolicy.dimensionIdOf(compLevel)) : null);
         localFacts.tick(serverTickCount, pos -> LocalBlockFacts.inspect(compLevel, accessPolicy, pos, null));
@@ -931,10 +935,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     public void handleItemPickup(ServerPlayer picker, ItemEntity originalEntity, ItemStack pickedStack) {
         if (picker == null || originalEntity == null || pickedStack == null || pickedStack.isEmpty()) return;
         observationStore.invalidateSameTickReads();
-        if (ownerRegistry.isBoundOwner(picker.getUUID())) {
+        if (operationJournal.isDeliveryEntityTracked(originalEntity.getUUID())) {
             String itemId = PacketEvidenceBus.itemIdOf(pickedStack);
             UUID entityUuid = originalEntity.getUUID();
-            operationJournal.onOwnerPickedUpDelivery(entityUuid, itemId, pickedStack.getCount(), serverTickCount);
+            operationJournal.onOwnerPickedUpDelivery(entityUuid, itemId, pickedStack.getCount(), serverTickCount, picker.getUUID());
             CompanionPlayer comp = companionLifecycle.getCompanion();
             if (comp != null && !comp.isRemoved() && !operationJournal.isDeliveryEntityTracked(entityUuid)) {
                 comp.unignorePickupForDeliveryEntity(entityUuid);
@@ -1067,7 +1071,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     // --- Accessors ---
     public HomePaths getHomePaths() { return homePaths; }
     public OwnerRegistry getOwnerRegistry() { return ownerRegistry; }
-    @Override public UUID boundOwner() { return ownerRegistry.getOwnerUuid(); }
+    @Override public UUID boundOwner() {
+        ownerRegistry.reload();
+        return ownerRegistry.getOwnerUuid();
+    }
     public AccessPolicy getAccessPolicy() { return accessPolicy; }
     public CompanionStore getCompanionStore() { return companionStore; }
     public PacketEvidenceBus getEvidenceBus() { return evidenceBus; }
@@ -2844,9 +2851,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             var request = actionControl.prepareRequest(requestId, signature, () -> {
                 List<PlanStepDto> steps = input == null ? List.of() :
                     parseSteps(PositionBatch.expand(input, batches, actionControl::findPositionSet), 0);
-                if (scene != null && steps.stream().anyMatch(step -> "accept_team_invite".equals(step.type())))
-                    throw new IllegalArgumentException("Invitation acceptance requires a direct owner-authorized request");
-                return ActionControl.preparePlan(worldId, requestId, goal, budget, steps, priority, objective);
+                return ActionControl.preparePlan(worldId, requestId, goal, budget, steps, priority, objective, scene != null);
             });
             if (signature == null && questId != null) request = new ActionControl.PreparedRequest(requestId,
                 request.signature() + ":quest:" + questId, request.plan());
@@ -3080,6 +3085,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private static Map<String, Object> buildPlanQuerySummary(ActionControl.JobQuerySnapshot snap, long receiptVersion, JobVisibility visible) {
+        if (!visible.targets()) {
+            var job = unreadableJob(snap);
+            job.put("ok", true);
+            job.put("detail_mode", "summary");
+            return job;
+        }
         JobReceiptView r = snap.receipt() == null ? JobReceiptView.empty() : snap.receipt();
         List<OperationReceiptView> ops = r.operations();
         int confirmed = 0;
@@ -3402,12 +3413,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         ActionControl.JobQuerySnapshot snap = actionControl.queryJobOffThread(jobId, null);
         if (snap == null) return null;
         var visible = visibility(snap);
-        if (!visible.details()) {
-            var job = DecisionObservation.jobIdentity(snap);
-            addTaskProgress(job, snap, false, false);
-            return job;
-        }
+        if (!visible.details()) return unreadableJob(snap);
         return buildPlanQuerySummary(snap, snap.receiptVersion(), visible);
+    }
+
+    private static Map<String, Object> unreadableJob(ActionControl.JobQuerySnapshot snap) {
+        var job = DecisionObservation.jobIdentity(snap);
+        addTaskProgress(job, snap, false, false);
+        return job;
     }
 
     static boolean isValidSplitWaitContinuation(@Nullable JsonObject args) {
@@ -4295,6 +4308,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private static Map<String, Object> receiptToMap(JobReceiptView r, JobVisibility visible) {
+        if (!visible.targets()) return Map.of("unreadable", true, "effects", r.effects().wire(),
+            "pending_unknown_count", r.pendingUnknownCount(), "operations", List.of());
         List<Map<String, Object>> ops = new ArrayList<>(r.operations().size());
         for (OperationReceiptView op : r.operations()) {
             boolean readable = visible.operation(op.opId());

@@ -59,6 +59,7 @@ public final class OperationJournal {
         final String itemId;
         final int requestedCount;
         final int droppedCap;
+        @Nullable final UUID recipient;
         final long issuedAtTick;
         int delivered = 0;
 
@@ -69,6 +70,7 @@ public final class OperationJournal {
             String itemId,
             int requestedCount,
             int droppedCap,
+            @Nullable UUID recipient,
             long issuedAtTick
         ) {
             this.opId = opId;
@@ -77,6 +79,7 @@ public final class OperationJournal {
             this.itemId = itemId;
             this.requestedCount = requestedCount;
             this.droppedCap = droppedCap;
+            this.recipient = recipient;
             this.issuedAtTick = issuedAtTick;
         }
     }
@@ -230,6 +233,11 @@ public final class OperationJournal {
         }
     }
 
+    public String beginDeliveryOp(String jobId, String stepId, String itemId, int requested,
+                                  int droppedCount, @Nullable UUID itemEntityUuid, long tick) {
+        return beginDeliveryOp(jobId, stepId, itemId, requested, droppedCount, itemEntityUuid, tick, null);
+    }
+
     public synchronized String beginDeliveryOp(
         String jobId,
         String stepId,
@@ -237,7 +245,8 @@ public final class OperationJournal {
         int requested,
         int droppedCount,
         @Nullable UUID itemEntityUuid,
-        long tick
+        long tick,
+        @Nullable UUID recipient
     ) {
         String opId = nextOpId();
         String effJobId = jobId == null ? "" : jobId;
@@ -281,14 +290,19 @@ public final class OperationJournal {
 
         if (itemEntityUuid != null && safeDropped > 0) {
             deliveryByEntity.put(itemEntityUuid, new DeliveryRef(
-                opId, effJobId, effStepId, normItem, safeReq, safeDropped, tick
+                opId, effJobId, effStepId, normItem, safeReq, safeDropped, recipient, tick
             ));
         }
         return opId;
     }
 
     public void onOwnerPickedUpDelivery(@Nullable UUID itemEntityUuid, @Nullable String itemId, int count, long tick) {
-        String changedJob = applyPickup(itemEntityUuid, itemId, count, tick);
+        onOwnerPickedUpDelivery(itemEntityUuid, itemId, count, tick, null);
+    }
+
+    public void onOwnerPickedUpDelivery(@Nullable UUID itemEntityUuid, @Nullable String itemId, int count, long tick,
+                                        @Nullable UUID picker) {
+        String changedJob = applyPickup(itemEntityUuid, itemId, count, tick, picker);
         // Publish only after releasing the journal lock. Queries acquire control first, then journal.
         if (changedJob != null) deliveryChanged.accept(changedJob, tick);
     }
@@ -298,13 +312,14 @@ public final class OperationJournal {
         @Nullable UUID itemEntityUuid,
         @Nullable String itemId,
         int count,
-        long tick
+        long tick,
+        @Nullable UUID picker
     ) {
         if (itemEntityUuid == null || count <= 0) {
             return null;
         }
         DeliveryRef ref = deliveryByEntity.get(itemEntityUuid);
-        if (ref == null) {
+        if (ref == null || !java.util.Objects.equals(ref.recipient, picker)) {
             return null;
         }
         if (itemId != null && !itemId.isBlank()) {

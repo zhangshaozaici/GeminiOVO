@@ -6,16 +6,18 @@ import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.item.ItemStack;
 
 import javax.annotation.Nullable;
+import java.lang.ref.WeakReference;
 
 /** Frozen after each settled press. Never retain a live target, ray or menu across ticks. */
 public record BlockRepeat(long nextTick, int remainingTicks, String dimension, String state,
-                          PacketEvidenceBus.SlotItemSnapshot held, int slot) {
+                          PacketEvidenceBus.SlotItemSnapshot held, int slot, WeakReference<ItemStack> pressedStack) {
     static final int INTERVAL = 4;
 
     public BlockRepeat(long nextTick, int remainingTicks, String dimension, String state, PacketEvidenceBus.SlotItemSnapshot held) {
-        this(nextTick, remainingTicks, dimension, state, held, held.slot());
+        this(nextTick, remainingTicks, dimension, state, held, held.slot(), new WeakReference<>(null));
     }
 
     static int handSlot(CompanionPlayer player, InteractionHand hand) {
@@ -24,9 +26,14 @@ public record BlockRepeat(long nextTick, int remainingTicks, String dimension, S
 
     static BlockRepeat afterClick(ServerLevel level, CompanionPlayer player, InteractionHand hand,
                                   BlockPosDto pos, long tick, int remaining) {
+        ItemStack stack = player.getItemInHand(hand);
         return new BlockRepeat(tick + INTERVAL, remaining - INTERVAL, AccessPolicy.dimensionIdOf(level),
             level.getBlockState(pos.toBlockPos()).toString(),
-            PacketEvidenceBus.captureItemStack(-1, player.getItemInHand(hand)), handSlot(player, hand));
+            PacketEvidenceBus.captureItemStack(-1, stack), handSlot(player, hand), new WeakReference<>(stack));
+    }
+
+    boolean sameStack(CompanionPlayer player, InteractionHand hand) {
+        return slot == handSlot(player, hand) && pressedStack.refersTo(player.getItemInHand(hand));
     }
 
     boolean matchesTarget(ServerLevel level, BlockPosDto pos) {

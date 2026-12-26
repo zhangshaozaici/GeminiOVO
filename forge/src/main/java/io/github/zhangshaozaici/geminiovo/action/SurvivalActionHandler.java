@@ -1612,16 +1612,16 @@ final class SurvivalActionHandler {
 
     TickOutcome executeUseEntity(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {
         StepExecutionState st = exec.stepState;
+        if (st.activeSustainedUse) return advanceEntityUse(level, companion, step, currentTick);
         CombatSession session = ensureCombatSession(st, step);
         InteractionHand hand = ActionExecutor.parseHand(step.hand());
         if (hand == null) {
             combatSession = null;
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Invalid use_entity hand: " + step.hand()));
         }
-        if (exec.isStoppedSupplier.getAsBoolean()) {
-            if (companion.isUsingItem()) companion.clearSustainedItemUse();
+        if (exec.isStoppedSupplier.getAsBoolean() || companion.isUsingItem()) {
             combatSession = null;
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stopped before use_entity"));
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stopped or already using an item before use_entity"));
         }
         if (companion.containerMenu != companion.inventoryMenu) {
             combatSession = null;
@@ -1699,9 +1699,6 @@ final class SurvivalActionHandler {
         if (!EntityAndSurvivalInteractions.isAimedAtEntity(companion, target, aimPoint, reach)) {
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Aiming at use_entity target");
         }
-        if (companion.isUsingItem()) {
-            companion.clearSustainedItemUse();
-        }
         companion.releaseAutonomousMovement();
         AbstractContainerMenu previousMenu = companion.containerMenu;
         int previousContainerId = previousMenu != null ? previousMenu.containerId : -1;
@@ -1728,8 +1725,46 @@ final class SurvivalActionHandler {
         combatSession = null;
         String opId = exec.recordOp("use_entity", res.ok() ? EffectsState.CONFIRMED : EffectsState.NONE,
             1, res.ok() ? 1 : 0, res.detail(), currentTick);
+        if (res.startedUsing()) {
+            st.actionIssued = true;
+            st.activeOpId = opId;
+            st.activeSustainedUse = companion.startSustainedItemUse(companion.getUsedItemHand(), 0, false);
+            st.sustainedUseStartTick = currentTick;
+            st.activeSustainedUseTargetTicks = Math.max(1, step.useTicks() == null ? 1 : step.useTicks());
+            exec.markWorldWrite(currentTick);
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, res.detail(), opId);
+        }
         return exec.finishStep(companion, new TickOutcome(
             res.ok() ? StepExecutionStatus.SUCCEEDED : ActionExecutor.mapEntityStatus(res.status()), res.detail(), opId));
+    }
+
+    private TickOutcome advanceEntityUse(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long tick) {
+        var st = exec.stepState;
+        if (!companion.isUsingItem()) {
+            boolean completed = companion.getLastItemUseOutcome() == CompanionPlayer.ItemUseOutcome.COMPLETED;
+            return exec.finishStep(companion, new TickOutcome(completed ? StepExecutionStatus.SUCCEEDED : StepExecutionStatus.FAILED,
+                completed ? "Entity use completed naturally" : "Entity use interrupted", st.activeOpId));
+        }
+        double reach = step.range() == null ? EntityAndSurvivalInteractions.MAX_ENTITY_REACH : step.range();
+        var check = EntityAndSurvivalInteractions.checkUseEntityPreconditionsDetailed(level, companion, exec.accessPolicy,
+            st.combatTargetUuid.toString(), null, reach, false);
+        if (!check.ok() || exec.isStoppedSupplier.getAsBoolean() || companion.containerMenu != companion.inventoryMenu
+            || !companion.inventoryMenu.getCarried().isEmpty() || companion.getUsedItemHand() != ActionExecutor.parseHand(step.hand())
+            || !EntityAndSurvivalInteractions.isAimedAtEntity(companion, check.entity(), check.aim().aimPoint(), reach)) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                "Held entity interaction interrupted", st.activeOpId));
+        }
+        if (tick - st.sustainedUseStartTick < st.activeSustainedUseTargetTicks) {
+            companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
+            return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Holding entity interaction", st.activeOpId);
+        }
+        boolean cancel = "cancel".equals(step.rawExtras().get("end_mode"));
+        if (cancel) companion.clearSustainedItemUse();
+        else companion.releaseUsingItem();
+        companion.inventoryMenu.broadcastChanges();
+        exec.markWorldWrite(tick);
+        return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED,
+            cancel ? "Entity use cancelled" : "Entity use released", st.activeOpId));
     }
 
     TickOutcome executeSleep(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {
@@ -1849,6 +1884,8 @@ final class SurvivalActionHandler {
             companion, target, InteractionHand.MAIN_HAND, aimPoint
         );
         boolean mounted = companion.isPassenger();
+        // Mount has no hold request. Cancel an incidental use without triggering release.
+        if (res.startedUsing()) companion.stopUsingItem();
         combatSession = null;
         String opId = exec.recordOp("mount_entity", mounted ? EffectsState.CONFIRMED : EffectsState.NONE,
             1, mounted ? 1 : 0, res.detail(), currentTick);

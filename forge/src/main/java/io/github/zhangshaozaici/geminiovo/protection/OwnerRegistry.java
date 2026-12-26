@@ -31,18 +31,29 @@ public final class OwnerRegistry {
 
     private final HomePaths paths;
     private volatile BoundOwner current;
+    private Runnable identityChanged = () -> {};
 
     public OwnerRegistry(HomePaths paths) {
         this.paths = paths;
         reload();
     }
 
+    public synchronized void onIdentityChanged(Runnable listener) {
+        identityChanged = listener;
+    }
+
+    private void update(BoundOwner owner) {
+        UUID previous = getOwnerUuid();
+        current = owner;
+        if (!java.util.Objects.equals(previous, getOwnerUuid())) identityChanged.run();
+    }
+
     public synchronized void reload() {
+        update(readBinding());
+    }
+
+    private BoundOwner readBinding() {
         Path file = paths.bindingFile();
-        if (!Files.exists(file)) {
-            current = null;
-            return;
-        }
         try {
             String raw = Files.readString(file, StandardCharsets.UTF_8);
             JsonObject obj = JsonParser.parseString(raw).getAsJsonObject();
@@ -54,13 +65,12 @@ public final class OwnerRegistry {
                 String boundAt = obj.has("bound_at") && !obj.get("bound_at").isJsonNull()
                     ? obj.get("bound_at").getAsString()
                     : Instant.now().toString();
-                current = new BoundOwner(uuid, name, boundAt);
-            } else {
-                current = null;
+                return new BoundOwner(uuid, name, boundAt);
             }
         } catch (Exception ignored) {
-            current = null;
+            // Missing or malformed bindings grant no authority.
         }
+        return null;
     }
 
     public synchronized BoundOwner bind(UUID ownerUuid, String ownerName) throws IOException {
@@ -80,7 +90,7 @@ public final class OwnerRegistry {
         } catch (IOException e) {
             Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
         }
-        current = bound;
+        update(bound);
         return bound;
     }
 

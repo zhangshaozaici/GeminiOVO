@@ -270,6 +270,11 @@ public final class ActionExecutor {
     PacketEvidenceBus evidenceBus;
     BooleanSupplier isStoppedSupplier = () -> false;
     private Supplier<List<PlanStepDto>> pendingSteps = List::of;
+    private java.util.function.BiConsumer<String, List<BlockPosDto>> menuSource = (job, cells) -> {};
+
+    public void setMenuSourceListener(java.util.function.BiConsumer<String, List<BlockPosDto>> listener) {
+        menuSource = listener;
+    }
     private java.util.function.BiFunction<CompanionPlayer, PlanStepDto, TeamInvitations.Result> acceptInvitation;
 
     public void setInvitationHandler(java.util.function.BiFunction<CompanionPlayer, PlanStepDto, TeamInvitations.Result> handler) {
@@ -887,6 +892,17 @@ public final class ActionExecutor {
         this.preparedNextStep = nextHint;
     }
 
+    @Nullable
+    private static TargetReachPolicy.ActionKind approachKind(PlanStepDto step) {
+        return switch (step.type()) {
+            case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
+            case "place_block" -> TargetReachPolicy.ActionKind.PLACE;
+            case "use_block" -> step.leftClickBlock() ? TargetReachPolicy.ActionKind.BREAK : TargetReachPolicy.ActionKind.USE_BLOCK;
+            case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
+            default -> null;
+        };
+    }
+
     /**
      * Preview one known step. A plain walk may lead with the view on its final approach.
      * This never gives a preview permission to click, equip, change the route or start another task.
@@ -929,14 +945,7 @@ public final class ActionExecutor {
         boolean moving = companion.getDeltaMovement().horizontalDistanceSqr() > 0.0004;
         if (moving && !leadView) return;
         String type = nextStep.type();
-        TargetReachPolicy.ActionKind kind = switch (type) {
-            case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
-            case "place_block" -> TargetReachPolicy.ActionKind.PLACE;
-            case "use_block" -> nextStep.leftClickBlock() ? TargetReachPolicy.ActionKind.BREAK : TargetReachPolicy.ActionKind.USE_BLOCK;
-            case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
-            case "move_to" -> null;
-            default -> null;
-        };
+        TargetReachPolicy.ActionKind kind = approachKind(nextStep);
         boolean isMove = "move_to".equals(type);
         // Plain previews cannot compare edits with the inventory, heading and
         // remaining budget at dispatch. Leave those routes to the active search.
@@ -1080,7 +1089,8 @@ public final class ActionExecutor {
             InteractionHand stepHand = step != null ? parseHand(step.hand()) : null;
             InteractionHand effectiveStepHand = stepHand != null ? stepHand : InteractionHand.MAIN_HAND;
             InteractionHand hintHand = hint.hand() != null ? hint.hand() : InteractionHand.MAIN_HAND;
-            ClipContext.Fluid expectedFluid = (step != null && "use_block".equals(step.type()) && !step.leftClickBlock()
+            TargetReachPolicy.ActionKind kind = step == null ? null : approachKind(step);
+            ClipContext.Fluid expectedFluid = (kind == TargetReachPolicy.ActionKind.USE_BLOCK
                 && companion != null && stepHand != null && !ActionRegistry.requiresEmptyHand(step))
                 ? TargetReachPolicy.fluidModeForHeldItem(companion.getItemInHand(stepHand), TargetReachPolicy.ActionKind.USE_BLOCK)
                 : ClipContext.Fluid.NONE;
@@ -1099,13 +1109,6 @@ public final class ActionExecutor {
             if (valid && !hint.waypoints().isEmpty()) {
                 PathFollower.GoalMode mode = "move_to".equals(step.type())
                     ? PathFollower.GoalMode.MOVE_TO : PathFollower.GoalMode.INTERACTION;
-                TargetReachPolicy.ActionKind kind = switch (step.type()) {
-                    case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
-                    case "place_block" -> TargetReachPolicy.ActionKind.PLACE;
-                    case "use_block" -> step.leftClickBlock() ? TargetReachPolicy.ActionKind.BREAK : TargetReachPolicy.ActionKind.USE_BLOCK;
-                    case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
-                    default -> null;
-                };
                 boolean accepted = this.pathFollower.seedPreparedRoute(
                     hint.targetPos(), mode, kind, hint.requestedFace(), null, hint.fluidMode(),
                     hint.standPos(), hint.hitCandidate(), hint.waypoints(), hint.actions(),
@@ -1412,10 +1415,9 @@ public final class ActionExecutor {
             clearOpenContainerTracking();
             return false;
         }
-        this.menuSession.onExternalMenuOpened(
-            this.openContainerPos, this.openContainerDimension,
-            isEntity ? List.of(pos) : resolveClusterIfLoaded(level, pos), this.openContainerMenuGen
-        );
+        var cluster = isEntity ? List.of(pos) : resolveClusterIfLoaded(level, pos);
+        menuSource.accept(stepState.activeJobId, cluster);
+        this.menuSession.onExternalMenuOpened(this.openContainerPos, this.openContainerDimension, cluster, this.openContainerMenuGen);
         return true;
     }
 
@@ -1441,10 +1443,11 @@ public final class ActionExecutor {
     boolean isOpenMenuAuthorizedForClick(
         @Nullable ServerLevel level, CompanionPlayer companion, @Nullable BlockPosDto pos, long expectedMenuGen
     ) {
-        return pos != null && pos.equals(openContainerPos) && openContainerMenuGen > 0
-            && MenuSession.isExternalAccessAuthorized(
-                syncMenuSession(companion, level), accessPolicy, level, pos, expectedMenuGen, evidenceBus
-            );
+        if (pos == null || !pos.equals(openContainerPos) || openContainerMenuGen <= 0) return false;
+        var session = syncMenuSession(companion, level);
+        // A different job may have opened this menu. Freeze the source for the current reader as well.
+        if (session.isExternalContainer()) menuSource.accept(stepState.activeJobId, session.containerCluster());
+        return MenuSession.isExternalAccessAuthorized(session, accessPolicy, level, pos, expectedMenuGen, evidenceBus);
     }
 
     Predicate<BlockPosDto> buildPlaceSupportFilter(ServerLevel level, BlockPosDto placePos) {

@@ -32,7 +32,7 @@ public final class Probe103 {
     private static final BlockPos TAP_TARGET = new BlockPos(0, -60, 2);
     private static final List<String> digs = new java.util.ArrayList<>();
     private static final List<String> presses = new java.util.ArrayList<>();
-    private static boolean watching, moved;
+    private static boolean watching, moved, replaceOnTick;
     private static double x, y, z;
 
     public Probe103() {
@@ -60,11 +60,19 @@ public final class Probe103 {
             replacement.m_41783_().m_128359_("Sample", "changed");
             event.getEntity().m_21008_(event.getHand(), replacement);
         });
+        MinecraftForge.EVENT_BUS.addListener((PlayerInteractEvent.EntityInteractSpecific event) -> {
+            var tag = event.getItemStack().m_41783_();
+            if (tag == null || !"entity_hold".equals(tag.m_128461_("Sample"))) return;
+            event.getEntity().m_6672_(event.getHand());
+            event.setCancellationResult(InteractionResult.SUCCESS);
+            event.setCanceled(true);
+        });
         MinecraftForge.EVENT_BUS.addListener((PlayerInteractEvent.RightClickBlock event) -> {
             var tag = event.getItemStack().m_41783_();
             if (tag == null || tag.m_128461_("Sample").isEmpty()) return;
             String item = tag.m_128461_("Sample");
             presses.add(item);
+            if (item.equals("same_stack")) replaceOnTick = true;
             if (item.equals("replace")) {
                 var replacement = event.getItemStack().m_41777_();
                 replacement.m_41783_().m_128359_("Sample", "other");
@@ -80,6 +88,10 @@ public final class Probe103 {
             }
         });
         MinecraftForge.EVENT_BUS.addListener((TickEvent.PlayerTickEvent event) -> {
+            if (replaceOnTick && event.player instanceof ServerPlayer p) {
+                replaceOnTick = false;
+                p.m_21008_(net.minecraft.world.InteractionHand.MAIN_HAND, p.m_21205_().m_41777_());
+            }
             if (!(event.player instanceof ServerPlayer player) || !presses.contains("deny_wall")) return;
             var tag = player.m_21205_().m_41783_();
             if (tag != null && tag.m_128461_("Sample").equals("backup")) {

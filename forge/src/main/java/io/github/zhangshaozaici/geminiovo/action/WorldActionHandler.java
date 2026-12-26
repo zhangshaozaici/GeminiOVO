@@ -826,7 +826,7 @@ public final class WorldActionHandler {
         var handAction = BlockRepeat.checkHand(repeat, held, emptyHand, step.itemId());
         int slot = BlockRepeat.handSlot(companion, hand);
         if (handAction == BlockRepeat.HandAction.STOP || (emptyHand && hand != InteractionHand.MAIN_HAND)
-            || (repeat != null && !emptyHand && repeat.slot() != slot)) {
+            || (repeat != null && !emptyHand && !repeat.sameStack(companion, hand))) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 step.type() + " hand mismatch: holding " + held.itemId()));
         }

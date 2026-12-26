@@ -34,13 +34,31 @@ async function verifyUse({ probe, call, check, consoleCmd }, item, type) {
 export async function verifyHeld(ctx) {
   await verifyUse(ctx, "minecraft:shield", "use_block");
   const { call, probe, check, consoleCmd } = ctx;
+  consoleCmd('summon armor_stand 0.5 -60 2.5 {NoGravity:1b,Tags:["hold_target"]}');
+  consoleCmd('item replace entity @a weapon.mainhand with minecraft:shield{Sample:"entity_hold"}');
+  const interact = { id: "interact", type: "use_entity", entity_type: "minecraft:armor_stand", use_ticks: 20 };
+  for (const replace of [false, true]) {
+    const entityJob = await call("plan_submit", { request_id: "interact-" + replace, steps: [interact] });
+    await activeHand(probe, 3);
+    if (replace) assert.ok((await probe("replace")).active);
+    await call("get_events", { after: entityJob.next_cursor, job_id: entityJob.job_id, wait_mode: "attention", wait_s: 4 });
+    const result = await call("plan_query", { job_id: entityJob.job_id });
+    assert.equal(result.status, replace ? "failed" : "completed");
+    assert.equal(result.receipt.operations.length, 1);
+    assert.equal(result.receipt.operations[0].kind, "use_entity");
+    assert.equal(result.receipt.operations[0].effects, "confirmed");
+    assert.equal((await probe("hand")).active, replace);
+    if (replace) await probe("end");
+  }
+  check(true, "an entity press owns the native use it started and leaves a replacement input alone");
+  consoleCmd("kill @e[tag=hold_target]");
   consoleCmd("item replace entity @a weapon.mainhand with minecraft:bow");
   consoleCmd("item replace entity @a weapon.offhand with minecraft:arrow 3");
   const job = await call("plan_submit", { request_id: "interrupted",
     steps: [{ id: "draw", type: "use_block", pos, use_ticks: 32 }] });
   assert.equal((await activeHand(probe, 5)).item, "bow");
   assert.ok((await probe("replace")).active);
-  await call("get_events", { after: job.cursor, job_id: job.job_id, wait_mode: "attention", wait_s: 4 });
+  await call("get_events", { after: job.next_cursor, job_id: job.job_id, wait_mode: "attention", wait_s: 4 });
   const replaced = await probe("hand");
   assert.equal((await call("plan_query", { job_id: job.job_id })).status, "failed");
   check(replaced.active && replaced.arrows === 3, "same bow held by a new input stays active and spends no arrow");
@@ -82,7 +100,7 @@ export async function verifyHeld(ctx) {
     const started = await call("plan_submit", { request_id: reason, steps: [draw] });
     const holding = await activeHand(probe, 6);
     consoleCmd(perturbation);
-    await call("get_events", { after: started.cursor, job_id: started.job_id, wait_mode: "attention", wait_s: 5 });
+    await call("get_events", { after: started.next_cursor, job_id: started.job_id, wait_mode: "attention", wait_s: 5 });
     const end = await probe("hand");
     assert.equal((await call("plan_query", { job_id: started.job_id })).status, "failed");
     check(!end.active && end.arrows === holding.arrows && end.launches === holding.launches && end.starts === holding.starts,

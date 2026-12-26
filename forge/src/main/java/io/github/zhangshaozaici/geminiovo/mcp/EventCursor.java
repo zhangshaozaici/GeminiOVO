@@ -214,6 +214,13 @@ public final class EventCursor {
         return earliestSeqLocked();
     }
 
+    /** Preserve public chat and monotonic cursors, retire instructions and choices from the old binding. */
+    public synchronized void retireOwner(long tick) {
+        buffer.removeIf(event -> "owner_chat".equals(event.type()) || "idle_scene".equals(event.type()));
+        latestSceneSeq = 0L;
+        latestOwnerSeq = publish("protection_changed", tick, Map.of("action", "binding_changed")).seq();
+    }
+
     public synchronized void clear() {
         buffer.clear();
         settledJobIds.clear();
