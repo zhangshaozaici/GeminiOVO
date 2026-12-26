@@ -3226,7 +3226,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             var step = input.step();
             var fields = new LinkedHashMap<String, Object>();
             fields.put("step_id", step.id());
-            fields.put("kind", step.type());
+            fields.put("kind", step.blockInputKind());
             fields.put("state", input.state());
             if (input.opId() != null) fields.put("op_id", input.opId());
             if (step.targetPos() != null) fields.put("pos", posToMap(step.targetPos()));
@@ -4021,7 +4021,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 throw new IllegalArgumentException("Expected action type or top-level for_each_pos");
             }
             String id = o.has("id") && !o.get("id").isJsonNull() ? o.get("id").getAsString() : ("step_" + idx);
-            String type = o.get("type").getAsString();
+            String inputType = o.get("type").getAsString();
+            String type = ActionRegistry.canonicalInputType(inputType);
             BlockPosDto targetPos = null;
             for (String field : List.of("pos", "target", "origin")) {
                 if (!o.has(field) || o.get(field).isJsonNull()) continue;
@@ -4050,8 +4051,19 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 ? o.get("max_iterations").getAsInt() : null;
             Integer slotIndex = o.has("slot_index") && !o.get("slot_index").isJsonNull()
                 ? o.get("slot_index").getAsInt() : null;
-            Integer button = o.has("button") && !o.get("button").isJsonNull()
-                ? o.get("button").getAsInt() : null;
+            // Menu buttons remain numeric. A block click carries only the non-default button in its value.
+            Map<String, Object> rawExtras = new LinkedHashMap<>();
+            Integer button = null;
+            if ("use_block".equals(type)) {
+                boolean alias = !inputType.equals(type);
+                JsonElement value = o.get("button");
+                if (value != null && (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()
+                    || !ActionRegistry.BLOCK_BUTTONS.contains(value.getAsString())
+                    || (alias && !"left".equals(value.getAsString())))) {
+                    throw new IllegalArgumentException("Expected button=left or right on use_block and left only on left_click_block");
+                }
+                if (alias || (value != null && "left".equals(value.getAsString()))) rawExtras.put("button", "left");
+            } else if (o.has("button") && !o.get("button").isJsonNull()) button = o.get("button").getAsInt();
             String clickType = o.has("click_type") && !o.get("click_type").isJsonNull()
                 ? o.get("click_type").getAsString() : null;
             Long expectedMenuGen = o.has("expected_menu_gen") && !o.get("expected_menu_gen").isJsonNull()
@@ -4093,7 +4105,6 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Boolean skipIfAir = optBoolPair(o, "skip_if_air", "skipIfAir");
             String onFail = optStringPair(o, "on_fail", "onFail");
             Boolean allowPlace = optBoolPair(o, "allow_place", "allowPlace");
-            Map<String, Object> rawExtras = new LinkedHashMap<>();
             if ("accept_team_invite".equals(type)) {
                 if (depth > 0) throw new IllegalArgumentException("Invitation acceptance requires a top-level step");
                 JsonElement idArg = o.get("invitation_id");

@@ -780,7 +780,7 @@ public final class ActionControl {
         }
         if (lastExecOpId != null) {
             var op = findReceiptOp(journal.buildJobReceipt(entry.jobId), lastExecOpId);
-            if (op != null && input.step().id().equals(op.stepId()) && input.step().type().equals(op.kind())) {
+            if (op != null && input.step().id().equals(op.stepId()) && input.step().blockInputKind().equals(op.kind())) {
                 String state = op.effects().wire();
                 if (outcome.blockEffect() == EffectOutcome.ACCEPTED_ONLY) state = "accepted";
                 if (outcome.blockEffect() == EffectOutcome.NOT_ISSUED) state = "not_issued";
@@ -1586,7 +1586,7 @@ public final class ActionControl {
             }
             // A zone restricts direct modifications, not walking, looking, or ordinary container use.
             boolean modifying = "place_block".equals(step.type()) || "break_block".equals(step.type())
-                || "left_click_block".equals(step.type());
+                || step.leftClickBlock();
             boolean interacting = modifying || "open_container".equals(step.type()) || "use_block".equals(step.type());
             if (modifying && accessPolicy.isBlockProtectedForModify(level, target)
                 || interacting && accessPolicy.checkContainerAccess(level, target) == AccessPolicy.ContainerAccess.PRIVATE_DENIED) {
@@ -2248,7 +2248,7 @@ public final class ActionControl {
                         if (entry.attempts.size() == 4) entry.attempts.removeFirst();
                         entry.attempts.addLast(Map.of("step_id", nextStep.id(), "type", nextStep.type()));
                         entry.blockInput = switch (nextStep.type()) {
-                            case "place_block", "break_block", "use_block", "left_click_block" ->
+                            case "place_block", "break_block", "use_block" ->
                                 new BlockInput(issue.getStepIndex(), nextStep, "not_issued", null, null);
                             default -> null;
                         };
