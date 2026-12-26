@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.quest;
 
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraftforge.fml.ModList;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
@@ -12,12 +13,17 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 /** A single game-thread read. Never keep these objects across reads or expose them to the planner. */
-record FtbView(Object file, Object team, ServerPlayer player, UUID viewer, Object definition, Access access) {
+record FtbView(Object file, Object team, ServerPlayer player, UUID viewer, Object definition, Access access,
+               boolean verified2001_4_21) {
     record Access(UUID teamId, String rank, int permission, boolean locked, boolean rewardsBlocked, String dimension) {
         boolean sameProgressAccess(Access other) {
             return other != null && teamId.equals(other.teamId) && rank.equals(other.rank)
                 && permission == other.permission && locked == other.locked && dimension.equals(other.dimension);
         }
+    }
+
+    FtbView(Object file, Object team, ServerPlayer player, UUID viewer, Object definition, Access access) {
+        this(file, team, player, viewer, definition, access, false);
     }
 
     FtbView(Object file, Object team, ServerPlayer player) {
@@ -51,6 +57,9 @@ record FtbView(Object file, Object team, ServerPlayer player, UUID viewer, Objec
         teamData.getMethod("isCompleted", questObject);
         Class.forName(pkg + "Chapter", false, loader).getMethod("getQuests");
         Class.forName(pkg + "Quest", false, loader).getMethod("isVisible", teamData);
+        boolean verified = ModList.get().getModContainerById("ftbquests")
+            .map(mod -> "2001.4.21".equals(mod.getModInfo().getVersion().toString())).orElse(false);
+        if (verified) Class.forName(pkg + "Chapter", false, loader).getMethod("isAlwaysInvisible");
         return player -> {
             if (player == null || player.isRemoved() || !player.isAlive()) return null;
             Object file = instance.get(null);
@@ -75,7 +84,7 @@ record FtbView(Object file, Object team, ServerPlayer player, UUID viewer, Objec
             var access = new Access(teamId, rank.name(), player.getServer().getProfilePermissions(player.getGameProfile()),
                 (boolean) call(data, "isLocked"), (boolean) call(data, "areRewardsBlocked"),
                 player.level().dimension().location().toString());
-            return new FtbView(file, data, player, player.getUUID(), definition, access);
+            return new FtbView(file, data, player, player.getUUID(), definition, access, verified);
         };
     }
 

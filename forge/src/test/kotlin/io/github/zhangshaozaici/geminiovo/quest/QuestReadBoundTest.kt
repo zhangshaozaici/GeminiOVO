@@ -10,9 +10,10 @@ class QuestReadBoundTest {
         val codeString = "000000000000F000"
         val quests = mutableListOf<Quest>()
         var isAlwaysInvisible = false
+        var additionalVeto = false
         fun hasAnyVisibleChildren() = quests.isNotEmpty()
         fun isValid() = true
-        fun isVisible(team: Progress) = !isAlwaysInvisible && quests.any { it.isVisible(team) }
+        fun isVisible(team: Progress) = !additionalVeto && !isAlwaysInvisible && quests.any { it.isVisible(team) }
     }
     @Suppress("UNUSED_PARAMETER")
     class Entry {
@@ -50,13 +51,23 @@ class QuestReadBoundTest {
         fun getQuest(id: Long) = target.takeIf { it.codeString.toLong(16) == id }
     }
 
+    @Test fun `unverified versions retain the chapter's own verdict even for a visible quest`() {
+        val chapter = Chapter().apply { additionalVeto = true }
+        val target = Quest(chapter, "000000000000F100", false)
+        chapter.quests += target
+        val view = FtbView(File(listOf(chapter), target), Progress(), null)
+        assertTrue(QuestNodes.candidate(view, target.codeString).isEmpty())
+        assertTrue(QuestNodes.candidates(view, 4).isEmpty())
+    }
+
     @Test fun `indexed target and idle checks stay bounded behind a long private prefix`() {
         val chapter = Chapter()
         repeat(4096) { chapter.quests += Quest(chapter, "%016X".format(it), true) }
         val target = Quest(chapter, "000000000000F100", false)
         chapter.quests += target
         val progress = Progress()
-        val view = FtbView(File(listOf(chapter), target), progress, null)
+        val file = File(listOf(chapter), target)
+        val view = FtbView(file, progress, null, null, file, null, true)
         val book = QuestBook { view }
         val query = JsonObject().apply { addProperty("kind", "nodes"); addProperty("quest_id", target.codeString) }
         fun nodes() = book.observe(null, query)["nodes"] as List<*>

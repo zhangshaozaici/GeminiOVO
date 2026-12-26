@@ -96,11 +96,7 @@ final class QuestNodes {
         if (!(boolean) call(chapter, "isValid") || !(boolean) call(chapter, "hasAnyVisibleChildren")) return false;
         // In FTB 2001.4.21 the visible child above already satisfies Chapter.isVisible's
         // anyMatch. Only the unconditional chapter veto remains. Do not rescan its siblings.
-        try {
-            return !(boolean) call(chapter, "isAlwaysInvisible");
-        } catch (NoSuchMethodException unavailable) {
-            return view.visible(chapter);
-        }
+        return view.verified2001_4_21() ? !(boolean) call(chapter, "isAlwaysInvisible") : view.visible(chapter);
     }
 
     private static boolean chapterVisible(FtbView view, Object chapter) throws ReflectiveOperationException {
