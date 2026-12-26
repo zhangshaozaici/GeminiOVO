@@ -31,10 +31,14 @@ export async function verifyTap({ call, check, consoleCmd, probe }) {
   assert.equal(ordinary.status, "completed", ordinary.detail);
   assert.deepEqual(ordinary.receipt.operations.map(o => [o.kind, o.effects]), [[tap.type, "none"]]);
   assert.deepEqual(await probe("tap"), { ...dirt, actions: "START,ABORT" });
+  assert.ok((await probe("mining")).ticks > 0);
+  await act(call, "settled", { id: "idle", type: "wait", ticks: 12 });
+  assert.equal((await probe("mining")).ticks, 0, "no continuing destroy progress after release");
   const mined = await act(call, "mine", { id: "mine", type: "break_block", pos, auto_approach: false }, 1);
   assert.equal(mined.status, "completed", mined.detail);
   assert.equal(mined.remaining_break_budget, 0);
   assert.deepEqual(await probe("tap"), { state: "Block{minecraft:air}", actions: "START,STOP" });
+  assert.ok((await probe("mining")).ticks > 1, "held breaks do advance across ticks");
   check(true, "an ordinary tap reports no change and the next held break finishes independently");
 
   consoleCmd("setblock 0 -60 2 minecraft:slime_block");
@@ -61,6 +65,23 @@ export async function verifyTap({ call, check, consoleCmd, probe }) {
   assert.equal((await act(call, "instant", tap, 2)).job_id, instant.job_id);
   assert.equal((await probe("tap")).actions, "");
   check(true, "one authorized instant break uses one budget unit and a replay never presses again");
+
+  consoleCmd("kill @e[type=item]");
+  consoleCmd("setblock 0 -60 2 minecraft:redstone_ore");
+  const fixed = { ...tap, empty_hand: false, item_id: "minecraft:stick" };
+  for (const id of ["tap_cancel", "tap_wall"]) {
+    consoleCmd('item replace entity @a weapon.mainhand with minecraft:stick{Sample:"' + id + '"}');
+    const initial = await probe("tap");
+    const job = await act(call, id, fixed, 1);
+    const actual = await probe("tap");
+    assert.deepEqual(actual, { ...initial, actions: "START,ABORT" }, id);
+    assert.equal(job.status, "failed", job.detail);
+    assert.equal(job.remaining_break_budget, 1);
+    assert.ok((await probe("mining")).ticks > 0);
+    await act(call, id + "-after", { id: "idle", type: "wait", ticks: 5 });
+    assert.equal((await probe("mining")).ticks, 0);
+    check(true, id + " during the Forge press blocks the attack and leaves no mining in progress");
+  }
 }
 
 export async function verifyTapAreas({ call, check, consoleCmd, probe }) {

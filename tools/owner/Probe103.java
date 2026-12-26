@@ -28,19 +28,28 @@ import java.util.UUID;
 public final class Probe103 {
     private static final UUID OWNER = UUID.fromString(System.getProperty("probe103.owner"));
 
-    private static int starts, launches;
+    private static int starts, launches, miningTicks;
     private static final List<String> digs = new java.util.ArrayList<>();
     private static final List<String> presses = new java.util.ArrayList<>();
     private static boolean watching, moved;
     private static double x, y, z;
 
     public Probe103() {
+        MinecraftForge.EVENT_BUS.addListener((net.minecraftforge.event.entity.player.PlayerEvent.BreakSpeed event) -> {
+            if (event.getPosition().filter(new BlockPos(0, -60, 2)::equals).isPresent()) miningTicks++;
+        });
         MinecraftForge.EVENT_BUS.addListener(net.minecraftforge.eventbus.api.EventPriority.LOWEST, true,
             (PlayerInteractEvent.LeftClickBlock event) -> digs.add(event.getAction().name()));
         MinecraftForge.EVENT_BUS.addListener((PlayerInteractEvent.LeftClickBlock event) -> {
             if (event.getAction() != PlayerInteractEvent.LeftClickBlock.Action.START) return;
             var tool = event.getItemStack();
             var tag = tool.m_41783_();
+            if (tag != null && tag.m_128461_("Sample").equals("tap_cancel")) event.setCanceled(true);
+            if (tag != null && tag.m_128461_("Sample").equals("tap_wall")) {
+                for (int y = -60; y <= -58; y++) {
+                    event.getLevel().m_46597_(new BlockPos(0, y, 1), Blocks.f_50069_.m_49966_());
+                }
+            }
             if (tag == null || !tag.m_128461_("Sample").equals("switch")) return;
             var replacement = tool.m_41777_();
             replacement.m_41783_().m_128359_("Sample", "changed");
@@ -93,7 +102,7 @@ public final class Probe103 {
         var command = LiteralArgumentBuilder.<CommandSourceStack>literal("probe103")
             .requires(c -> c.m_81373_() == null && c.m_6761_(4));
         for (var op : List.of("message", "during", "spoof", "stop", "inspect", "sources", "hand", "replace", "end",
-            "overflow", "track", "motion", "remote", "tools", "tap", "stock", "storage")) {
+            "overflow", "track", "motion", "remote", "tools", "tap", "stock", "storage", "mining")) {
             command.then(LiteralArgumentBuilder.<CommandSourceStack>literal(op).executes(c -> {
                 try {
                     act(c.getSource().m_81377_(), op);
@@ -128,6 +137,11 @@ public final class Probe103 {
                 if (!stack.m_41619_()) result.addProperty("bag" + slot, stack.m_41720_() + "/" + stack.m_41613_());
             }
             System.out.println("PROBE103=" + result);
+            return;
+        }
+        if (op.equals("mining")) {
+            System.out.println("PROBE103={\"ticks\":" + miningTicks + "}");
+            miningTicks = 0;
             return;
         }
         if (op.equals("tap")) {

@@ -1110,9 +1110,17 @@ public final class WorldInteractions {
         if (instant && wouldBreakRemoveOwnSupport(level, player, target)) {
             return new ActionResult(Status.FAILED, "Instant break would remove companion footing", id, null);
         }
-        if (before.isAir() || !current.getAsBoolean() || !player.canReach(target, 0.0D)
-            || !TargetReachPolicy.resolveLookHitLive(level, player, TargetReachPolicy.ActionKind.BREAK,
-                pos, null, face, MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null, aim).reachable()) {
+        BooleanSupplier onTarget = () -> level.hasChunkAt(target) && player.serverLevel() == level
+            && !player.isRemoved() && !player.isUsingItem() && player.containerMenu == player.inventoryMenu
+            && player.inventoryMenu.getCarried().isEmpty() && current.getAsBoolean()
+            && !policy.isBlockProtectedForModify(level, pos)
+            && policy.checkContainerAccess(level, pos) == AccessPolicy.ContainerAccess.ALLOWED
+            && level.mayInteract(player, target)
+            && !player.blockActionRestricted(level, target, player.gameMode.getGameModeForPlayer())
+            && player.canReach(target, 0.0D)
+            && TargetReachPolicy.resolveLookHitLive(level, player, TargetReachPolicy.ActionKind.BREAK,
+                pos, null, face, MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null, aim).reachable();
+        if (before.isAir() || !onTarget.getAsBoolean()) {
             return new ActionResult(Status.ABORTED, "Left click lost its target or hand", id, null);
         }
         CompoundTag data = snapshotBlockEntityTag(level, target);
@@ -1126,16 +1134,14 @@ public final class WorldInteractions {
         try {
             var start = ForgeHooks.onLeftClickBlock(player, target, face, ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK);
             if (!start.isCanceled() && start.getResult() != Event.Result.DENY && start.getUseBlock() != Event.Result.DENY
-                && level.hasChunkAt(target) && current.getAsBoolean()) {
+                && onTarget.getAsBoolean()) {
                 if (!player.gameMode.isCreative()) before.attack(level, target, player);
                 accepted = !instant;
                 // A Forge listener or attack can replace the block, hand or native permission.
                 // Never apply the original mining decision to the new situation.
-                if (instant && level.hasChunkAt(target) && current.getAsBoolean()
-                    && !policy.isBlockProtectedForModify(level, pos) && level.mayInteract(player, target)
+                if (instant && level.hasChunkAt(target)
                     && (player.gameMode.isCreative() || before.getDestroyProgress(player, level, target) >= 1.0F)
-                    && TargetReachPolicy.resolveLookHitLive(level, player, TargetReachPolicy.ActionKind.BREAK,
-                        pos, null, face, MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null, aim).reachable()) {
+                    && onTarget.getAsBoolean() && !wouldBreakRemoveOwnSupport(level, player, target)) {
                     destroyed = player.gameMode.destroyBlock(target);
                 }
             }

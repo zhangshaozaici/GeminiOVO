@@ -176,8 +176,8 @@ export async function verifyReleaseServers(ctx) {
   }
   if (ctx.mode === "tap") {
     const { verifyTap, verifyTapAreas } = await import("../owner/tap.mjs");
-    await run("modded", verifyTapAreas);
-    return run("plain", verifyTap);
+    await run("plain", verifyTap);
+    return run("modded", verifyTapAreas);
   }
   if (held) {
     const { verifyHeld, verifyModded } = await import("../owner/held.mjs");
