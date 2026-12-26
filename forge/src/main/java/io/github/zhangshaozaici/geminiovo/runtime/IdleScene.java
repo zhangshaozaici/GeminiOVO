@@ -74,6 +74,9 @@ final class IdleScene {
     @Nullable Map<String, Object> change(Facts facts, UUID owner, long generation, long tick,
                                           @Nullable QuestDirections.Offer options) {
         sampledAt = tick;
+        // Losing the last option retires the whole proposal, even for a caller omitting
+        // quest_id. Unchanged ordinary facts alone need not wake the controller again.
+        if (offer != null && options == null) id = null;
         boolean newOptions = options != null && !options.equals(offer);
         offer = options;
         if (!newOptions && generation == epoch && owner.equals(binding) && facts.equals(previous)) return null;

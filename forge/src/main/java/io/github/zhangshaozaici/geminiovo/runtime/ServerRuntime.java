@@ -2578,9 +2578,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         boolean current = submission.sceneId() == null || (canChooseGoal(companion)
             && idleScene.current(submission.sceneId(), ownerRegistry.getOwnerUuid(), submission.epoch(),
                 IdleScene.inspect(companion, findBoundOwner(), actionControl.inventorySnapshot(companion))));
-        var offer = current && submission.questId() != null ? idleScene.offer(submission.sceneId()) : null;
+        var offer = current && submission.sceneId() != null ? idleScene.offer(submission.sceneId()) : null;
         var selection = offer == null ? null : offer.select(submission.questId());
         if (submission.questId() != null) current = selection != null && questCurrent(companion, selection);
+        else if (offer != null) {
+            // The last visible choice can disappear between sampling and submission.
+            current = questDirections != null && !questDirections.visible(companion, questScope(companion), offer).isEmpty();
+            if (!current) idleScene.consume();
+        }
         var batches = submission.batches().isEmpty() ? null :
             new PositionSets(historyScope(submission.dimension()), submission.batches());
         ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.request(), companionLifecycle.isAlive(),
