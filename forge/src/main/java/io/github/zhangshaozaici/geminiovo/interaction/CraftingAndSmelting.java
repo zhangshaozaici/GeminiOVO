@@ -85,8 +85,16 @@ public final class CraftingAndSmelting {
         int batchesCrafted,
         int batchesRemaining,
         int pollsRemaining,
-        @Nullable Map<String, Integer> remainingBudget
-    ) {}
+        @Nullable Map<String, Integer> remainingBudget,
+        int confirmedOutput
+    ) {
+        public PendingCraftState(CraftPrepareResult prepared, int[] gridSlots, int gridWidth, int gridHeight,
+                                 int resultSlot, int batchesCrafted, int batchesRemaining, int pollsRemaining,
+                                 @Nullable Map<String, Integer> remainingBudget) {
+            this(prepared, gridSlots, gridWidth, gridHeight, resultSlot, batchesCrafted, batchesRemaining,
+                pollsRemaining, remainingBudget, 0);
+        }
+    }
 
     public record CraftStepResult(
         MenuDeltaExecutionResult delta,
@@ -740,7 +748,7 @@ public final class CraftingAndSmelting {
         return runCraftBatchLoop(
             level, companion, menu, prepared, placements,
             layout.gridSlots(), layout.gridWidth(), layout.gridHeight(), layout.resultSlot(),
-            0, batchesTarget, remainingBudget, canContinue
+            0, 0, batchesTarget, remainingBudget, canContinue
         );
     }
 
@@ -800,7 +808,7 @@ public final class CraftingAndSmelting {
                 PendingCraftState next = new PendingCraftState(
                     prepared, pending.gridSlots(), pending.gridWidth(), pending.gridHeight(), pending.resultSlot(),
                     pending.batchesCrafted(), pending.batchesRemaining(),
-                    pending.pollsRemaining() - 1, pending.remainingBudget()
+                    pending.pollsRemaining() - 1, pending.remainingBudget(), pending.confirmedOutput()
                 );
                 MenuTransfers.MenuSnapshot cur = MenuTransfers.captureAllMenuSlotCounts(companion, prepared.menuGeneration());
                 MenuTransfers.ClickDiff waitDiff = MenuTransfers.waitingDelayedDiff(
@@ -829,9 +837,9 @@ public final class CraftingAndSmelting {
                 "Could not assemble recipe in crafting grid after waiting for result slot", !canContinue.getAsBoolean());
         }
 
-        boolean gained = takeCraftResult(menu, companion, pending.resultSlot(), lookup.outputItemId(), canContinue);
+        int gained = takeCraftResult(menu, companion, pending.resultSlot(), lookup.outputItemId(), canContinue);
         clearSlotsToInventory(menu, companion, pending.gridSlots(), canContinue);
-        if (!gained) {
+        if (gained == 0) {
             return finishCraftDelta(level, companion, prepared, before, pending.batchesCrafted(),
                 "Result click did not add expected output to inventory", !canContinue.getAsBoolean());
         }
@@ -845,7 +853,7 @@ public final class CraftingAndSmelting {
                 return runCraftBatchLoop(
                     level, companion, menu, prepared, placements,
                     pending.gridSlots(), pending.gridWidth(), pending.gridHeight(), pending.resultSlot(),
-                    crafted, remaining, pending.remainingBudget(), canContinue
+                    crafted, pending.confirmedOutput() + gained, remaining, pending.remainingBudget(), canContinue
                 );
             }
         }
@@ -884,6 +892,7 @@ public final class CraftingAndSmelting {
         int gridHeight,
         int resultSlot,
         int alreadyCrafted,
+        int confirmedOutput,
         int batchesRemaining,
         @Nullable Map<String, Integer> remainingBudget,
         BooleanSupplier canContinue
@@ -974,7 +983,7 @@ public final class CraftingAndSmelting {
                 }
                 PendingCraftState pending = new PendingCraftState(
                     prepared, gridSlots, gridWidth, gridHeight, resultSlot,
-                    batchesCrafted, remaining, 3, remainingBudget
+                    batchesCrafted, remaining, 3, remainingBudget, confirmedOutput
                 );
                 MenuTransfers.MenuSnapshot cur = MenuTransfers.captureAllMenuSlotCounts(companion, prepared.menuGeneration());
                 MenuTransfers.ClickDiff waitDiff = MenuTransfers.waitingDelayedDiff(
@@ -994,16 +1003,17 @@ public final class CraftingAndSmelting {
                     lookup.outputItemId(), lookup.outputCount()
                 ), pending);
             }
-            boolean gained = takeCraftResult(menu, companion, resultSlot, lookup.outputItemId(), canContinue);
+            int gained = takeCraftResult(menu, companion, resultSlot, lookup.outputItemId(), canContinue);
             if (!canContinue.getAsBoolean()) {
                 aborted = true;
-                if (gained) {
+                if (gained > 0) {
                     batchesCrafted++;
                 }
                 break;
             }
             clearSlotsToInventory(menu, companion, gridSlots, canContinue);
-            if (!gained) break;
+            if (gained == 0) break;
+            confirmedOutput += gained;
             batchesCrafted++;
             remaining--;
         }
@@ -1016,17 +1026,17 @@ public final class CraftingAndSmelting {
         return finishCraftDelta(level, companion, prepared, before, batchesCrafted, null, aborted);
     }
 
-    private static boolean takeCraftResult(AbstractContainerMenu menu, CompanionPlayer companion,
+    private static int takeCraftResult(AbstractContainerMenu menu, CompanionPlayer companion,
         int resultSlot, String expectedId, BooleanSupplier canContinue) {
-        if (!canContinue.getAsBoolean() || companion.containerMenu != menu) return false;
+        if (!canContinue.getAsBoolean() || companion.containerMenu != menu) return 0;
         ItemStack result = menu.slots.get(resultSlot).getItem().copy();
-        if (result.isEmpty() || !expectedId.equals(PacketEvidenceBus.itemIdOf(result))) return false;
+        if (result.isEmpty() || !expectedId.equals(PacketEvidenceBus.itemIdOf(result))) return 0;
         int before = countMatchingStack(companion, result);
         menu.clicked(resultSlot, 0, ClickType.QUICK_MOVE, companion);
         if (companion.containerMenu == menu) {
             menu.broadcastChanges();
         }
-        return countMatchingStack(companion, result) - before >= result.getCount();
+        return countMatchingStack(companion, result) - before >= result.getCount() ? result.getCount() : 0;
     }
 
     private static int countMatchingStack(CompanionPlayer companion, ItemStack sample) {

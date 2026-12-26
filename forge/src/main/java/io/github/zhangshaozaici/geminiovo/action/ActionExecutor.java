@@ -1110,7 +1110,9 @@ public final class ActionExecutor {
             this.lastActiveJobId = prevJob;
         }
         boolean stopUse = stepState.activeSustainedUse;
-        if (companion != null && stepState.borrowedWorkstation != null
+        if (stepState.pendingCraft != null) {
+            menuHandler.settleInterruptedCraft(stepState.pendingCraft, currentServerTick);
+        } else if (companion != null && stepState.borrowedWorkstation != null
             && companion.containerMenu == stepState.borrowedWorkstation && companion.containerMenu.getCarried().isEmpty()) {
             closeOpenContainer(companion);
         }
