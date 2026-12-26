@@ -139,8 +139,7 @@ public final class TraversalActions implements PathFollower.Output {
         var step = owner.stepState.activeStep;
         boolean reserveHeld = step != null && ActionExecutor.parseHand(step.hand()) == InteractionHand.MAIN_HAND
             && ("place_block".equals(step.type())
-                || (("use_block".equals(step.type()) || "left_click_block".equals(step.type()))
-                    && !ActionRegistry.requiresEmptyHand(step)));
+                || ("use_block".equals(step.type()) && !ActionRegistry.requiresEmptyHand(step)));
         // Protect the selected stack first. Later placements may still need a different
         // stack of that item after the current hand has been consumed.
         Inventory inventory = player.getInventory();

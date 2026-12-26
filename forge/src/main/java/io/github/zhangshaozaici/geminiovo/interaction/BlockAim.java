@@ -20,7 +20,7 @@ public record BlockAim(@Nullable Double u, @Nullable Double v, double tolerance,
 
     public static void parse(JsonObject input, String type, String face, Map<String, Object> extras) {
         if (input.has("aim")) {
-            if (type == null || !Set.of("break_block", "left_click_block", "use_block", "place_block").contains(type) || !input.get("aim").isJsonObject())
+            if (type == null || !Set.of("break_block", "use_block", "place_block").contains(type) || !input.get("aim").isJsonObject())
                 throw new IllegalArgumentException("aim requires a block action and an object");
             JsonObject a = input.getAsJsonObject("aim");
             if (!KEYS.containsAll(a.keySet()) || !(a.has("u") || a.has("pitch") || a.has("yaw"))
