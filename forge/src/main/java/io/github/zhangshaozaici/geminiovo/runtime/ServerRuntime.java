@@ -6,6 +6,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import io.github.zhangshaozaici.geminiovo.action.ActionExecutor;
 import io.github.zhangshaozaici.geminiovo.action.ActionRegistry;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionLifecycle;
@@ -1355,6 +1356,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 "Start a compact job baseline during a wait. Read job fields only in brief_state.job when present."));
         }
         if ("get_events".equals(name)) {
+            properties.put("ack_snapshot", Map.of("type", "string", "description",
+                "Retain brief_state.snapshot_id after applying it. Subsequent wait_s calls use this baseline until acknowledged again. Independent of ack_cursor."));
             if (quests) description += " Choose from idle_scene.quests.candidates using inventory, nearby resources and known places. "
                 + "Recheck quests.direction or switch. Wait when blocked. See skills/play-minecraft/quests.md.";
             properties.put("base_id", Map.of("type", "string", "description",
@@ -1388,12 +1391,16 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     @Override
     public Map<String, Object> callTool(String toolName, JsonObject args, McpSessions.Call call) {
         if ("get_events".equals(toolName) || "plan_submit".equals(toolName) || "plan_modify".equals(toolName)) {
-            if (call.events() == null && args.has("ack_cursor")) return error("SESSION_REQUIRED", "Initialize before acknowledging events");
+            if (call.events() == null && (args.has("ack_cursor") || args.has("ack_snapshot")))
+                return error("SESSION_REQUIRED", "Initialize before acknowledging events or snapshots");
             if (call.events() != null) {
                 try {
                     Long ack = args.has("ack_cursor") ? eventOffset(args.get("ack_cursor")) : null;
+                    boolean resume = "get_events".equals(toolName) && !args.has("wait_mode");
                     call.events().prepare(toolName, args, ack, (String) cachedBriefStateSnapshot.get("active_job_id"),
                         eventCursor, "get_events".equals(toolName) ? watchItems(args) : Set.of());
+                    if ("get_events".equals(toolName) && (resume || args.has("ack_snapshot")))
+                        prepareSnapshotWait(call.snapshots(observationStore), args);
                 } catch (IllegalArgumentException invalid) {
                     return error("INVALID_PARAMS", invalid.getMessage());
                 }
@@ -1410,6 +1417,22 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return result;
     }
 
+    private static void prepareSnapshotWait(ObservationStore.Reader reader, JsonObject args) {
+        var ack = args.get("ack_snapshot");
+        boolean explicit = args.has("base_id") || args.has("full_state")
+            || args.has("compact") && !new JsonPrimitive(true).equals(args.get("compact"));
+        if (ack != null && (!ack.isJsonPrimitive() || !ack.getAsJsonPrimitive().isString() || ack.getAsString().isBlank()
+            || explicit || args.has("want_delta")))
+            throw new IllegalArgumentException("Use ack_snapshot with a retained snapshot_id instead of an explicit read");
+        if (explicit || !args.has("job_id") || !"attention".equalsIgnoreCase(optString(args, "wait_mode"))) return;
+        if (args.has("want_delta") && !new JsonPrimitive(true).equals(args.get("want_delta"))) return;
+        var request = reader.brief(ack == null ? null : ack.getAsString(), args.has("want_delta"));
+        if (request == null) return;
+        args.addProperty("compact", true);
+        if (request.baseId() == null) args.addProperty("want_delta", true);
+        else args.addProperty("base_id", request.baseId());
+    }
+
     private Map<String, Object> dispatchTool(String toolName, JsonObject args, boolean observerSession,
                                              @Nullable McpSessions.Call call) {
         boolean splitWaitContinuation = isSplitWaitContinuationCall(toolName, args, observerSession);
@@ -1423,7 +1446,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         // get_events blocks on HTTP worker thread (never on game thread!)
         if ("get_events".equals(toolName)) {
             if (observerSession) {
-                return encodeBriefDelta(args, dispatchGetEvents(
+                return encodeBriefDelta(call, args, dispatchGetEvents(
                     eventCursor,
                     args,
                     () -> runOnServerThread(() -> handleCompanionStatus(new JsonObject())),
@@ -1481,7 +1504,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             }
         }
         if ("plan_submit".equals(toolName)) {
-            return encodeBriefDelta(args, dispatchPlanSubmit(eventCursor, args, server.isSameThread(),
+            return encodeBriefDelta(call, args, dispatchPlanSubmit(eventCursor, args, server.isSameThread(),
                 () -> prepareAndSubmit(args, call), () -> cachedBriefStateSnapshot, this::publishedJobSummary, call));
         }
         if ("observe".equals(toolName) && args != null && args.has("after")) {
@@ -1547,7 +1570,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     case "companion_join" -> handleCompanionJoin(pending);
                     case "companion_leave" -> handleCompanionLeave();
                     case "companion_status" -> handleCompanionStatus(args);
-                    case "observe" -> handleObserve(args);
+                    case "observe" -> handleObserve(args, call);
                     case "plan_submit" -> {
                         var accepted = handlePlanSubmit(submission);
                         if (call != null && call.events() != null && Boolean.FALSE.equals(accepted.get("deduplicated"))) {
@@ -1743,7 +1766,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return new BlockHistory.Scope(worldId, companionStore.getCompanionUuid(), ownerRegistry.getOwnerUuid(), dimension);
     }
 
-    private Map<String, Object> handleObserve(JsonObject args) {
+    private Map<String, Object> handleObserve(JsonObject args, @Nullable McpSessions.Call call) {
         if (args == null || !args.has("scope") || args.get("scope").isJsonNull()) {
             return error("INVALID_PARAMS", "observe requires 'scope'");
         }
@@ -1857,7 +1880,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             observationStore.currentVersion(),
             questRead == null ? buildDeltaExtraEpoch(scope, args, comp) : questRead.deltaEpoch()
         );
-        return observationStore.encodeIncrementalResponse(identity, serverTickCount, baseId, wantDelta, fullPayload);
+        var reader = call == null ? null : call.snapshots(observationStore);
+        return observationStore.encodeIncrementalResponse(reader, identity, serverTickCount, baseId, wantDelta, fullPayload);
     }
 
     private String buildDeltaExtraEpoch(String scope, @Nullable JsonObject args, @Nullable CompanionPlayer comp) {
@@ -3278,7 +3302,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private Map<String, Object> publishedJobSummary(String jobId) {
         ActionControl.JobQuerySnapshot snap = actionControl.queryJobOffThread(jobId, null);
         if (snap == null) return null;
-        return buildPlanQuerySummary(snap, receiptVersionTracker.versionFor(snap.jobId(), snap.receipt()), visibility(snap));
+        var visible = visibility(snap);
+        if (!visible.details()) {
+            var job = DecisionObservation.jobIdentity(snap);
+            addTaskProgress(job, snap, false, false);
+            return job;
+        }
+        return buildPlanQuerySummary(snap, receiptVersionTracker.versionFor(snap.jobId(), snap.receipt()), visible);
     }
 
     static boolean isValidSplitWaitContinuation(@Nullable JsonObject args) {
@@ -3331,15 +3361,16 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (shouldIncrementModelWakeupForGetEvents(args, res)) {
             totalModelWakeups.incrementAndGet();
         }
-        return encodeBriefDelta(args, res);
+        return encodeBriefDelta(call, args, res);
     }
 
     /** Keep events and cursors outside the baseline. The scope belongs to exactly one job and stock selection. */
-    private Map<String, Object> encodeBriefDelta(JsonObject args, Map<String, Object> result) {
+    private Map<String, Object> encodeBriefDelta(@Nullable McpSessions.Call call, JsonObject args, Map<String, Object> result) {
         filterTaskEvents(result);
-        if (!(result.get("brief_state") instanceof Map<?, ?> brief)
-            || !(brief.get("job") instanceof Map<?, ?> job) || !(job.get("job_id") instanceof String jobId)) return result;
-        if (!briefDeltaEnabled(args, false)) return result;
+        if (!(result.get("brief_state") instanceof Map<?, ?> brief) || !briefDeltaEnabled(args, false)) return result;
+        Map<?, ?> job = brief.get("job") instanceof Map<?, ?> current ? current : Map.of();
+        String jobId = job.get("job_id") instanceof String id ? id : optString(args, "job_id");
+        if (jobId == null) return result;
         String base = args.has("want_delta") && !args.get("want_delta").getAsBoolean() ? null : optString(args, "base_id");
         Map<String, Object> state = new LinkedHashMap<>();
         brief.forEach((k, v) -> state.put((String) k, v));
@@ -3349,16 +3380,19 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (progress.get("recent_op") instanceof Map<?, ?> op && progress.get("step_input") instanceof Map<?, ?> input
             && op.get("op_id") != null && op.get("op_id").equals(input.get("op_id"))
             && !Boolean.TRUE.equals(op.get("late_evidence"))) progress.remove("recent_op");
-        state.put("job", progress);
+        if (job.isEmpty()) state.put("job_state", "stale");
+        else state.put("job", progress);
         long tick = serverTickCount;
         state.put("observed_at_tick", tick);
         var status = cachedStatusSnapshot;
         var identity = new ObservationStore.DeltaScopeIdentity((String) status.get("instance_id"),
             (String) status.get("world_id"), (String) state.get("dimension"), "brief", jobId,
-            (String) status.get("owner_uuid"), (String) status.get("companion_uuid"), observationStore.currentVersion(),
-            String.join(",", watchItems(args)));
-        if (Boolean.TRUE.equals(result.get("resync_required"))) base = null;
-        var encoded = observationStore.encodeIncrementalResponse(identity, tick, base, true, state);
+            (String) status.get("owner_uuid"), status.get("companion_uuid") + ":" + evidenceBus.getConnectionSessionId(),
+            observationStore.currentVersion(), evidenceBus.getCurrentMenuGeneration() + ":" + evidenceBus.getOpenContainerId()
+                + "|" + String.join(",", new java.util.TreeSet<>(watchItems(args))));
+        if (job.isEmpty() || Boolean.TRUE.equals(result.get("resync_required"))) base = null;
+        var reader = call == null ? null : call.snapshots(observationStore);
+        var encoded = observationStore.encodeIncrementalResponse(reader, identity, tick, base, true, state);
         result.put("brief_state", encoded);
         if (jobId.equals(result.get("job_id"))) {
             result.remove("job_id");

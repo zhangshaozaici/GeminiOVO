@@ -61,6 +61,8 @@ export async function verifyEventReader({ call, rpc, check, probe, switchSession
   const cleared = await read({ ack_cursor: recovery.cursor });
   check(!cleared.resync_required && !cleared.brief_state?.job && !owner(cleared).length,
     "a gap spanning a stop recovers from the earliest retained event and retires the confirmed settled task");
+  const { verifySnapshotEvents } = await import("./verify-snapshots.mjs");
+  await verifySnapshotEvents({ read, probe, check, switchSession, job_id: waiting.job_id });
 }
 
 export async function verifyCursor({ home, call, switchSession, check, command }) {

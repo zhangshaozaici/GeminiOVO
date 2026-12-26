@@ -24,6 +24,8 @@ export async function verifySession({ endpoint, session, home, call, check, comm
     return data;
   };
   const before = await call("companion_status");
+  const { verifySnapshotRetention } = await import("./verify-snapshots.mjs");
+  await verifySnapshotRetention({ post, tool, close, read, call, check });
   const { x, y, z } = before.position;
   const pos = { x, y, z: z - 2 };
   const block = "minecraft:birch_log";

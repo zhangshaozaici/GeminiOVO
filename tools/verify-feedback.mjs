@@ -74,6 +74,10 @@ export async function verifyFeedback({ call, check, command, home, switchSession
       { type: "place_block", face: "up", item_id: item, auto_equip: true },
     ] }] };
   await seed();
+  // A full-suite run may already contain more events than the ring retained before this job.
+  let prior = await call("get_events");
+  if (prior.resync_required) prior = await call("get_events", { after: prior.earliest_seq - 1 });
+  await call("get_events", { ack_cursor: prior.cursor, wait_mode: "attention" });
   const response = await call("plan_submit", plan);
   const initial = response.brief_state;
   const job = initial.job;
@@ -107,11 +111,27 @@ export async function verifyFeedback({ call, check, command, home, switchSession
   check(query.receipt.operations.filter(op => op.kind === "place_block").length === 1 &&
     query.step_input.actual_block === dirt && query.receipt_version === job.receipt_version,
     "full detail remains available for independent verification");
+  const resume = (args = {}) => call("get_events", { wait_s: 0, ...args });
+  const confirmed = await resume({ ack_snapshot: initial.snapshot_id });
+  const retry = await resume();
+  check([confirmed, retry].every(batch => batch.brief_state.mode === "unchanged" &&
+    batch.brief_state.base_id === initial.snapshot_id && !batch.brief_state.job && !batch.brief_state.inventory_counts),
+    "automatic waits reuse only the retained snapshot even when another reply has been sent");
+  const { verifySnapshots } = await import("./verify-snapshots.mjs");
+  await verifySnapshots({ call, check, command, verifyWorld, expected: [item, dirt, air], item, initial, poll, resume });
   const { verifyDecision, verifyDecisionObserver } = await import("./verify-decision.mjs");
   const jobId = await verifyDecision({ call, check, command, query, item, dirt, cells, key, after: response.cursor });
+  const decision = { scope: "decision", job_id: jobId, watch_items: [item] };
+  const retained = await call("observe", { ...decision, want_delta: true });
+  const retainedWait = await call("get_events", { ...poll, job_id: jobId, base_id: undefined, want_delta: true });
 
   // Keep verification reads out of both counters. Only the real stdio bridge owns the writer here.
   await switchSession("geminiovo-telemetry-recorder");
+  const replaced = await call("observe", { ...decision, base_id: retained.snapshot_id });
+  const replacedWait = await call("get_events", { ...poll, job_id: jobId, base_id: retainedWait.brief_state.snapshot_id });
+  check(replaced.mode === "full" && replaced.job.job_id === jobId &&
+    replacedWait.brief_state.mode === "full" && replacedWait.brief_state.job.job_id === jobId,
+    "reconnecting replaces both the decision and wait snapshots even for the same visible job");
   await verifyDecisionObserver({ call, check, jobId, after: response.cursor });
   const metrics = async () => (await call("companion_status", { include_metrics: true })).metrics;
   const guide = await readFile(new URL("../plugin/skills/play-minecraft/SKILL.md", import.meta.url), "utf8");

@@ -12,6 +12,17 @@ import java.util.TreeSet;
 public final class DecisionObservation {
     private DecisionObservation() {}
 
+    static Map<String, Object> jobIdentity(JobQuerySnapshot snapshot) {
+        var identity = new LinkedHashMap<String, Object>();
+        identity.put("job_id", snapshot.jobId());
+        identity.put("plan_rev", snapshot.planRev());
+        identity.put("receipt_version", snapshot.receiptVersion());
+        identity.put("captured_at_tick", snapshot.capturedAtTick());
+        identity.put("status", snapshot.status().wire());
+        if (snapshot.pauseReason() != null) identity.put("pause_reason", snapshot.pauseReason().wire());
+        return identity;
+    }
+
     public static Map<String, Object> read(@Nullable String requested, @Nullable JobQuerySnapshot snapshot,
                                            boolean readable) {
         return read(requested, snapshot, readable, Set.of(), null);
@@ -44,14 +55,7 @@ public final class DecisionObservation {
         }
         out.put("job_state", readable ? "known" : "unreadable");
         if (!readable) {
-            var identity = new LinkedHashMap<String, Object>();
-            identity.put("job_id", snapshot.jobId());
-            identity.put("plan_rev", snapshot.planRev());
-            identity.put("receipt_version", snapshot.receiptVersion());
-            identity.put("captured_at_tick", snapshot.capturedAtTick());
-            identity.put("status", snapshot.status().wire());
-            if (snapshot.pauseReason() != null) identity.put("pause_reason", snapshot.pauseReason().wire());
-            out.put("job", identity);
+            out.put("job", jobIdentity(snapshot));
             return out;
         }
         var job = ServerRuntime.buildPlanQuerySummary(snapshot, snapshot.receiptVersion());
