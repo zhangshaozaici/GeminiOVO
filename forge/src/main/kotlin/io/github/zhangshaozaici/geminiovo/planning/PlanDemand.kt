@@ -99,17 +99,20 @@ class PlanDemand private constructor(val fixed: Cost, val upper: Cost) {
             val fixed = Cost().also { it.count(state, tail, false) }
             fun short(name: String, required: Int, available: Int) =
                 "$name required=$required available=$available deficit=${required.toLong() - available}"
-            fun budget(name: String, required: Int, authorized: Int, balance: Int, rule: String): PlanDecision.Pause? {
+            fun editBudget(name: String, required: Int, authorized: Int, balance: Int, rule: String): PlanDecision.Pause? {
                 val left = (if (input.activeJobId == null) authorized else minOf(authorized, balance)).coerceAtLeast(0)
-                return if (required > left) PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED,
-                    short(name, required, left), rule) else null
+                // A positive edit cap permits an ordered prefix. A smaller live balance
+                // cannot fund that prefix, and zero authorization permits no mandatory edit.
+                if (required <= left || left > 0 && left == authorized) return null
+                return PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED, short(name, required, left), rule)
             }
             val limits = state.budget
-            if (limits.maxSteps > 0) budget("max_steps", fixed.steps, limits.maxSteps - state.executedActionCount,
-                Int.MAX_VALUE, "budget_steps_exhausted")?.let { return it }
-            budget("break_budget", fixed.breaks, limits.breakBudget - state.breakBudgetUsed,
+            val stepsLeft = limits.maxSteps - state.executedActionCount
+            if (limits.maxSteps > 0 && fixed.steps > stepsLeft) return PlanDecision.Pause(PauseReason.BUDGET_EXHAUSTED,
+                short("max_steps", fixed.steps, stepsLeft), "budget_steps_exhausted")
+            editBudget("break_budget", fixed.breaks, limits.breakBudget - state.breakBudgetUsed,
                 input.remainingBreakBudget, "budget_break_exhausted")?.let { return it }
-            budget("place_budget", fixed.places, limits.placeBudget - state.placeBudgetUsed,
+            editBudget("place_budget", fixed.places, limits.placeBudget - state.placeBudgetUsed,
                 input.remainingPlaceBudget, "budget_place_exhausted")?.let { return it }
 
             // Only commit stock for a deterministic prefix. A pickup, wait, menu, branch or
