@@ -25,6 +25,12 @@ An uncounted `collect_drops` is a best-effort sweep. With `item_id` or `item_tag
 
 For `transfer_item`, `count` specifies how many to move. Use `allow_partial=false` to require enough source stock and matching destination space before clicking. Interruption can still leave confirmed moves. Check the latest `supply` in `plan_query` or the selected `job.supply` in `observe(scope="decision")`. Its `kind` distinguishes main stock (`inventory`) from net moves (`take` or `put`). Compare `target`, `confirmed` and `remaining` with the current inventory and `state`. A completed partial move can have a gap. For `unconfirmed`, inspect the current window, cursor and inventories before deciding anything. Only `delivery.received` counts pickups by the bound owner.
 
+## Check local decisions
+
+Run `node tools/verify-forge.mjs owner` with the clean server setup above. Its release witness checks a fixed shortage, lost materials during execution, an already satisfied cell and a separate surplus pickup. Natural pickup still takes a stack as the game allows.
+
+Read `observe(scope="decision", job_id=...)` to inspect the unissued steps. `job.requirements.fixed` lists mandatory steps, direct breaks, placements and known main-inventory costs. `upper` gives each possible maximum when it differs. A branch can have different maxima on each side. Route edits, recipe choices, implicit items and references still require current facts. `job.inventory_gap` compares fixed needs or the objective with current main stock. No count means unknown. On interruption, inspect `attempts` (up to four recently dispatched actions), `options` and the original receipt. Only the owner can grant additional authority.
+
 ## Check optional quest book observations
 
 `node tools/verify-forge.mjs all` includes the plain-server tool and idle checks. To verify the same release JAR with and without FTB, first run `node tools/check.mjs`. Point `GEMINI_OVO_QUEST_SERVER` at a trusted Forge 1.20.1-47.4.10 server installation containing the standard `libraries/` directory and these files in `mods/`.

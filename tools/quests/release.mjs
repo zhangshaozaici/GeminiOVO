@@ -182,6 +182,8 @@ export async function verifyReleaseServers(ctx) {
     const { verifyOwner } = await import("../owner/verify.mjs");
     const { verifyEventReader } = await import("../verify-cursor.mjs");
     return run("plain", async flags => {
+      const { verifyLocalDecisions } = await import("../owner/local-decision.mjs");
+      await verifyLocalDecisions(flags);
       await verifyOwner(flags);
       await verifyEventReader(flags);
     });

@@ -9,7 +9,7 @@ import java.util.*;
  */
 public final class SupplySearch {
     public record Rule(String id, String output, int yieldCount, List<List<String>> slots, boolean table) {}
-    public record Choice(String recipe, String output, boolean needsTable, int operations, Map<String, Integer> inputs) {}
+    public record Choice(String recipe, String output, boolean needsTable, int operations, Map<String, Integer> inputs, int pickupTarget) {}
     private record Need(Map<String, Integer> items, Set<String> pickups) {}
     private final Map<String, List<Rule>> rules;
     private final Map<String, Integer> stock, drops;
@@ -50,7 +50,12 @@ public final class SupplySearch {
                 var taken = new HashSet<>(need.pickups);
                 taken.add(item);
                 var next = new Need(reduce(need.items, item, found), taken);
-                if (covered(next)) return new Choice(null, item, table, depth + 1, Map.of());
+                if (covered(next)) {
+                    // Counted collection takes an absolute main-inventory target. Other planned
+                    // sources may cover part of the deficit, and spare piles are not required.
+                    int target = stock.getOrDefault(item, 0) + Math.min(found, deficit);
+                    return new Choice(null, item, table, depth + 1, Map.of(), target);
+                }
                 Choice choice = search(next, limit, depth + 1, table);
                 if (choice != null) return choice;
             }
@@ -86,7 +91,7 @@ public final class SupplySearch {
                     int used = count - reserved.getOrDefault(id, 0);
                     if (used > 0) inputs.put(id, used);
                 });
-                return new Choice(rule.id, rule.output, table, depth + 1, Map.copyOf(inputs));
+                return new Choice(rule.id, rule.output, table, depth + 1, Map.copyOf(inputs), 0);
             }
             return search(need, limit, depth + 1, table);
         }
