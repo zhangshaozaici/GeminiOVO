@@ -172,8 +172,11 @@ final class QuestNodes {
         if ((boolean) call(quest, before ? "shouldHideDependencyLines" : "shouldHideDependentLines")) return;
         var links = new ArrayList<Map<String, Object>>();
         node.put(key, links);
+        // In 2001.4.21 getDependants resolves the entire set before returning. Resolve
+        // the same IDs lazily, then apply the same validity and visibility checks.
+        Object ids = !before && view.verified2001_4_21() ? field(quest, "dependantIDs") : null;
         try (Stream<?> targets = before ? (Stream<?>) call(quest, "streamDependencies")
-            : ((Collection<?>) call(quest, "getDependants")).stream()) {
+            : ids instanceof java.util.Set<?> set ? set.stream() : ((Collection<?>) call(quest, "getDependants")).stream()) {
             int scanned = 0;
             for (var it = targets.iterator(); it.hasNext();) {
                 if (++scanned > 64) {
@@ -181,6 +184,10 @@ final class QuestNodes {
                     break;
                 }
                 Object other = it.next();
+                if (ids instanceof java.util.Set<?>) {
+                    other = call(view.file(), "get", other);
+                    if (other == null || !(boolean) call(other, "isValid")) continue;
+                }
                 String type = (String) call(call(other, "getObjectType"), "getId");
                 if (type.equals("quest")) {
                     if (!visibleQuest(view, other)
