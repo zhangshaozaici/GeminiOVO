@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.runtime;
 
 import io.github.zhangshaozaici.geminiovo.control.ActionControl.JobQuerySnapshot;
+import io.github.zhangshaozaici.geminiovo.planning.ItemMatcher;
 import javax.annotation.Nullable;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -11,6 +12,13 @@ import java.util.TreeSet;
 /** Project one published job. The current scene must never supply another job's receipt or versions. */
 public final class DecisionObservation {
     private DecisionObservation() {}
+
+    @Nullable
+    static String supplyItem(@Nullable JobQuerySnapshot snapshot) {
+        var supply = snapshot == null ? null : snapshot.receipt().supply();
+        if (supply == null || ItemMatcher.isTagSpec(supply.item())) return null;
+        return supply.item();
+    }
 
     static Map<String, Object> jobIdentity(JobQuerySnapshot snapshot) {
         var identity = new LinkedHashMap<String, Object>();
@@ -35,6 +43,8 @@ public final class DecisionObservation {
             ? snapshot.decision() : null;
         var objective = input == null ? null : input.objective();
         var items = new TreeSet<>(watch);
+        String supply = input != null ? supplyItem(snapshot) : null;
+        if (supply != null) items.add(supply);
         if (objective != null) items.addAll(objective.inventory().keySet());
         var step = input == null ? null : input.step();
         if (step != null && step.itemId() != null && !step.itemId().isBlank()) items.add(step.itemId());

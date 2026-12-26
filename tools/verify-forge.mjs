@@ -13,8 +13,8 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "session", "cursor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner", "teams", "held", "slots", "space"].includes(mode)) throw Error("Unknown feature");
-if (["owner", "held", "slots", "space"].includes(mode) && !process.env.GEMINI_OVO_VERIFY_SERVER)
+if (!["all", "doctor", "session", "cursor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner", "teams", "held", "slots", "supply", "space"].includes(mode)) throw Error("Unknown feature");
+if (["owner", "held", "slots", "supply", "space"].includes(mode) && !process.env.GEMINI_OVO_VERIFY_SERVER)
   throw Error("Set GEMINI_OVO_VERIFY_SERVER to an installed Forge server.");
 if (["quests", "teams"].includes(mode) && !process.env.GEMINI_OVO_QUEST_SERVER)
   throw Error("Set GEMINI_OVO_QUEST_SERVER to an installed Forge server with the test dependencies.");
@@ -980,7 +980,7 @@ async function cleanup() {
 }
 try {
   await seed();
-  if (["quests", "owner", "teams", "held", "slots", "space"].includes(mode)) {
+  if (["quests", "owner", "teams", "held", "slots", "supply", "space"].includes(mode)) {
     const { verifyReleaseServers } = await import("./quests/release.mjs");
     await verifyReleaseServers({ root, dir, mode, version, call, rpc, switchSession, check, sleep,
       consoleCmd: line => child.stdin.write(line + "\n"),

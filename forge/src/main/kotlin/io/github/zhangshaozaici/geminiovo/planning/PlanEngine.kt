@@ -1052,6 +1052,9 @@ object PlanEngine {
                 // One logical delivery owns all matching stacks. Never count a tag continuation as a new order.
                 dispatchedStep = copyStepWithResolvedRefs(resolvedStep, resolvedStep.targetPos, resolvedStep.itemId, available)
                 if (deficit > 0) dispatchDetail = "Delivering $available/$requested (remaining=$deficit)"
+            } else if (resolvedStep.type == "transfer_item") {
+                // The menu rechecks stock and destination capacity together for the whole authorized quantity.
+                if (deficit > 0) dispatchDetail = "Transferring up to $available/$requested (remaining=$deficit)"
             } else if (available < requested || (resolvedStep.itemId.isNullOrBlank() && !resolvedStep.itemTag.isNullOrBlank())) {
                 val first = allocations[0]
                 dispatchedStep = copyStepWithResolvedRefs(

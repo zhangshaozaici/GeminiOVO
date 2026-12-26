@@ -1577,6 +1577,53 @@ public final class MenuTransfers {
         return count;
     }
 
+    public record TransferRoom(int available, int movable, String firstItem, int firstCount) {}
+
+    /** Simulate merges before using empty slots. A destination can only be promised once across all sources. */
+    public static TransferRoom transferRoom(CompanionPlayer companion, boolean take, int requested,
+                                             java.util.function.Predicate<ItemStack> matches) {
+        var menu = companion.containerMenu;
+        var destination = new LinkedHashMap<Slot, ItemStack>();
+        for (var slot : menu.slots) {
+            if (isPlayerInventorySlot(slot, companion) == take && slot.isActive()) {
+                destination.put(slot, slot.getItem().copy());
+            }
+        }
+        int available = 0;
+        int moved = 0;
+        String firstItem = "";
+        int firstCount = 0;
+        for (var slot : menu.slots) {
+            if (isPlayerInventorySlot(slot, companion) == take || !slot.isActive() || !slot.mayPickup(companion)) continue;
+            var sample = slot.getItem();
+            if (!matches.test(sample)) continue;
+            available += sample.getCount();
+            int left = Math.min(sample.getCount(), requested - moved);
+            int before = moved;
+            for (int pass = 0; pass < 2 && left > 0; pass++) {
+                for (var entry : destination.entrySet()) {
+                    var stack = entry.getValue();
+                    if (stack.isEmpty() != (pass == 1)) continue;
+                    var dest = entry.getKey();
+                    if (!stack.isEmpty() && !ItemStack.isSameItemSameTags(stack, sample) || !dest.mayPlace(sample)) continue;
+                    int limit = Math.min(sample.getMaxStackSize(), slotLimit(dest, sample));
+                    int n = Math.min(left, limit - stack.getCount());
+                    if (n <= 0) continue;
+                    entry.setValue(sample.copyWithCount(stack.getCount() + n));
+                    left -= n;
+                    moved += n;
+                    if (left == 0) break;
+                }
+            }
+            if (moved > before && firstCount == 0) {
+                firstItem = PacketEvidenceBus.itemIdOf(sample);
+                firstCount = moved - before;
+            }
+            if (moved == requested) break;
+        }
+        return new TransferRoom(available, moved, firstItem, firstCount);
+    }
+
     public static int computeFreeCapacityByRole(
         AbstractContainerMenu menu,
         CompanionPlayer companion,

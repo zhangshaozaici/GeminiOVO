@@ -2205,7 +2205,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         var input = readable && selected != null ? selected.decision() : null;
         boolean needsInventory = !watch.isEmpty() || input != null && (
             input.objective() != null && !input.objective().inventory().isEmpty()
-            || input.step() != null && input.step().itemId() != null);
+            || input.step() != null && input.step().itemId() != null
+            || DecisionObservation.supplyItem(selected) != null);
         var inventory = present && needsInventory ? actionControl.inventorySnapshot(comp) : null;
         out.putAll(DecisionObservation.read(jobId, selected, readable, watch, inventory == null ? null : inventory.mainCounts()));
         if (inventory != null) out.put("free_slots", inventory.freeMainSlots());
@@ -3205,6 +3206,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             hm.put("truncated", hs.truncated());
             out.put("harvest", hm);
         }
+        if (readable && snap.receipt() != null && snap.receipt().supply() != null) {
+            var supply = snap.receipt().supply();
+            out.put("supply", Map.of("step_id", supply.stepId(), "kind", supply.kind(), "item", supply.item(),
+                "target", supply.target(), "confirmed", supply.confirmed(), "remaining", supply.remaining(),
+                "state", supply.state()));
+        }
         if (snap.deliveryTarget() <= 0 || snap.receipt() == null) return;
         int delivered = snap.receipt().deliveredCount();
         out.put("delivery", Map.of("target", snap.deliveryTarget(), "received", delivered,
@@ -3237,6 +3244,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private static String fingerprintReceipt(JobReceiptView r) {
         StringBuilder sb = new StringBuilder(256);
+        if (r.supply() != null) appendField(sb, r.supply().toString());
         appendField(sb, r.effects().wire());
         appendField(sb, r.evidenceSource().wire());
         sb.append(r.takenCount()).append(',').append(r.putCount()).append(',').append(r.droppedCount()).append(',')
