@@ -1,0 +1,13 @@
+modLoader="javafml"
+loaderVersion="[47,)"
+license="All Rights Reserved"
+[[mods]]
+modId="probe112"
+version="1.0"
+displayName="Invitation witness"
+[[dependencies.probe112]]
+modId="ftbteams"
+mandatory=true
+versionRange="[2001.3.2]"
+ordering="AFTER"
+side="SERVER"

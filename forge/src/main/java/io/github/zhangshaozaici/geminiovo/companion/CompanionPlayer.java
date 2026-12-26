@@ -5,6 +5,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
+import net.minecraft.network.chat.Component;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
@@ -39,6 +40,13 @@ public final class CompanionPlayer extends ServerPlayer {
     public interface LifecycleHooks {
         void onCompanionHurt(CompanionPlayer player, DamageSource source, float amount);
         void onCompanionDied(CompanionPlayer player, DamageSource source);
+        default void onCompanionNotice(Component message) {}
+    }
+
+    @Override
+    public void displayClientMessage(Component message, boolean overlay) {
+        if (hooks != null && server.isSameThread()) hooks.onCompanionNotice(message);
+        super.displayClientMessage(message, overlay);
     }
 
     public enum ItemUseOutcome {

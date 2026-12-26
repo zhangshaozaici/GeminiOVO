@@ -35,7 +35,8 @@ async function compileWitness(dir, argsFile, version, folder, witness) {
     JSON.stringify({ pack: { pack_format: 15, description: "Disposable verification witness" } }));
   const settings = { cwd: dir, windowsHide: true, stdio: "inherit" };
   execFileSync(jdk("javac"), ["-cp", classes, "-proc:none", "-encoding", "UTF-8",
-    "-d", "witness", path.join(folder, witness + ".java")], settings);
+    "-d", "witness", path.join(folder, witness + ".java"),
+    ...(["Probe88", "Probe112"].includes(witness) ? [path.join(fixture, "Local.java")] : [])], settings);
   execFileSync(jdk("jar"), ["cf", "mods/" + witness.toLowerCase() + ".jar", "-C", "witness", "."], settings);
 }
 
@@ -43,11 +44,12 @@ export async function verifyReleaseServers(ctx) {
   const { root, dir, version, check, open, close, call, consoleCmd, sleep } = ctx;
   if (!process.env.JAVA_HOME || !/^javac 17\./.test(execFileSync(jdk("javac"), ["-version"], { windowsHide: true })))
     throw Error("Set JAVA_HOME to a JDK 17 installation");
-  const quests = ctx.mode === "quests";
+  const teams = ctx.mode === "teams";
+  const quests = ctx.mode === "quests" || teams;
   const env = quests ? "GEMINI_OVO_QUEST_SERVER" : "GEMINI_OVO_VERIFY_SERVER";
   const source = path.resolve(process.env[env]);
   const required = quests ? dependencies : [];
-  const witness = quests ? "Probe88" : "Probe103";
+  const witness = teams ? "Probe112" : quests ? "Probe88" : "Probe103";
   const prefix = witness.toUpperCase() + "=";
   const build = version("minecraft_version") + "-" + version("forge_version");
   const argsFile = "libraries/net/minecraftforge/forge/" + build + "/" + (win ? "win" : "unix") + "_args.txt";
@@ -68,6 +70,7 @@ export async function verifyReleaseServers(ctx) {
   let plainSchema;
   async function run(name, journey, setup) {
     const plain = name === "plain";
+    const teamsOnly = name === "teams";
     const folder = path.join(dir, name);
     const home = path.join(folder, "home");
     const mods = path.join(folder, "mods");
@@ -112,7 +115,7 @@ export async function verifyReleaseServers(ctx) {
       if (plain) plainSchema = schema;
       if (folder === base) check(schema > plainSchema, "first tool definitions in UTF-8",
         { plainBytes: plainSchema, installedBytes: schema, addedBytes: schema - plainSchema });
-      if (!last) await beforeJoin(flags);
+      if (!last && !teams) await beforeJoin(flags);
       last = now;
       await call("companion_join");
       const status = await call("companion_status");
@@ -120,12 +123,13 @@ export async function verifyReleaseServers(ctx) {
       return flags;
     }
     try {
-      if (plain || folder === base) {
+      if (plain || folder === base || teamsOnly) {
         await mkdir(mods);
         if (!plain) {
-          for (const file of dependencies) await copyFile(path.join(source, "mods", file), path.join(mods, file));
-          await cp(path.join(fixture, "book"), path.join(folder, "config/ftbquests/quests"), { recursive: true });
-          await compileWitness(folder, argsFile, version, fixture, witness);
+          for (const file of teamsOnly ? dependencies.slice(0, 3) : dependencies)
+            await copyFile(path.join(source, "mods", file), path.join(mods, file));
+          if (!teamsOnly) await cp(path.join(fixture, "book"), path.join(folder, "config/ftbquests/quests"), { recursive: true });
+          await compileWitness(folder, argsFile, version, teams ? path.join(fixture, "teams") : fixture, witness);
         } else if (ctx.mode === "owner") {
           await compileWitness(folder, argsFile, version, fileURLToPath(new URL("../owner/", import.meta.url)), witness);
         }
@@ -141,10 +145,16 @@ export async function verifyReleaseServers(ctx) {
       try { await close(); } finally { await unlink(libs); }
     }
     const log = await readFile(path.join(folder, "classes.log"), "utf8");
-    check(log.includes("geminiovo.quest.QuestBook ") && /dev\.ftb\.mods\.ftbquests\./.test(log) === !plain,
+    check(log.includes("geminiovo.quest.QuestBook ") && /dev\.ftb\.mods\.ftbquests\./.test(log) === (!plain && !teamsOnly),
       name + " FTB class loading matches the installation");
   }
 
+  if (teams) {
+    const { verifyTeams } = await import("./teams.mjs");
+    await run("teams", verifyTeams);
+    await run("plain", verifyTeams);
+    return run("book", flags => verifyTeams(flags, true));
+  }
   if (ctx.mode === "owner") {
     const { verifyOwner } = await import("../owner/verify.mjs");
     return run("plain", verifyOwner);

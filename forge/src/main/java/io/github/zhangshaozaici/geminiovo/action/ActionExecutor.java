@@ -15,6 +15,7 @@ import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
+import io.github.zhangshaozaici.geminiovo.quest.TeamInvitations;
 import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
 import io.github.zhangshaozaici.geminiovo.navigation.PathSearch;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
@@ -267,6 +268,11 @@ public final class ActionExecutor {
     PacketEvidenceBus evidenceBus;
     BooleanSupplier isStoppedSupplier = () -> false;
     private Supplier<List<PlanStepDto>> pendingSteps = List::of;
+    private java.util.function.BiFunction<CompanionPlayer, PlanStepDto, TeamInvitations.Result> acceptInvitation;
+
+    public void setInvitationHandler(java.util.function.BiFunction<CompanionPlayer, PlanStepDto, TeamInvitations.Result> handler) {
+        acceptInvitation = handler;
+    }
     IntSupplier remainingBreakBudgetSupplier = () -> 0;
     IntSupplier remainingPlaceBudgetSupplier = () -> 0;
 
@@ -1206,6 +1212,13 @@ public final class ActionExecutor {
             case "drop_item" -> menuHandler.executeDropItem(level, companion, step, currentTick);
             case "deliver_to_owner" -> menuHandler.executeDeliverToOwner(level, companion, boundOwner, step, currentTick);
             case "say" -> survivalHandler.executeSay(server, companion, step);
+            case "accept_team_invite" -> {
+                var result = acceptInvitation.apply(companion, step);
+                boolean joined = result.effect() == EffectsState.CONFIRMED;
+                String op = recordOp(step.type(), result.effect(), 1, joined ? 1 : 0, result.status(), currentTick);
+                yield finishStep(companion, new TickOutcome(joined || "member".equals(result.status())
+                    ? StepExecutionStatus.SUCCEEDED : StepExecutionStatus.FAILED, result.status(), op));
+            }
             default -> new TickOutcome(StepExecutionStatus.FAILED, "Unknown action type: " + step.type());
         };
     }

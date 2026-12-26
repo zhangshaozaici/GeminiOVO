@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.action;
 
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
+import io.github.zhangshaozaici.geminiovo.quest.TeamInvitations;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
@@ -16,7 +17,7 @@ import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
 /**
- * Single source of truth for all 29 GeminiOVO plan step types.
+ * Single source of truth for all available GeminiOVO plan step types.
  * Declares execution metadata, validation rules, default canonicalization, and tool descriptions.
  */
 public final class ActionRegistry {
@@ -334,6 +335,12 @@ public final class ActionRegistry {
             "Walk to safe reachable nearby dropped items (ItemEntity) within radius (1..16, default 6) and pick them up via vanilla touch."
         ));
 
+        if (TeamInvitations.available()) register(m, new ActionSpec(
+            "accept_team_invite", "teams", false, false, true, true, false, false,
+            ActionRegistry::validateTeamInvitation, UnaryOperator.identity(),
+            "After the bound owner's explicit approval, accept their party invitation from observe(scope=teams). "
+                + "Progress may merge and claim quotas may change. Leaving may not undo this."
+        ));
         REGISTRY = Collections.unmodifiableMap(m);
         METADATA = buildMetadata();
     }
@@ -363,6 +370,10 @@ public final class ActionRegistry {
             Map.of("id", "dl1", "type", "deliver_to_owner", "item_id", "minecraft:oak_log", "count", 1)));
         md.put("say", new ActionMetadata(List.of("text"), List.of("reply_to"),
             Map.of(), List.of(), Map.of("id", "s1", "type", "say", "text", "done")));
+        if (isKnown("accept_team_invite")) md.put("accept_team_invite", new ActionMetadata(
+            List.of("invitation_id", "owner_authorized"), Map.of(), List.of(),
+            Map.of("id", "accept", "type", "accept_team_invite", "invitation_id", "<teams.invitation_id>",
+                "owner_authorized", true)));
         md.put("wait", new ActionMetadata(List.of(),
             List.of("ticks", "wake_on", "max_wait_ticks", "range", "pos", "radius", "block_ids", "entity_type", "entity_uuid", "item_id", "item_tag", "dimension_id"),
             Map.of("ticks", 1), List.of(), Map.of("id", "w1", "type", "wait", "ticks", 10)));
@@ -934,6 +945,15 @@ public final class ActionRegistry {
         if (s.count() != null && s.count() <= 0) {
             return s.type() + " step '" + s.id() + "' count must be positive";
         }
+        return null;
+    }
+
+    private static String validateTeamInvitation(PlanStepDto step) {
+        if (!Boolean.TRUE.equals(step.rawExtras().get("owner_authorized")))
+            return "Explicit approval from the bound owner is required for this invitation";
+        if (!(step.rawExtras().get("invitation_id") instanceof String id)
+            || !id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))
+            return "Use the invitation_id from observe(scope=teams)";
         return null;
     }
 
