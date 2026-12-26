@@ -3017,7 +3017,8 @@ public final class ActionControl {
             }
         }
         if (confirmedOpId != null && !confirmedOpId.isBlank()) {
-            OperationReceiptView op = findReceiptOp(journal.buildJobReceipt(entry.jobId), confirmedOpId);
+            var receipt = journal.buildJobReceipt(entry.jobId);
+            OperationReceiptView op = findReceiptOp(receipt, confirmedOpId);
             if (op != null && op.effects() == EffectsState.CONFIRMED && stepId.equals(op.stepId())) {
                 if (op.itemId() != null && !op.itemId().isBlank() && !"minecraft:air".equals(op.itemId())) {
                     out.putIfAbsent("item_id", op.itemId());
@@ -3029,6 +3030,13 @@ public final class ActionControl {
                     case "deliver" -> op.deliveredCount();
                     default -> 0;
                 };
+                // A reference follows the logical step, not the last stack. A mixed tag has no single item to return.
+                var supply = receipt.supply();
+                if (supply != null && "transfer_item".equals(completedStep.type())
+                    && stepId.equals(supply.stepId()) && op.kind().equals(supply.kind())) {
+                    if (supply.concreteItem().isEmpty()) out.remove("item_id");
+                    confirmedCount = supply.confirmed();
+                }
                 if (confirmedCount > 0) {
                     out.putIfAbsent("count", Integer.toString(confirmedCount));
                 }

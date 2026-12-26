@@ -162,6 +162,7 @@ public final class ActionExecutor {
         List<ConcreteAllocation> pendingAllocations = List.of();
         int pendingAllocationIndex = 0;
         int allocationConfirmedTotal = 0;
+        @Nullable TransferProgress transfer;
         int allocationRequestedTotal = 0;
         boolean allocationsInitialized = false;
         @Nullable String activeResolvedItemId = null;
@@ -187,6 +188,7 @@ public final class ActionExecutor {
         void reset() {
             this.activeJobId = null;
             this.activeStep = null;
+            this.transfer = null;
             this.activeOpId = null;
             this.stepDispatchedTick = -1L;
             this.actionIssued = false;
@@ -644,6 +646,10 @@ public final class ActionExecutor {
         boolean noFuelWarned
     ) {}
 
+    /** A transfer yields only between settled stacks with an empty cursor. */
+    public record TransferProgress(BlockPosDto pos, String dimension, boolean entityMenu,
+                                   int moved, String lastOp, String concreteItem) {}
+
     /** Preserve resolved intent and the frozen harvest/passive smelt, never a live player, menu, route or hit. */
     public record SuspendedStep(
         PlanStepDto step,
@@ -651,11 +657,12 @@ public final class ActionExecutor {
         @Nullable HarvestLoopPlanner.HarvestSession harvest,
         @Nullable String dimension,
         @Nullable SuspendedSmelt smelt,
-        @Nullable BlockRepeat repeat
+        @Nullable BlockRepeat repeat,
+        @Nullable TransferProgress transfer
     ) {
         public SuspendedStep(PlanStepDto step, long dispatchedTick, @Nullable HarvestLoopPlanner.HarvestSession harvest,
                              @Nullable String dimension, @Nullable SuspendedSmelt smelt) {
-            this(step, dispatchedTick, harvest, dimension, smelt, null);
+            this(step, dispatchedTick, harvest, dimension, smelt, null, null);
         }
         public SuspendedStep(
             PlanStepDto step,
@@ -717,7 +724,7 @@ public final class ActionExecutor {
                 : null;
             SuspendedStep base = worldHandler.suspend(stepState);
             String dim = smelt != null ? openContainerDimension : base.dimension();
-            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt, base.repeat());
+            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt, base.repeat(), stepState.transfer);
         }
         clearStep(companion, true);
         if (companion == null || companion.containerMenu == null || companion.containerMenu.getCarried().isEmpty()) {
@@ -729,6 +736,7 @@ public final class ActionExecutor {
     public void resumeAfterPreemption(String jobId, SuspendedStep saved) {
         startStep(jobId, saved.step(), saved.dispatchedTick());
         worldHandler.resume(saved);
+        stepState.transfer = saved.transfer();
         if (saved.harvest() != null) lastHarvestSummary = saved.harvest().summary();
         if (saved.smelt() != null) {
             SuspendedSmelt s = saved.smelt();
@@ -1830,7 +1838,7 @@ public final class ActionExecutor {
             return false;
         }
         String spec = (itemFilter != null && !itemFilter.isBlank()) ? itemFilter.trim()
-            : ((itemTagFilter != null && !itemTagFilter.isBlank()) ? itemTagFilter.trim() : null);
+            : ((itemTagFilter != null && !itemTagFilter.isBlank()) ? ItemMatcher.asTagSpec(itemTagFilter) : null);
         if (spec == null) {
             return true;
         }
@@ -1931,6 +1939,11 @@ public final class ActionExecutor {
         int total = 0;
         for (ConcreteAllocation a : allocs) total += Math.max(0, a.count());
         return total;
+    }
+
+    static String supplyItem(PlanStepDto step) {
+        if (step.itemId() != null && !step.itemId().isBlank()) return step.itemId().trim();
+        return step.itemTag() == null ? "" : ItemMatcher.asTagSpec(step.itemTag());
     }
 
     static String itemLabel(PlanStepDto step) {

@@ -36,7 +36,7 @@ async function compileWitness(dir, argsFile, version, folder, witness) {
   const settings = { cwd: dir, windowsHide: true, stdio: "inherit" };
   execFileSync(jdk("javac"), ["-cp", classes, "-proc:none", "-encoding", "UTF-8",
     "-d", "witness", path.join(folder, witness + ".java"),
-    ...(["Probe88", "Probe112"].includes(witness) ? [path.join(fixture, "Local.java")] : [])], settings);
+    ...(["Probe88", "Probe107", "Probe112"].includes(witness) ? [path.join(fixture, "Local.java")] : [])], settings);
   execFileSync(jdk("jar"), ["cf", "mods/" + witness.toLowerCase() + ".jar", "-C", "witness", "."], settings);
 }
 
@@ -51,7 +51,7 @@ export async function verifyReleaseServers(ctx) {
   const held = ctx.mode === "held";
   const required = quests ? dependencies : ctx.mode === "slots" ? ["ironfurnaces-1.20.1-4.1.8.jar"] : held ?
     ["Cucumber-1.20.1-7.0.16.jar", "MysticalAgriculture-1.20.1-7.0.23.jar"] : [];
-  const witness = teams ? "Probe112" : quests ? "Probe88" : ctx.mode === "slots" ? "Probe106" : "Probe103";
+  const witness = ctx.mode === "supply" ? "Probe107" : teams ? "Probe112" : quests ? "Probe88" : ctx.mode === "slots" ? "Probe106" : "Probe103";
   const prefix = witness.toUpperCase() + "=";
   const build = version("minecraft_version") + "-" + version("forge_version");
   const argsFile = "libraries/net/minecraftforge/forge/" + build + "/" + (win ? "win" : "unix") + "_args.txt";
@@ -136,7 +136,7 @@ export async function verifyReleaseServers(ctx) {
           if (name === "modded") {
             for (const file of required) await copyFile(path.join(source, "mods", file), path.join(mods, file));
           }
-          const probes = ctx.mode === "slots" ? "../owner/slots/" : "../owner/";
+          const probes = ctx.mode === "supply" ? "../owner/supply/" : ctx.mode === "slots" ? "../owner/slots/" : "../owner/";
           await compileWitness(folder, argsFile, version, fileURLToPath(new URL(probes, import.meta.url)), witness);
         }
         await writeFile(path.join(mods, jar), release);
@@ -160,6 +160,10 @@ export async function verifyReleaseServers(ctx) {
     await run("teams", verifyTeams);
     await run("plain", verifyTeams);
     return run("book", flags => verifyTeams(flags, true));
+  }
+  if (ctx.mode === "supply") {
+    const { verifySupply } = await import("../owner/supply.mjs");
+    return run("plain", verifySupply);
   }
   if (ctx.mode === "slots") {
     const { verifySlots } = await import("../owner/slots.mjs");
