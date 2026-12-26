@@ -68,7 +68,8 @@ data class PlanTickInput @JvmOverloads constructor(
     val ownerSameDimension: Boolean = true,
     val inventoryChangeSeq: Long = -1L,
     val menuChangeSeq: Long = -1L,
-    val objectiveAdvice: Objective.Advice? = null
+    val objectiveAdvice: Objective.Advice? = null,
+    val mainInventoryCounts: Map<String, Int>? = null
 )
 
 /**
@@ -166,7 +167,7 @@ data class PlanState @JvmOverloads constructor(
         if (remaining == receipt.deficitCount()) return receipt
         return JobReceiptView(receipt.effects(), receipt.evidenceSource(), receipt.takenCount(),
             receipt.putCount(), receipt.droppedCount(), receipt.deliveredCount(),
-            receipt.pendingUnknownCount(), remaining, receipt.operations())
+            receipt.pendingUnknownCount(), remaining, receipt.operations(), receipt.supply())
     }
 
     fun deliveryGapOr(receipt: JobReceiptView): Int =

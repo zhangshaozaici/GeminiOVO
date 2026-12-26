@@ -30,7 +30,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
@@ -48,6 +47,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class LocalMcpEndpoint {
     public static final String MCP_PROTOCOL_VERSION = "2025-11-25";
     public static final int DEFAULT_MCP_PORT = 38472;
+    public static final String START_GUIDANCE = "先读 companion_status，未加入时才用 companion_join，再查状态确认。"
+        + "断线或交接后用 observe(scope=decision) 核对任务，回包丢失按原 request_id 调 plan_query。";
     public static final String PLAY_GUIDANCE = "陪玩时主动观察并决定下一件有用的事，直接执行，无需逐步请示。主人新消息优先，喊停立即 stop，等新意图，不重做旧任务。"
         + "先接续未完目标，空闲用 get_events(wait_mode=initiative,after=已读游标,wait_s=45,compact=true)，按 idle_scene 和现场选择目标。"
         + "自主提交带 scene_id，过期先看新消息。遵守保护和预算，不擅拆已有设施。";
@@ -73,10 +74,15 @@ public final class LocalMcpEndpoint {
     }
 
     public interface ToolDispatcher {
+        /** Read only the published binding, never a live Minecraft object. */
+        default UUID boundOwner() { return null; }
         List<Map<String, Object>> listToolDefinitions();
         Map<String, Object> callTool(String toolName, JsonObject args);
         default Map<String, Object> callTool(String toolName, JsonObject args, boolean observerSession) {
             return callTool(toolName, args);
+        }
+        default Map<String, Object> callTool(String toolName, JsonObject args, McpSessions.Call call) {
+            return callTool(toolName, args, call.observer());
         }
     }
 
@@ -90,11 +96,9 @@ public final class LocalMcpEndpoint {
     private ExecutorService executor;
     private int boundPort = -1;
 
-    private final Set<String> activeSessions = ConcurrentHashMap.newKeySet();
-    private final Set<String> observerSessions = ConcurrentHashMap.newKeySet();
+    private final McpSessions sessions;
     private final AtomicLong observerToolCalls = new AtomicLong(0);
     private final AtomicLong controllerToolCalls = new AtomicLong(0);
-    private volatile String writableControllerSessionId = null;
 
     public LocalMcpEndpoint(
         ToolDispatcher toolDispatcher,
@@ -108,6 +112,12 @@ public final class LocalMcpEndpoint {
         String modVersion,
         HomePaths homePaths
     ) {
+        this(toolDispatcher, modVersion, homePaths, System::nanoTime);
+    }
+
+    LocalMcpEndpoint(ToolDispatcher toolDispatcher, String modVersion, HomePaths homePaths,
+                     java.util.function.LongSupplier clock) {
+        this.sessions = new McpSessions(clock, toolDispatcher::boundOwner);
         this.toolDispatcher = toolDispatcher;
         this.modVersion = modVersion;
         this.homePaths = homePaths;
@@ -121,9 +131,7 @@ public final class LocalMcpEndpoint {
             saveTokenAtomic(homePaths, newToken);
         }
         this.token = newToken;
-        activeSessions.clear();
-        observerSessions.clear();
-        writableControllerSessionId = null;
+        sessions.clear();
         return newToken;
     }
 
@@ -163,13 +171,15 @@ public final class LocalMcpEndpoint {
             executor.shutdownNow();
             executor = null;
         }
-        activeSessions.clear();
-        observerSessions.clear();
-        writableControllerSessionId = null;
+        sessions.clear();
     }
 
     public boolean isObserverSession(String sessionId) {
-        return sessionId != null && observerSessions.contains(sessionId);
+        return sessions.isObserver(sessionId);
+    }
+
+    public boolean hasRecorder() {
+        return sessions.hasRecorder();
     }
 
     public long getObserverToolCalls() {
@@ -210,6 +220,10 @@ public final class LocalMcpEndpoint {
     }
 
     private void handleMcp(HttpExchange ex) throws IOException {
+        JsonElement idEl = null;
+        // Body reads can outlive a credential reset, even when initialize or an
+        // independent emergency stop carries no session header.
+        long authority = sessions.authority();
         try {
             if (!checkLoopbackHostAndOrigin(ex)) {
                 return;
@@ -237,15 +251,7 @@ public final class LocalMcpEndpoint {
             String method = ex.getRequestMethod();
             if ("DELETE".equalsIgnoreCase(method)) {
                 String sid = ex.getRequestHeaders().getFirst("MCP-Session-Id");
-                if (sid != null) {
-                    activeSessions.remove(sid);
-                    observerSessions.remove(sid);
-                    synchronized (this) {
-                        if (sid.equals(writableControllerSessionId)) {
-                            writableControllerSessionId = null;
-                        }
-                    }
-                }
+                sessions.release(sid);
                 ex.sendResponseHeaders(204, -1);
                 ex.close();
                 return;
@@ -268,12 +274,17 @@ public final class LocalMcpEndpoint {
                 return;
             }
 
-            JsonElement idEl = rpc.get("id");
+            idEl = rpc.get("id");
+            if (idEl != null && (!idEl.isJsonPrimitive()
+                || (idEl.getAsJsonPrimitive().isString() && sensitive(idEl.getAsString())))) idEl = null;
             String rpcMethod = rpc.has("method") && !rpc.get("method").isJsonNull()
                 ? rpc.get("method").getAsString() : "";
             JsonObject params = rpc.has("params") && rpc.get("params").isJsonObject()
                 ? rpc.getAsJsonObject("params") : new JsonObject();
 
+            if (!"initialize".equals(rpcMethod) && !"tools/call".equals(rpcMethod)) {
+                sessions.begin(authority, ex.getRequestHeaders().getFirst("MCP-Session-Id"), false, false);
+            }
             if (rpcMethod.startsWith("notifications/")) {
                 ex.sendResponseHeaders(202, -1);
                 ex.close();
@@ -281,101 +292,93 @@ public final class LocalMcpEndpoint {
             }
 
             switch (rpcMethod) {
-                case "initialize" -> handleInitialize(ex, idEl, params);
+                case "initialize" -> handleInitialize(ex, idEl, params, authority);
                 case "tools/list" -> {
                     Map<String, Object> result = Map.of("tools", toolDispatcher.listToolDefinitions());
                     sendJson(ex, 200, jsonRpcResult(idEl, result));
                 }
-                case "tools/call" -> handleToolCall(ex, idEl, params);
+                case "tools/call" -> handleToolCall(ex, idEl, params, authority);
                 case "ping" -> sendJson(ex, 200, jsonRpcResult(idEl, Map.of()));
-                default -> sendJson(ex, 200, jsonRpcError(idEl, -32601, "Method not found: " + rpcMethod, "INVALID_PARAMS"));
+                default -> sendJson(ex, 200, jsonRpcError(idEl, -32601, "Method not found", "INVALID_PARAMS"));
             }
-        } catch (Throwable t) {
-            sendJson(ex, 500, Map.of("ok", false, "error_code", "INTERNAL_ERROR", "message", String.valueOf(t.getMessage())));
+        } catch (McpSessions.Rejected denied) {
+            if (denied.status == 400 || denied.status == 404) {
+                sendJson(ex, denied.status, jsonRpcError(idEl, -32001, denied.getMessage(), denied.code));
+            } else {
+                sendJson(ex, denied.status, jsonRpcToolResult(idEl, Map.of(
+                    "ok", false, "error_code", denied.code, "message", denied.getMessage()), true));
+            }
+        } catch (Throwable unexpected) {
+            sendJson(ex, 500, Map.of("ok", false, "error_code", "INTERNAL_ERROR",
+                "message", "MCP call failed. Check companion_status and query any submitted request before retrying."));
         }
     }
 
-    private void handleInitialize(HttpExchange ex, JsonElement idEl, JsonObject params) throws IOException {
-        String sessionId = UUID.randomUUID().toString();
-        activeSessions.add(sessionId);
-        if (params != null && params.has("clientInfo") && params.get("clientInfo").isJsonObject()) {
-            JsonObject clientInfo = params.getAsJsonObject("clientInfo");
-            String clientName = clientInfo.has("name") && !clientInfo.get("name").isJsonNull()
-                ? clientInfo.get("name").getAsString() : null;
-            if (isObserverClientName(clientName)) {
-                observerSessions.add(sessionId);
-            }
+    private void handleInitialize(HttpExchange ex, JsonElement idEl, JsonObject params, long authority) throws IOException {
+        var client = params.has("clientInfo") && params.get("clientInfo").isJsonObject()
+            ? params.getAsJsonObject("clientInfo") : new JsonObject();
+        var name = client.has("name") && client.get("name").isJsonPrimitive() ? client.get("name").getAsString() : null;
+        var readOnly = params.get("read_only");
+        if (readOnly != null && (!readOnly.isJsonPrimitive() || !readOnly.getAsJsonPrimitive().isBoolean())) {
+            sendJson(ex, 400, jsonRpcError(idEl, -32602, "read_only requires a boolean", "INVALID_PARAMS"));
+            return;
         }
-        ex.getResponseHeaders().set("MCP-Session-Id", sessionId);
+        var session = sessions.open(authority, ex.getRequestHeaders().getFirst("MCP-Session-Id"),
+            readOnly != null && readOnly.getAsBoolean(), isObserverClientName(name));
+        ex.getResponseHeaders().set("MCP-Session-Id", session.id);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("protocolVersion", MCP_PROTOCOL_VERSION);
         result.put("capabilities", Map.of("tools", Map.of("listChanged", false)));
         result.put("serverInfo", Map.of("name", "geminiovo-forge", "version", modVersion));
-        result.put("instructions", "Join with companion_join, then companion_status. " + PLAY_GUIDANCE
+        result.put("instructions", session.observer ? "只读会话。用 tools/list 查看能力，可查询状态、任务和事件。"
+            : "用 tools/list 查看本世界可用能力，按需用 observe(scope=actions,query=动作名) 查参数。" + START_GUIDANCE
+            + "用 DELETE 和原 MCP-Session-Id 释放控制，闲置两分钟后重新初始化。" + PLAY_GUIDANCE
             + " plan_submit(request_id,budget,wait_s=30,after,compact=true,watch_items) 一次交目标 objective 或连续 steps。"
             + "用 branch/loop 就地判断，空手右键用 empty_hand=true。读 events、brief_state.job.delivery 和 inventory_counts。"
-            + "有同任务有效摘要就直接决策。等待加 want_delta=true 后从 brief_state.job 取任务号，续等 attention 用该任务号和 base_id=brief_state.snapshot_id。未知效果勿重发。observe 可带 after，只查缺项。");
+            + "get_events(wait_s=30) 续等同任务及关注物品。处理完消息才在等待、提交或修改时传 ack_cursor=上次 cursor，未确认可重读，按 seq 去重。显式 after 优先。"
+            + "增量等待加 compact=true、want_delta=true，保存快照后用 get_events(ack_snapshot=brief_state.snapshot_id) 确认。"
+            + "也可单次显式传 base_id。快照丢失或不匹配时用 want_delta=true 重读。未知效果勿重发。observe 可带 after，只查缺项。");
         sendJson(ex, 200, jsonRpcResult(idEl, result));
     }
 
-    private void handleToolCall(HttpExchange ex, JsonElement idEl, JsonObject params) throws IOException {
+    private void handleToolCall(HttpExchange ex, JsonElement idEl, JsonObject params, long authority) throws IOException {
         String toolName = params.has("name") && !params.get("name").isJsonNull()
             ? params.get("name").getAsString() : "";
         JsonObject args = params.has("arguments") && params.get("arguments").isJsonObject()
             ? params.getAsJsonObject("arguments") : new JsonObject();
 
         String sessionId = ex.getRequestHeaders().getFirst("MCP-Session-Id");
-        boolean observerSession = sessionId != null && observerSessions.contains(sessionId);
-        boolean writable = !"stop".equals(toolName) && isWritableToolCall(toolName, args);
-        if (sessionId != null && !activeSessions.contains(sessionId) && !"stop".equals(toolName)) {
-            sendJson(ex, 404, jsonRpcError(idEl, -32001, "Session expired, initialize again", "SESSION_EXPIRED"));
-            return;
-        }
-        if (observerSession && ("stop".equals(toolName) || writable)) {
-            Map<String, Object> forbidden = new LinkedHashMap<>();
-            forbidden.put("ok", false);
-            forbidden.put("error_code", "OBSERVER_READ_ONLY");
-            forbidden.put("message", "Read-only observer session cannot invoke mutating or stop tools");
-            sendJson(ex, 403, jsonRpcToolResult(idEl, forbidden, true));
-            return;
-        }
-
-        if (writable) {
-            if (sessionId == null) {
-                sendJson(ex, 400, jsonRpcError(idEl, -32001, "Initialize before writing", "SESSION_REQUIRED"));
-                return;
-            }
-            boolean allowed;
-            synchronized (this) {
-                if (writableControllerSessionId == null && sessionId != null && activeSessions.contains(sessionId)) {
-                    writableControllerSessionId = sessionId;
-                }
-                allowed = sessionId != null && activeSessions.contains(sessionId) && sessionId.equals(writableControllerSessionId);
-            }
-            if (!allowed) {
-                Map<String, Object> conflictPayload = new LinkedHashMap<>();
-                conflictPayload.put("ok", false);
-                conflictPayload.put("error_code", "CONTROLLER_CONFLICT");
-                conflictPayload.put("message", "Another active MCP session currently holds writable controller ownership");
-                sendJson(ex, 409, jsonRpcToolResult(idEl, conflictPayload, true));
-                return;
-            }
-        }
-
+        boolean stop = "stop".equals(toolName);
+        var call = sessions.begin(authority, sessionId, !stop && isWritableToolCall(toolName, args), stop);
+        boolean observerSession = call.observer();
         if (observerSession) {
             observerToolCalls.incrementAndGet();
         } else {
             controllerToolCalls.incrementAndGet();
         }
-        Map<String, Object> payload = toolDispatcher.callTool(toolName, args, observerSession);
+        Map<String, Object> payload = call.finish(toolName, toolDispatcher.callTool(toolName, args, call));
         boolean isErr = Boolean.FALSE.equals(payload.get("ok"));
+        // A validator may quote an invalid value. Protect both MCP representations.
+        if (isErr && sensitive(GSON.toJson(payload))) {
+            payload = Map.of("ok", false, "error_code", payload.getOrDefault("error_code", "INVALID_PARAMS"),
+                "message", "Request rejected. Check the parameters in tools/list.");
+        }
         boolean compact = args.has("compact") && args.get("compact").isJsonPrimitive()
             && args.getAsJsonPrimitive("compact").isBoolean() && args.get("compact").getAsBoolean();
         sendJson(ex, 200, jsonRpcToolResult(idEl, payload, isErr, compact));
     }
 
+    private boolean sensitive(String value) {
+        String lower = value.toLowerCase(Locale.ROOT);
+        return lower.contains(token.toLowerCase(Locale.ROOT)) || lower.contains("/mcp/") ||
+            lower.contains("authorization:") || lower.contains("bearer ") || lower.contains("mcpservers") ||
+            lower.contains("\\\"jsonrpc\\\"") || lower.contains("\"jsonrpc\"");
+    }
+
     private boolean isWritableToolCall(String toolName, JsonObject args) {
+        if ("get_events".equals(toolName) && args.has("wait_mode") && args.get("wait_mode").isJsonPrimitive())
+            return "initiative".equalsIgnoreCase(args.get("wait_mode").getAsString());
         if (READ_ONLY_TOOLS.contains(toolName)) {
             return false;
         }

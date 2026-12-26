@@ -5,6 +5,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
+import net.minecraft.network.chat.Component;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
 import net.minecraft.util.Mth;
@@ -39,6 +40,13 @@ public final class CompanionPlayer extends ServerPlayer {
     public interface LifecycleHooks {
         void onCompanionHurt(CompanionPlayer player, DamageSource source, float amount);
         void onCompanionDied(CompanionPlayer player, DamageSource source);
+        default void onCompanionNotice(Component message) {}
+    }
+
+    @Override
+    public void displayClientMessage(Component message, boolean overlay) {
+        if (hooks != null && server.isSameThread()) hooks.onCompanionNotice(message);
+        super.displayClientMessage(message, overlay);
     }
 
     public enum ItemUseOutcome {
@@ -710,14 +718,36 @@ public final class CompanionPlayer extends ServerPlayer {
         this.inputState.facing.lockForTick(this.tickCount, this.getYRot(), this.getXRot(), owner);
     }
 
+    // A native stop followed by a new start can reuse both the hand and the exact same stack.
+    // Only the initiating step can claim that uninterrupted use.
+    private ItemStack sustainedStack = ItemStack.EMPTY;
+
+    @Override
+    public void stopUsingItem() {
+        super.stopUsingItem();
+        sustainedStack = ItemStack.EMPTY;
+        if (inputState.sustainedUseActive) {
+            inputState.sustainedUseActive = false;
+            inputState.sustainedUseTicksRemaining = 0;
+            inputState.releaseWhenTicksElapsed = false;
+            inputState.lastItemUseOutcome = ItemUseOutcome.CANCELLED;
+        }
+    }
+
+    public boolean matchesSustainedUse() {
+        return inputState.sustainedUseActive && isUsingItem() && getUseItem() == sustainedStack
+            && getItemInHand(getUsedItemHand()) == sustainedStack;
+    }
+
     public boolean startSustainedItemUse(InteractionHand hand, int maxUseTicks, boolean releaseOnTimeout) {
-        this.startUsingItem(hand);
+        if (!this.isUsingItem()) this.startUsingItem(hand);
         if (!this.isUsingItem()) {
             this.inputState.sustainedUseActive = false;
             this.inputState.sustainedUseTicksRemaining = 0;
             this.inputState.releaseWhenTicksElapsed = false;
             return false;
         }
+        sustainedStack = getUseItem();
         this.inputState.beginSustainedUse(maxUseTicks, releaseOnTimeout);
         return true;
     }

@@ -6,6 +6,7 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonPrimitive;
 import io.github.zhangshaozaici.geminiovo.action.ActionExecutor;
 import io.github.zhangshaozaici.geminiovo.action.ActionRegistry;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionLifecycle;
@@ -15,12 +16,15 @@ import io.github.zhangshaozaici.geminiovo.companion.CompanionSkinCodec;
 import io.github.zhangshaozaici.geminiovo.control.ActionControl;
 import io.github.zhangshaozaici.geminiovo.control.PositionSets;
 import io.github.zhangshaozaici.geminiovo.control.BlockGoals;
+import io.github.zhangshaozaici.geminiovo.control.RequestDedupIndex;
 import io.github.zhangshaozaici.geminiovo.control.SelfRescueController;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
+import io.github.zhangshaozaici.geminiovo.interaction.MenuSession;
 import io.github.zhangshaozaici.geminiovo.mcp.EventCursor;
 import io.github.zhangshaozaici.geminiovo.mcp.LocalMcpEndpoint;
+import io.github.zhangshaozaici.geminiovo.mcp.McpSessions;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ItemView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.DecisionTraceView;
@@ -29,6 +33,7 @@ import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobReceiptView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.OperationReceiptView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanBudgetDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
 import net.minecraft.world.phys.Vec3;
@@ -42,6 +47,7 @@ import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import io.github.zhangshaozaici.geminiovo.protection.OwnerRegistry;
 import io.github.zhangshaozaici.geminiovo.quest.QuestBook;
 import io.github.zhangshaozaici.geminiovo.quest.QuestDirections;
+import io.github.zhangshaozaici.geminiovo.quest.TeamInvitations;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import io.github.zhangshaozaici.geminiovo.storage.HomePaths;
 import net.minecraft.ChatFormatting;
@@ -139,6 +145,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final OperationJournal operationJournal;
     private final ObservationStore observationStore;
     private final QuestBook questBook = QuestBook.detect();
+    private final TeamInvitations teamInvitations = new TeamInvitations();
     @Nullable private final QuestDirections questDirections = questBook.available() ? new QuestDirections(questBook) : null;
     private final EnvironmentMemory environmentMemory;
     private final BlockHistory blockHistory;
@@ -150,7 +157,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private final ActionControl actionControl;
     private final EventCursor eventCursor;
     private final IdleScene idleScene = new IdleScene();
-    private final AtomicInteger initiativeWaiters = new AtomicInteger();
+    private final Set<McpSessions.Call> initiativeWaiters = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private long sceneControlGeneration;
     private final ReceiptVersionTracker receiptVersionTracker = new ReceiptVersionTracker();
     private final LocalMcpEndpoint mcpEndpoint;
     public enum TickIntentOwner {
@@ -211,6 +219,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private final MainThreadTimings timings = new MainThreadTimings();
+    private final DiagnosticClock diagnostics = new DiagnosticClock();
     private long tickStartNs = 0L;
     private final LazyMetricsCache lazyMetrics = new LazyMetricsCache();
     private volatile int cachedLoadedChunksCount = 0;
@@ -261,20 +270,34 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.environmentMemory.restoreRecords(this.companionStore.listEnvironmentMemories());
         this.selfRescueController = new SelfRescueController();
         this.worldObservation = new WorldObservation(accessPolicy, ownerRegistry, observationStore, environmentMemory);
-        this.companionLifecycle = new CompanionLifecycle(server, companionStore, evidenceBus, this);
+        this.companionLifecycle = new CompanionLifecycle(server, companionStore, evidenceBus, this, diagnostics);
         this.actionExecutor = new ActionExecutor(accessPolicy, operationJournal);
         this.idleDropPathFollower = actionExecutor.idleFollower();
         this.eventCursor = new EventCursor();
+        this.ownerRegistry.onIdentityChanged(() -> eventCursor.retireOwner(serverTickCount));
         this.actionControl = new ActionControl(
             ownerRegistry,
             accessPolicy,
             operationJournal,
             actionExecutor,
-            this::publishControlEvent
+            this::publishControlEvent,
+            RequestDedupIndex.DEFAULT_MAX_ENTRIES,
+            diagnostics
         );
         this.lastPersistedStopGen = companionStore.getStopGeneration();
         this.actionControl.restoreHistory(lastPersistedStopGen, companionStore.listStoppedTodos());
         this.actionControl.setEvidenceBus(this.evidenceBus);
+        this.actionExecutor.setInvitationHandler((player, step) -> {
+            refreshBinding();
+            var result = teamInvitations.accept(player, ownerRegistry.getOwnerUuid(), serverTickCount,
+                actionControl.submissionEpoch(), step);
+            if (result.effect() != EffectsState.NONE) {
+                questBook.invalidate();
+                idleScene.invalidate();
+                observationStore.invalidateAll();
+            }
+            return result;
+        });
         this.operationJournal.setBlockListener(write -> {
             var change = write.change();
             var current = historyScope(change.dimension());
@@ -354,9 +377,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 persistSkippedNoOpCount++;
                 return;
             }
-            long t0 = System.nanoTime();
+            long t0 = diagnostics.start();
             companionStore.flushOwnData(server);
-            long elapsed = Math.max(0L, System.nanoTime() - t0);
+            long elapsed = t0 == 0L ? 0L : Math.max(0L, System.nanoTime() - t0);
             persistFlushCount++;
             persistLastFlushNanos = elapsed;
             if (elapsed > persistMaxFlushNanos) {
@@ -443,7 +466,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public void onTickStart() {
-        tickStartNs = System.nanoTime();
+        diagnostics.recorderPresent(mcpEndpoint.hasRecorder());
+        tickStartNs = diagnostics.start();
         observationStore.invalidateSameTickReads();
     }
 
@@ -474,7 +498,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public void onTickEnd() {
         if (!running) return;
-        long endStart = System.nanoTime();
+        long endStart = diagnostics.start();
         serverTickCount++;
 
         ServerLevel overworld = server.overworld();
@@ -486,8 +510,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             actionExecutor.reconcileClosedExternalMenu(companion);
         }
         ServerLevel compLevel = companionPresent ? companion.serverLevel() : overworld;
-        if (companionPresent) actionControl.invalidateChangedScope(worldId, compLevel, serverTickCount, companion);
-        long spatialStart = System.nanoTime();
+        if (companionPresent && actionControl.getActiveJobId() != null) {
+            refreshBinding();
+            actionControl.invalidateChangedScope(worldId, compLevel, serverTickCount, companion);
+        }
+        long spatialStart = diagnostics.start();
         localFacts.activate(companionPresent && ownerRegistry.isBound() ? historyScope(AccessPolicy.dimensionIdOf(compLevel)) : null);
         localFacts.tick(serverTickCount, pos -> LocalBlockFacts.inspect(compLevel, accessPolicy, pos, null));
         timings.spatial.record(spatialStart, serverTickCount);
@@ -573,7 +600,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 return rRes.active();
             },
             () -> {
-                long start = System.nanoTime();
+                long start = diagnostics.start();
                 actionControl.onServerTick(server, compLevel, worldId, serverTickCount, companion, owner);
                 timings.plan.record(start, serverTickCount);
             }
@@ -595,7 +622,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
 
         if (companionPresent) {
-            long physicsStart = System.nanoTime();
+            long physicsStart = diagnostics.start();
             companion.tickCompanionPhysics();
             timings.physics.record(physicsStart, serverTickCount);
             physicsAdvanceCount.incrementAndGet();
@@ -604,11 +631,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             }
         }
         observationStore.invalidateSameTickReads();
-        cachedLoadedChunksCount = Math.max(0, overworld.getChunkSource().getLoadedChunksCount());
+        if (diagnostics.enabled()) cachedLoadedChunksCount = Math.max(0, overworld.getChunkSource().getLoadedChunksCount());
 
-        long publishStart = System.nanoTime();
+        long publishStart = diagnostics.start();
         publishStatusSnapshot();
-        if (initiativeWaiters.get() > 0 && idleScene.due(serverTickCount)) publishIdleScene();
+        if (!initiativeWaiters.isEmpty() && idleScene.due(serverTickCount)
+            && initiativeWaiters.stream().anyMatch(McpSessions.Call::current)) publishIdleScene();
         timings.publish.record(publishStart, serverTickCount);
         timings.tickEnd.record(endStart, serverTickCount);
         if (tickStartNs != 0L) {
@@ -642,7 +670,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             && !player.isUsingItem() && !player.isSleeping() && !player.isPassenger();
     }
 
-    private void refreshQuestBinding() {
+    private void refreshBinding() {
         UUID previous = ownerRegistry.getOwnerUuid();
         ownerRegistry.reload();
         if (!Objects.equals(previous, ownerRegistry.getOwnerUuid())) idleScene.invalidate();
@@ -651,8 +679,16 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private void publishIdleScene() {
         var player = companionLifecycle.getCompanion();
         if (questDirections != null && player != null && actionControl.getActiveJobId() == null
-            && (ownerRegistry.isBound() || serverTickCount % 20 == 0)) refreshQuestBinding();
+            && (ownerRegistry.isBound() || serverTickCount % 20 == 0)) refreshBinding();
         if (!canChooseGoal(player)) return;
+        if (idleDropTargetUuid != null) {
+            player.releaseAutonomousMovement();
+            resetIdleDropSweep();
+            idleScene.deferSweep(serverTickCount);
+        }
+        // Let vanilla friction settle the last stride before sampling the feet.
+        // Water and knockback may persist, so never wait beyond one sample interval.
+        if (idleScene.sweepDeferred(serverTickCount) && player.getDeltaMovement().horizontalDistanceSqr() > 1e-6) return;
         var facts = IdleScene.inspect(player, findBoundOwner(), actionControl.inventorySnapshot(player));
         var options = questDirections == null ? null : idleScene.options(questDirections, player, questScope(player), facts);
         var changed = idleScene.change(facts, ownerRegistry.getOwnerUuid(), actionControl.submissionEpoch(), serverTickCount, options);
@@ -675,7 +711,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             if (!(events.get(index) instanceof Map<?, ?> event) || !"idle_scene".equals(event.get("type"))
                 || !(event.get("scene_id") instanceof String scene)) continue;
             var quests = runOnServerThread(() -> {
-                refreshQuestBinding();
+                refreshBinding();
                 var player = companionLifecycle.getCompanion();
                 var offer = idleScene.offer(scene);
                 return offer == null || !canChooseGoal(player) ? Map.of()
@@ -699,6 +735,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private boolean tickIdleDropSweep(ServerLevel level, CompanionPlayer companion) {
+        if (idleScene.sweepDeferred(serverTickCount)) return false;
         if (companion.containerMenu != companion.inventoryMenu
             || companion.isSleeping()
             || companion.isPassenger()
@@ -805,13 +842,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public static String buildAttachedAgentPrompt() {
-        return "请用当前已挂载的 GeminiOVO 工具加入我的存档。直接调用 companion_join，再用 companion_status 确认。成功后用 say 打个招呼。"
+        return "请用当前已挂载的 GeminiOVO 工具加入我的存档。" + LocalMcpEndpoint.START_GUIDANCE + "首次加入后用 say 打个招呼。"
             + LocalMcpEndpoint.PLAY_GUIDANCE + "不要打开网页、搜索项目、安装依赖或再建写连接。失败时告诉我卡在哪一步。";
     }
 
     public static String buildFirstConnectAgentPrompt(String pairUrl) {
         return "这是本机 GeminiOVO 的 Streamable HTTP MCP 地址：" + pairUrl
-            + "\n用同一会话 POST JSON-RPC initialize，保存响应头 MCP-Session-Id，发送 notifications/initialized，再调用 companion_join 与 companion_status 确认。成功后用 say 打个招呼。"
+            + "\n用同一会话 POST JSON-RPC initialize，保存响应头 MCP-Session-Id，发送 notifications/initialized，再用 tools/list 查看能力。"
+            + LocalMcpEndpoint.START_GUIDANCE + "首次加入后用 say 打个招呼。"
             + LocalMcpEndpoint.PLAY_GUIDANCE + "按 initialize.instructions 连续操作。勿当网页打开，不要拆掉链接中的认证路径或再拼一层 /mcp。";
     }
 
@@ -853,7 +891,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 "[复制配置JSON]",
                 ChatFormatting.GOLD,
                 mcpConfigJson,
-                "点击复制通用 mcpServers 配置 JSON"
+                "点击复制含密钥的 Streamable HTTP 配置，仅导入受信任的本机客户端"
             ))
             .append(Component.literal(trailingNote).withStyle(ChatFormatting.GRAY));
         player.sendSystemMessage(msg);
@@ -877,11 +915,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public void handleIncomingPlayerChat(UUID senderUuid, String senderName, String text) {
         if (text == null) return;
+        refreshBinding();
         boolean trustedOwner = ownerRegistry.isBoundOwner(senderUuid);
+        boolean stop = trustedOwner && isOwnerStopPhrase(text);
         if (trustedOwner) idleScene.invalidate();
 
         // Cancel active inputs before forwarding the bound owner’s stop message to the controller.
-        if (trustedOwner && isOwnerStopPhrase(text)) {
+        if (stop) {
             CompanionPlayer comp = companionLifecycle.getCompanion();
             actionControl.triggerStop("owner_chat_stop", serverTickCount, comp);
             if (comp != null && !comp.isRemoved()) {
@@ -897,16 +937,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         fields.put("sender_name", senderName);
         fields.put("text", text);
         fields.put("trusted_owner", trustedOwner);
+        if (trustedOwner) fields.put("intent", stop ? "stop" : "reconsider");
         eventCursor.publish(trustedOwner ? "owner_chat" : "player_chat", serverTickCount, fields);
     }
 
     public void handleItemPickup(ServerPlayer picker, ItemEntity originalEntity, ItemStack pickedStack) {
         if (picker == null || originalEntity == null || pickedStack == null || pickedStack.isEmpty()) return;
         observationStore.invalidateSameTickReads();
-        if (ownerRegistry.isBoundOwner(picker.getUUID())) {
+        if (operationJournal.isDeliveryEntityTracked(originalEntity.getUUID())) {
             String itemId = PacketEvidenceBus.itemIdOf(pickedStack);
             UUID entityUuid = originalEntity.getUUID();
-            operationJournal.onOwnerPickedUpDelivery(entityUuid, itemId, pickedStack.getCount(), serverTickCount);
+            operationJournal.onOwnerPickedUpDelivery(entityUuid, itemId, pickedStack.getCount(), serverTickCount, picker.getUUID());
             CompanionPlayer comp = companionLifecycle.getCompanion();
             if (comp != null && !comp.isRemoved() && !operationJournal.isDeliveryEntityTracked(entityUuid)) {
                 comp.unignorePickupForDeliveryEntity(entityUuid);
@@ -987,6 +1028,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     @Override
+    public void onCompanionNotice(Component message) {
+        teamInvitations.onNotice(message);
+    }
+
+    @Override
     public void onCompanionDied(CompanionPlayer player, DamageSource source) {
         observationStore.invalidateSameTickReads();
         lastDecisionRescueKey = null;
@@ -1026,6 +1072,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         try {
             return fut.get(25, TimeUnit.SECONDS);
         } catch (Exception e) {
+            if (e.getCause() instanceof McpSessions.Rejected rejected) throw rejected;
             throw new RuntimeException("Server thread execution failed: " + e.getMessage(), e);
         }
     }
@@ -1033,6 +1080,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     // --- Accessors ---
     public HomePaths getHomePaths() { return homePaths; }
     public OwnerRegistry getOwnerRegistry() { return ownerRegistry; }
+    @Override public UUID boundOwner() {
+        ownerRegistry.reload();
+        return ownerRegistry.getOwnerUuid();
+    }
     public AccessPolicy getAccessPolicy() { return accessPolicy; }
     public CompanionStore getCompanionStore() { return companionStore; }
     public PacketEvidenceBus getEvidenceBus() { return evidenceBus; }
@@ -1125,28 +1176,28 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> budgetSchema = Map.of("type", "object", "properties", Map.of(
             "max_steps", integer, "max_ticks", integer, "max_loops", integer,
             "break_budget", integer, "place_budget", integer));
-        Map<String, Object> stepArraySchema = Map.of(
-            "type", "array",
-            "description", "Use pos={x,y,z} (place_block targets the replaceable cell). Block clicks accept face + aim:{u,v,tolerance?,yaw?,pitch?} (N/S=x,y E/W=z,y U/D=x,z, 0..1). place_block can require expect_state:{property:string}. harvest_blocks needs pos,radius,block_ids,max_blocks. Repeat positional actions with {id,for_each_pos,body_steps} instead of type. Body omits id and pos. Up to " + PositionBatch.MAX_EXPANDED_STEPS + " expanded steps.",
-            "items", Map.of("type", "object", "required", List.of("id"),
-                "oneOf", List.of(Map.of("required", List.of("type")), Map.of("required", List.of("for_each_pos", "body_steps"))),
-                "properties", stepProperties(stepTypes, integer))
-        );
         Map<String, Object> observeProps = new LinkedHashMap<>();
         var scopes = new ArrayList<>(List.of(
             "world", "inventory", "container", "recipes", "menu", "catalog", "memory", "spatial",
-            "blocks", "schematic", "actions", "all"
+            "blocks", "schematic", "actions", "decision", "space", "all"
         ));
         if (quests) scopes.add("quests");
+        if (TeamInvitations.available()) scopes.add("teams");
         observeProps.put("scope", Map.of("type", "string", "enum", scopes));
         observeProps.put("radius", Map.of("type", "integer"));
         observeProps.put("vertical_radius", Map.of("type", "integer"));
         observeProps.put("block_pos", Map.of("type", "object"));
+        observeProps.put("for_each_pos", Map.of("description",
+            "space: plan_submit layout or settled ref, 1..256 points within 128 per axis, mask up to 4096 cells. Reads up to 32 in order. "
+            + "Use limit=1 for first usable, omit for full pages. When space.truncated use offset=space.next_offset."));
+        observeProps.put("space_for", Map.of("type", "string", "enum", List.of("stand", "place"), "description",
+            "space: dry, safe footing with standing clearance (partial floor or air above it), or replaceable cell for face=up. "
+            + "Use only space.points with usable=true. Current tick only. Recheck with place_block face=up require_space=true."));
         observeProps.put("block_positions", Map.of("type", "array", "minItems", 1, "maxItems", MAX_CONTAINER_POSITIONS,
             "items", Map.of("type", "object"), "description", "container only, returns containers in request order instead of container."));
         observeProps.put("source", Map.of("type", "string", "description",
-            "spatial only: place_block, break_block, use_block, path_clear, path_scaffold, path_door or rescue_clear"));
-        observeProps.put("job_id", Map.of("type", "string", "description", "spatial only: original job"));
+            "spatial only: place_block, break_block, left_click_block, use_block, path_clear, path_scaffold, path_door or rescue_clear"));
+        observeProps.put("job_id", Map.of("type", "string", "description", "spatial or decision: original job"));
         observeProps.put("item_filter", Map.of("type", "string"));
         observeProps.put("recipe_id", Map.of("type", "string"));
         observeProps.put("item_tag", Map.of("type", "string"));
@@ -1184,11 +1235,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("after", Map.of("type","integer","minimum",0,"description",
             "Include intervening events and cursor with this read. No separate poll needed."));
         observeProps.put("compact", Map.of("type", "boolean", "description", "Return one JSON text copy only."));
-        return toolDefinitions(budgetSchema, stepArraySchema, integer, observeProps, quests);
+        return toolDefinitions(budgetSchema, stepTypes, integer, observeProps, quests);
     }
 
-    private static Map<String, Object> stepProperties(List<String> stepTypes, Map<String, Object> integer) {
-        Map<String, Object> props = new LinkedHashMap<>(Map.of(
+    private static Map<String, Object> stepArraySchema(List<String> stepTypes, Map<String, Object> integer, boolean submit) {
+        Map<String, Map<String, Object>> props = new LinkedHashMap<>(Map.of(
                 "for_each_pos", Map.of("description", "One of [{x,y,z},...], {start:{x,y,z},stride:{x,y,z},count:N}, "
                     + "or {origin:{x,y,z}, ...} with exactly one of offsets:[[dx,dy,dz],...] in given order, "
                     + "size:[nx,ny,nz] positive integers, layers:[[\"#.#\",\".##\"],...] equal rectangles (# act, . skip). "
@@ -1203,30 +1254,56 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 "block_ids", Map.of("type", "array", "items", Map.of("type", "string")),
                 "max_blocks", Map.of("type", "integer", "minimum", 1, "maximum", HarvestLoopPlanner.MAX_BLOCKS_LIMIT),
                 "use_ticks", Map.of("type", "integer", "minimum", 0, "description",
-                    "use_item duration or use_block repeat window (one verified click per 4 ticks, stop on hand/target/menu change)"),
+                    "use_item or right-click use_block duration. Repeats every 4 ticks only after verified changes."),
                 "on_fail", Map.of("type", "string", "enum", ActionRegistry.VALID_ON_FAIL)
             ));
+        props.put("button", Map.of("oneOf", List.of(integer, Map.of("type", "string", "enum", ActionRegistry.BLOCK_BUTTONS)),
+            "description", "use_block defaults to right. left taps once with main hand and needs break_budget for instant mining. menu_click uses an integer."));
         props.put("allow_clear", Map.of("type", "boolean", "description",
             "Allow route clearing within break_budget on movement or auto-approach. Default false."));
         props.put("allow_place", Map.of("type", "boolean", "description",
             "Allow route supports within place_budget on movement or auto-approach. Default false."));
+        props.put("require_space", Map.of("type", "boolean", "description",
+            "place_block face=up only. Recheck space_for=place before approach and input, even after waiting."));
         props.put("ensure", Map.of("type", "boolean", "description",
             "Optional final goal. place_block requires item_id and matches its block plus expect_state, break_block requires air. Skip matches and recheck at settlement. Omit for strict input."));
+        props.put("end_mode", Map.of("type", "string", "enum", List.of("release", "cancel", "hold"),
+            "description", "Native use ends by release (default) or cancel. Only use_item can hold across steps."));
         props.put("empty_hand", Map.of("type", "boolean", "description",
-            "use_block only. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
+            "use_block. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
+        if (stepTypes.contains("accept_team_invite")) {
+            props.put("invitation_id", Map.of("type", "string", "description",
+                "accept_team_invite only. Use observe(scope=teams) for the current invitation to the bound owner's party."));
+            props.put("owner_authorized", Map.of("type", "boolean", "description",
+                "Only true with explicit owner approval for this invitation. Progress may merge and claim quotas may change irreversibly."));
+        }
         props.put("condition", Map.of("type", "string", "description",
             "branch or loop. [!]has_item:mod:id:count, block_present (pos + block_ids), drop_present (item_id), entity_present (entity_type or entity_uuid). Unknown pauses."));
         props.put("then_steps", props.get("body_steps"));
         props.put("else_steps", props.get("body_steps"));
         props.put("max_iterations", Map.of("type", "integer", "minimum", 1, "maximum", 50));
-        return props;
+        if (!submit) props.replaceAll((name, field) -> {
+            if (!field.containsKey("description")) return field;
+            var constraints = new LinkedHashMap<>(field);
+            constraints.remove("description");
+            return constraints;
+        });
+        String usage = submit
+            ? "Use {id,type,...} or {id,for_each_pos,body_steps}. Body omits id and pos. Up to "
+                + PositionBatch.MAX_EXPANDED_STEPS + " expanded steps. See observe(scope=actions,query=type)."
+            : "Same step fields as plan_submit. Use explicit positions for batches.";
+        return Map.of("type", "array", "description", usage,
+            "items", Map.of("type", "object", "required", List.of("id"),
+                "oneOf", List.of(Map.of("required", List.of("type")), Map.of("required", List.of("for_each_pos", "body_steps"))),
+                "properties", props));
     }
 
     private static List<Map<String, Object>> toolDefinitions(Map<String, Object> budgetSchema,
-        Map<String, Object> stepArraySchema, Map<String, Object> integer, Map<String, Object> observeProps, boolean quests) {
+        List<String> stepTypes, Map<String, Object> integer, Map<String, Object> observeProps, boolean quests) {
         var watch = Map.of("type", "array", "minItems", 1, "maxItems", 16, "uniqueItems", true,
             "items", Map.of("type", "string"), "description",
-            "Item IDs to count in main inventory at wake. Returns brief_state.inventory_counts and free_slots.");
+            "Item IDs to count in main inventory (inventory_counts and free_slots).");
+        observeProps.put("watch_items", watch);
         return List.of(
             toolDef("companion_join", "Join the persistent survival companion into the current world save (idempotent).",
                 Map.of("request_id", Map.of("type", "string")), List.of()),
@@ -1234,9 +1311,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("request_id", Map.of("type", "string")), List.of()),
             toolDef("companion_status", "Read current companion survival state, binding, active jobs, Kotlin engine, and optional runtime metrics.",
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
-            toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, exact block_pos also returns current cell and detection tick, radius box or item_filter before/after, source, job_id, limit <=64. Check stale, unreadable, truncated and history_incomplete (older entries expired).",
+            toolDef("observe", "actions lists types. Set query to one type with detail=summary for parameters, defaults and budgets, detail=full for usage and example. "
+                + "decision reads active or last settled job, optional job_id. Expand via plan_query. Start want_delta=true then base_id=last snapshot_id. full replaces, unchanged reuses, delta patches. "
+                + "blocks: item_filter or tag, full for state. container: block_pos. inventory: include_menu for slots. recipes: query or recipe_id. "
+                + "spatial: confirmed writes newest first, block_pos adds current cell and tick, filter by radius, item_filter, source or job_id. Check stale, unreadable, truncated and history_incomplete.",
                 observeProps, List.of("scope")),
-            toolDef("plan_submit", "Batch authorized steps or for_each_pos with request_id and budgets. wait_s=15, after, compact=true and want_delta=true give one brief_state.job with job_id, status, step_input, delivery and reusable position_sets. Use this result directly. Never replay unknown effects or timeouts.",
+            toolDef("plan_submit", "Batch authorized steps or for_each_pos with request_id and budgets. wait_s=15, after, compact=true and want_delta=true give one brief_state.job with job_id, status, step_input, delivery and reusable position_sets. Use observe(scope=decision) for fixed/upper requirements, inventory_gap, attempts and options. Never replay unknown effects or timeouts.",
                 Map.of(
                     "request_id", Map.of("type", "string"),
                     "goal", Map.of("type", "string"),
@@ -1244,31 +1324,35 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     "budget", budgetSchema,
                     "watch_items", watch,
                     "compact", Map.of("type", "boolean"),
-                    "wait_s", Map.of("type", "number", "minimum", 0, "maximum", 45),
-                    "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed event cursor. Defaults to the cursor just before submission."),
+                    "wait_s", Map.of("type", "number", "minimum", 0, "maximum", 45, "description",
+                        "At 0 a new job returns next_cursor for get_events(after=next_cursor,job_id,wait_mode=attention). It does not acknowledge events."),
+                    "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed cursor. Defaults to acknowledged progress in automatic mode, otherwise request arrival. On STALE_INTENT read messages and progress again."),
                     "objective", Map.of("type", "object", "additionalProperties", false,
                         "description", "Instead of steps, require final main inventory counts, held item and/or feet cell. Only allow_craft permits spending materials. pickup_radius enables filtered nearby pickups.",
                         "properties", Map.of("inventory", Map.of("type", "object", "additionalProperties", integer),
                             "main_hand", Map.of("type", "string"), "position", Map.of("type", "object",
                                 "properties", Map.of("x", integer, "y", integer, "z", integer)),
                             "allow_craft", Map.of("type", "boolean"), "pickup_radius", Map.of("type", "integer", "minimum", 1, "maximum", 16))),
-                    "steps", stepArraySchema
+                    "steps", stepArraySchema(stepTypes, integer, true)
                 ), List.of("request_id"), quests),
-            toolDef("plan_query", "Query status, verified receipt, Kotlin decision trace, and metrics for a submitted plan. Full includes remaining_break_budget and remaining_place_budget. Use detail='summary' for compact progress and confirmed navigation edits.",
+            toolDef("plan_query", "Recover by request_id after a lost reply. Use job_id and detail=brief for progress, summary for recent operations, full (default) for evidence. "
+                + "Compare plan_rev and receipt_version before applying updates. Check supply.remaining and delivery.received separately.",
                 Map.of(
                     "job_id", Map.of("type", "string"),
                     "request_id", Map.of("type", "string"),
-                    "detail", Map.of("type", "string", "enum", List.of("summary", "full"))
+                    "detail", Map.of("type", "string", "enum", List.of("brief", "summary", "full")),
+                    "compact", Map.of("type", "boolean", "description", "Return one JSON text copy only.")
                 ), List.of()),
             toolDef("plan_modify", "Modify unstarted tail steps of a plan with optimistic revision check (expected_rev); preserves completed work.",
                 Map.of(
                     "job_id", Map.of("type", "string"),
+                    "after", Map.of("type", "integer", "minimum", 0, "description", "Last processed event cursor, as for plan_submit."),
                     "expected_rev", Map.of("type", "integer"),
-                    "tail_steps", stepArraySchema
+                    "tail_steps", stepArraySchema(stepTypes, integer, false)
                 ), List.of("job_id", "expected_rev", "tail_steps")),
             toolDef("stop", "Cancel current and queued work and release inputs. Fresh plans can start immediately.",
                 Map.of("reason", Map.of("type", "string")), List.of()),
-            toolDef("get_events", "Idle: wait_mode=initiative returns a new idle_scene. Submit that scene_id with your plan. Active: attention with job_id, summary, compact and same watch_items. base_id=last brief_state.snapshot_id for scoped changes. Handle owner messages and resync first.",
+            toolDef("get_events", "Use wait_s alone to resume the task and its watch_items. Acknowledge processed batches via ack_cursor, deduplicate by seq. Explicit after reads from that position. On resync check status and job, then read from earliest_seq minus one. Opt into idle_scene via wait_mode=initiative. Submit its scene_id. Stop ends initiative. base_id=last brief_state.snapshot_id for scoped changes.",
                 Map.of(
                     "after", Map.of("type", "integer"),
                     "wait_s", Map.of("type", "number"),
@@ -1306,12 +1390,18 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                                                 List<String> required, boolean quests) {
         Map<String, Object> schema = new LinkedHashMap<>();
         schema.put("type", "object");
-        if ("plan_submit".equals(name) || "get_events".equals(name)) {
+        if ("plan_submit".equals(name) || "plan_modify".equals(name) || "get_events".equals(name)) {
             properties = new LinkedHashMap<>(properties);
+            properties.put("ack_cursor", Map.of("type", "integer", "minimum", 0, "description",
+                "Confirm a cursor processed in this session. Unconfirmed events replay. Explicit after takes precedence."));
+        }
+        if ("plan_submit".equals(name) || "get_events".equals(name)) {
             properties.put("want_delta", Map.of("type", "boolean", "description",
                 "Start a compact job baseline during a wait. Read job fields only in brief_state.job when present."));
         }
         if ("get_events".equals(name)) {
+            properties.put("ack_snapshot", Map.of("type", "string", "description",
+                "Retain brief_state.snapshot_id after applying it. Subsequent wait_s calls use this baseline until acknowledged again. Independent of ack_cursor."));
             if (quests) description += " Choose from idle_scene.quests.candidates using inventory, nearby resources and known places. "
                 + "Recheck quests.direction or switch. Wait when blocked. See skills/play-minecraft/quests.md.";
             properties.put("base_id", Map.of("type", "string", "description",
@@ -1339,6 +1429,56 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     @Override
     public Map<String, Object> callTool(String toolName, JsonObject args, boolean observerSession) {
+        return dispatchTool(toolName, args, observerSession, null);
+    }
+
+    @Override
+    public Map<String, Object> callTool(String toolName, JsonObject args, McpSessions.Call call) {
+        if ("get_events".equals(toolName) || "plan_submit".equals(toolName) || "plan_modify".equals(toolName)) {
+            if (call.events() == null && (args.has("ack_cursor") || args.has("ack_snapshot")))
+                return error("SESSION_REQUIRED", "Initialize before acknowledging events or snapshots");
+            if (call.events() != null) {
+                try {
+                    Long ack = args.has("ack_cursor") ? eventOffset(args.get("ack_cursor")) : null;
+                    boolean resume = "get_events".equals(toolName) && !args.has("wait_mode");
+                    call.events().prepare(toolName, args, ack, (String) cachedBriefStateSnapshot.get("active_job_id"),
+                        eventCursor, "get_events".equals(toolName) ? watchItems(args) : Set.of());
+                    if ("get_events".equals(toolName) && (resume || args.has("ack_snapshot")))
+                        prepareSnapshotWait(call.snapshots(observationStore), args);
+                } catch (IllegalArgumentException invalid) {
+                    return error("INVALID_PARAMS", invalid.getMessage());
+                }
+            }
+        }
+        var result = dispatchTool(toolName, args, call.observer(), call);
+        if (call.events() != null && Boolean.TRUE.equals(result.get("resync_required"))
+            && result.get("cursor") instanceof Number cursor) {
+            call.events().reconcile(cursor.longValue(), id -> {
+                var job = actionControl.queryJobOffThread(id, null);
+                return job == null || job.status().isSettled();
+            });
+        }
+        return result;
+    }
+
+    private static void prepareSnapshotWait(ObservationStore.Reader reader, JsonObject args) {
+        var ack = args.get("ack_snapshot");
+        boolean explicit = args.has("base_id") || args.has("full_state")
+            || args.has("compact") && !new JsonPrimitive(true).equals(args.get("compact"));
+        if (ack != null && (!ack.isJsonPrimitive() || !ack.getAsJsonPrimitive().isString() || ack.getAsString().isBlank()
+            || explicit || args.has("want_delta")))
+            throw new IllegalArgumentException("Use ack_snapshot with a retained snapshot_id instead of an explicit read");
+        if (explicit || !args.has("job_id") || !"attention".equalsIgnoreCase(optString(args, "wait_mode"))) return;
+        if (args.has("want_delta") && !new JsonPrimitive(true).equals(args.get("want_delta"))) return;
+        var request = reader.brief(ack == null ? null : ack.getAsString(), args.has("want_delta"));
+        if (request == null) return;
+        args.addProperty("compact", true);
+        if (request.baseId() == null) args.addProperty("want_delta", true);
+        else args.addProperty("base_id", request.baseId());
+    }
+
+    private Map<String, Object> dispatchTool(String toolName, JsonObject args, boolean observerSession,
+                                             @Nullable McpSessions.Call call) {
         boolean splitWaitContinuation = isSplitWaitContinuationCall(toolName, args, observerSession);
         if (observerSession) {
             totalRecorderMcpCalls.incrementAndGet();
@@ -1350,35 +1490,47 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         // get_events blocks on HTTP worker thread (never on game thread!)
         if ("get_events".equals(toolName)) {
             if (observerSession) {
-                return encodeBriefDelta(args, dispatchGetEvents(
+                return encodeBriefDelta(call, args, dispatchGetEvents(
                     eventCursor,
                     args,
                     () -> runOnServerThread(() -> handleCompanionStatus(new JsonObject())),
                     () -> cachedBriefStateSnapshot,
-                    this::publishedJobSummary
+                    this::publishedJobSummary,
+                    call
                 ));
             }
             if (args != null && "initiative".equalsIgnoreCase(optString(args, "wait_mode"))) {
-                if (args.has("job_id") || args.has("continuation") || server.isSameThread())
+                if (call == null || args.has("job_id") || args.has("continuation") || server.isSameThread())
                     return error("INVALID_PARAMS", "Use initiative on an idle HTTP controller without job_id");
-                initiativeWaiters.incrementAndGet();
+                if (call.mutating() && call.events() != null) {
+                    try {
+                        call.events().enableInitiative(decisionCursor(args, eventCursor.currentCursor()));
+                    } catch (IllegalArgumentException invalid) {
+                        return error("INVALID_PARAMS", invalid.getMessage());
+                    }
+                }
+                initiativeWaiters.add(call);
                 try {
                     runOnServerThread(() -> {
-                        if (idleScene.due(serverTickCount)) publishIdleScene();
-                        return null;
+                        ownerRegistry.reload();
+                        return call.onGameThread(() -> {
+                            checkSceneGeneration(call);
+                            if (idleScene.due(serverTickCount)) publishIdleScene();
+                            return null;
+                        });
                     });
-                    var result = handleGetEvents(args);
+                    var result = handleGetEvents(args, call);
                     projectIdleQuests(result);
                     return result;
                 } finally {
-                    initiativeWaiters.decrementAndGet();
+                    initiativeWaiters.remove(call);
                 }
             }
-            return handleGetEvents(args);
+            return handleGetEvents(args, call);
         }
         if ("companion_status".equals(toolName)) {
             Map<String, Object> snap = cachedStatusSnapshot;
-            if (!snap.isEmpty()) {
+            if (!snap.isEmpty() && Objects.equals(snap.get("owner_uuid"), Objects.toString(boundOwner(), null))) {
                 boolean includeMetrics = args != null && args.has("include_metrics") && !args.get("include_metrics").isJsonNull()
                     && args.get("include_metrics").getAsBoolean();
                 if (!includeMetrics) {
@@ -1396,29 +1548,37 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             }
         }
         if ("plan_submit".equals(toolName)) {
-            return encodeBriefDelta(args, dispatchPlanSubmit(eventCursor, args, server.isSameThread(),
-                () -> prepareAndSubmit(args), () -> cachedBriefStateSnapshot, this::publishedJobSummary));
+            return encodeBriefDelta(call, args, dispatchPlanSubmit(eventCursor, args, server.isSameThread(),
+                () -> prepareAndSubmit(args, call), () -> cachedBriefStateSnapshot, this::publishedJobSummary, call));
         }
         if ("observe".equals(toolName) && args != null && args.has("after")) {
-            var result = observeWithEvents(eventCursor, args, () -> dispatchOnGameThread(toolName, args, null, null));
+            var result = observeWithEvents(eventCursor, args, () -> dispatchOnGameThread(toolName, args, null, null, call));
             filterTaskEvents(result);
             return result;
         }
         if ("companion_join".equals(toolName) && !server.isSameThread()
             && !Boolean.TRUE.equals(cachedStatusSnapshot.get("companion_present"))) {
             try (var pending = new CompanionConnection.Pending()) {
-                return dispatchOnGameThread(toolName, args, null, pending);
+                return dispatchOnGameThread(toolName, args, null, pending, call);
             }
         }
-        return dispatchOnGameThread(toolName, args, null, null);
+        return dispatchOnGameThread(toolName, args, null, null, call);
+    }
+
+    private void checkSceneGeneration(McpSessions.Call call) {
+        if (sceneControlGeneration != call.controlGeneration()) {
+            idleScene.retireProposal();
+            sceneControlGeneration = call.controlGeneration();
+        }
     }
 
     private Map<String, Object> dispatchOnGameThread(String toolName, JsonObject args, @Nullable Submission submission,
-                                                      @Nullable CompanionConnection.Pending pending) {
-        long enqueued = System.nanoTime();
-        return runOnServerThread(() -> {
+                                                      @Nullable CompanionConnection.Pending pending, @Nullable McpSessions.Call call) {
+        long enqueued = diagnostics.start();
+        long modifyReceivedAt = "plan_modify".equals(toolName) ? eventCursor.currentCursor() : 0;
+        java.util.function.Supplier<Map<String, Object>> action = () -> {
             timings.queue.record(enqueued, serverTickCount);
-            long started = System.nanoTime();
+            long started = diagnostics.start();
             boolean isProtectionWrite = "protection".equals(toolName)
                 && args != null
                 && args.has("action")
@@ -1454,14 +1614,20 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     case "companion_join" -> handleCompanionJoin(pending);
                     case "companion_leave" -> handleCompanionLeave();
                     case "companion_status" -> handleCompanionStatus(args);
-                    case "observe" -> handleObserve(args);
-                    case "plan_submit" -> handlePlanSubmit(submission);
+                    case "observe" -> handleObserve(args, call);
+                    case "plan_submit" -> {
+                        var accepted = handlePlanSubmit(submission);
+                        if (call != null && call.events() != null && Boolean.FALSE.equals(accepted.get("deduplicated"))) {
+                            call.events().track((String) accepted.get("job_id"), watchItems(args), eventCursor.currentCursor());
+                        }
+                        yield accepted;
+                    }
                     case "plan_query" -> handlePlanQuery(args);
-                    case "plan_modify" -> handlePlanModify(args);
+                    case "plan_modify" -> handlePlanModify(args, modifyReceivedAt);
                     case "stop" -> handleStop(args);
                     case "say" -> handleSay(args);
                     case "protection" -> handleProtection(args);
-                    default -> error("INVALID_PARAMS", "Unknown MCP tool: " + toolName);
+                    default -> error("INVALID_PARAMS", "Unknown MCP tool. Check tools/list.");
                 };
             } finally {
                 timings.tool(toolName).record(started, serverTickCount);
@@ -1469,11 +1635,22 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     observationStore.invalidateSameTickReads();
                 }
             }
+        };
+        return runOnServerThread(() -> {
+            if (call == null) {
+                if ("companion_join".equals(toolName) || "plan_submit".equals(toolName)) ownerRegistry.reload();
+                return action.get();
+            }
+            if (!call.mutating()) return action.get();
+            ownerRegistry.reload();
+            return call.onGameThread(() -> {
+                checkSceneGeneration(call);
+                return action.get();
+            });
         });
     }
 
     private Map<String, Object> handleCompanionJoin(@Nullable CompanionConnection.Pending pending) {
-        ownerRegistry.reload();
         if (!ownerRegistry.isBound()) {
             return error("OWNER_NOT_BOUND", "Local owner binding missing; bind owner before joining companion");
         }
@@ -1633,12 +1810,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return new BlockHistory.Scope(worldId, companionStore.getCompanionUuid(), ownerRegistry.getOwnerUuid(), dimension);
     }
 
-    private Map<String, Object> handleObserve(JsonObject args) {
+    private Map<String, Object> handleObserve(JsonObject args, @Nullable McpSessions.Call call) {
         if (args == null || !args.has("scope") || args.get("scope").isJsonNull()) {
             return error("INVALID_PARAMS", "observe requires 'scope'");
         }
         String scope = args.get("scope").getAsString().toLowerCase(Locale.ROOT);
         if ("quests".equals(scope) && !questBook.installed())
+            return error("INVALID_PARAMS", "Unknown observation scope");
+        if ("teams".equals(scope) && !TeamInvitations.available())
             return error("INVALID_PARAMS", "Unknown observation scope");
         int radius = args.has("radius") && !args.get("radius").isJsonNull() ? args.get("radius").getAsInt() : 16;
         String itemFilter = args.has("item_filter") && !args.get("item_filter").isJsonNull()
@@ -1664,7 +1843,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ? args.get("dimension").getAsString() : null;
         ServerLevel targetLevel = resolveLevel(requestedDim, comp);
         if (targetLevel == null) {
-            return error("INVALID_PARAMS", "Unknown dimension: " + requestedDim);
+            return error("INVALID_PARAMS", "Unknown dimension");
         }
         String targetDimId = targetLevel.dimension().location().toString();
         BlockPosDto center = blockPos != null
@@ -1678,16 +1857,60 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ? args.get("want_delta").getAsBoolean() : baseId != null && !baseId.isBlank();
         BlockPosDto openContainerPos = actionExecutor.getOpenContainerPos();
         String normalizedQuery;
+        Map<String, Object> spaceRead = null;
         try {
-            normalizedQuery = normalizeObserveQueryKey(
-                scope, args, center, requestedDim, blockPos, openContainerPos, environmentMemory.revision()
-            );
+            if ("space".equals(scope)) {
+                ownerRegistry.reload();
+                if (!running || !stateLoaded || !ownerRegistry.isBound() || comp == null || comp.isRemoved()
+                    || comp.serverLevel() != targetLevel) {
+                    return error("WORLD_NOT_READY", "space requires a bound companion in the current dimension");
+                }
+                var space = SpaceQuery.parse(args, center, ref -> {
+                    var published = actionControl.findPositionSet(ref);
+                    if (published == null) throw new PositionSets.Unavailable();
+                    var job = actionControl.queryJobOffThread(ref.split("/", 2)[0], null);
+                    if (!historyScope(targetDimId).equals(published.scope()) || job == null || !visibility(job).details())
+                        throw new SpaceQuery.Forbidden();
+                    return published;
+                });
+                normalizedQuery = wantDelta || baseId != null ? space.key() : "";
+                spaceRead = space.read(targetLevel, accessPolicy, comp);
+            } else {
+                normalizedQuery = normalizeObserveQueryKey(
+                    scope, args, center, requestedDim, blockPos, openContainerPos, environmentMemory.revision()
+                );
+            }
+        } catch (PositionSets.Unavailable expired) {
+            return error("POSITION_REF_EXPIRED", expired.getMessage());
+        } catch (SpaceQuery.Forbidden denied) {
+            return error("POSITION_REF_FORBIDDEN", denied.getMessage());
         } catch (IllegalArgumentException invalid) {
             return error("INVALID_PARAMS", invalid.getMessage());
         }
         Map<String, Object> fullPayload;
         QuestBook.Read questRead = null;
-        if ("quests".equals(scope)) {
+        if (spaceRead != null) {
+            fullPayload = observationHeader(targetDimId);
+            fullPayload.put("space", spaceRead);
+        } else if ("decision".equals(scope)) {
+            ownerRegistry.reload();
+            if (comp != null && comp.serverLevel() != targetLevel)
+                return error("INVALID_PARAMS", "decision requires the companion's current dimension");
+            String jobId = optString(args, "job_id");
+            var selected = actionControl.decisionJob(jobId);
+            boolean readable = running && stateLoaded && ownerRegistry.isBound() && selected != null
+                && selected.scope() != null && selected.scope().identity().dimension().equals(targetDimId)
+                && visibility(selected).details();
+            fullPayload = decisionObservation(targetDimId, comp, jobId, selected, readable, watchItems(args), includeInventoryMenu(args));
+            normalizedQuery += "|selected=" + (selected == null ? "" : selected.jobId()) + "|readable=" + readable;
+        } else if ("teams".equals(scope)) {
+            refreshBinding();
+            if (comp != null && comp.serverLevel() != targetLevel)
+                return error("INVALID_PARAMS", "teams requires the companion's current dimension");
+            fullPayload = observationHeader(targetDimId);
+            fullPayload.put("teams", teamInvitations.observe(comp, ownerRegistry.getOwnerUuid(), serverTickCount,
+                actionControl.submissionEpoch()));
+        } else if ("quests".equals(scope)) {
             ownerRegistry.reload();
             boolean current = running && stateLoaded && ownerRegistry.isBound() && comp != null;
             // Asking about a different dimension cannot revoke a valid local selection.
@@ -1727,12 +1950,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             observationStore.currentVersion(),
             questRead == null ? buildDeltaExtraEpoch(scope, args, comp) : questRead.deltaEpoch()
         );
-        return observationStore.encodeIncrementalResponse(identity, serverTickCount, baseId, wantDelta, fullPayload);
+        var reader = call == null ? null : call.snapshots(observationStore);
+        return observationStore.encodeIncrementalResponse(reader, identity, serverTickCount, baseId, wantDelta, fullPayload);
     }
 
     private String buildDeltaExtraEpoch(String scope, @Nullable JsonObject args, @Nullable CompanionPlayer comp) {
         StringBuilder sb = new StringBuilder(64);
-        boolean menuSensitive = "menu".equals(scope) || "schematic".equals(scope) || "all".equals(scope)
+        boolean menuSensitive = "decision".equals(scope) || "menu".equals(scope) || "schematic".equals(scope) || "all".equals(scope)
             || ("inventory".equals(scope) && includeInventoryMenu(args));
         if (menuSensitive) {
             var menu = (comp != null && !comp.isRemoved()) ? comp.containerMenu : null;
@@ -1751,8 +1975,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public static boolean shouldCacheSameTickObserveScope(@Nullable String scope) {
-        return !"container".equals(scope) && !"menu".equals(scope) && !"spatial".equals(scope)
-            && !"quests".equals(scope);
+        return !"container".equals(scope) && !"menu".equals(scope) && !"spatial".equals(scope) && !"space".equals(scope)
+            && !"quests".equals(scope) && !"teams".equals(scope) && !"decision".equals(scope);
     }
 
     public static String normalizeObserveQueryKey(
@@ -1767,6 +1991,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         String itemFilter = optString(args, "item_filter");
         String normExactFilter = (itemFilter == null || itemFilter.isBlank()) ? "" : itemFilter;
         return switch (scope) {
+            case "decision" -> {
+                if (args != null && args.has("job_id") && (!args.get("job_id").isJsonPrimitive()
+                    || !args.getAsJsonPrimitive("job_id").isString() || args.get("job_id").getAsString().isBlank()))
+                    throw new IllegalArgumentException("job_id must be a non-empty string");
+                yield PRETTY_GSON.toJson(List.of(Objects.toString(optString(args, "job_id"), ""),
+                    new java.util.TreeSet<>(watchItems(args)), includeInventoryMenu(args)));
+            }
             case "container" -> {
                 if (args != null && args.has("block_positions")) {
                     StringBuilder key = new StringBuilder("positions=");
@@ -1828,6 +2059,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 yield "kind=" + kind + "|q=" + query + "|mod=" + modId + "|tag=" + tag
                     + "|detail=" + detail + "|lim=" + limit + "|off=" + offset;
             }
+            case "space" -> SpaceQuery.parse(args, center, ref -> null).key();
             case "spatial" -> PRETTY_GSON.toJson(spatialQuery(args, center));
             case "memory" -> {
                 String dimFilter = (requestedDim == null || requestedDim.isBlank())
@@ -1999,6 +2231,58 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("observed_at_tick", serverTickCount);
         out.put("snapshot_version", observationStore.currentVersion());
         return out;
+    }
+
+    private Map<String, Object> decisionObservation(String dimension, @Nullable CompanionPlayer comp,
+            @Nullable String jobId, @Nullable ActionControl.JobQuerySnapshot selected, boolean readable,
+            Set<String> watch, boolean includeMenu) {
+        var out = observationHeader(dimension);
+        boolean present = running && stateLoaded && ownerRegistry.isBound() && comp != null && !comp.isRemoved();
+        var input = readable && selected != null ? selected.decision() : null;
+        boolean needsInventory = !watch.isEmpty() || input != null && (
+            input.objective() != null && !input.objective().inventory().isEmpty()
+            || input.step() != null && input.step().itemId() != null
+            || input.requirements() != null && !input.requirements().getFixed().getItems().isEmpty()
+            || DecisionObservation.supplyItem(selected) != null);
+        var inventory = present && needsInventory ? actionControl.inventorySnapshot(comp) : null;
+        out.putAll(DecisionObservation.read(jobId, selected, readable, watch, inventory == null ? null : inventory.mainCounts()));
+        if (inventory != null) out.put("free_slots", inventory.freeMainSlots());
+        if (present) {
+            out.put("position", posToMap(BlockPosDto.from(comp.blockPosition())));
+            out.put("main_hand", decisionStack(comp.getMainHandItem()));
+            out.put("off_hand", decisionStack(comp.getOffhandItem()));
+            if (includeMenu || comp.containerMenu != comp.inventoryMenu) out.put("menu", decisionMenu(comp));
+        } else {
+            out.put("companion_state", ownerRegistry.isBound() ? "unknown" : "unreadable");
+            if (needsInventory) out.put("inventory_state", out.get("companion_state"));
+            if (includeMenu) out.put("menu", Map.of("state", out.get("companion_state")));
+        }
+        return out;
+    }
+
+    private static Map<String, Object> decisionStack(ItemStack stack) {
+        return stack.isEmpty() ? Map.of("state", "empty") : briefStack(stack);
+    }
+
+    /** Only the window identity and cursor are needed here. Never enumerate slots or open a menu. */
+    private Map<String, Object> decisionMenu(CompanionPlayer comp) {
+        var menu = comp.containerMenu;
+        if (menu == null) return Map.of("state", "unknown");
+        boolean external = menu != comp.inventoryMenu;
+        long generation = external ? actionExecutor.getOpenContainerMenuGen() : 0;
+        if (external) {
+            var pos = actionExecutor.getOpenContainerPos();
+            if (!evidenceBus.matchesOpenMenu(menu, menu.containerId, generation))
+                return Map.of("menu_open", true, "state", "stale");
+            if (pos == null) return Map.of("menu_open", true, "state", "unknown");
+            if (!comp.serverLevel().hasChunkAt(pos.toBlockPos())) return Map.of("menu_open", true, "state", "unloaded");
+            if (!MenuSession.canInspectExternalMenu(menu, accessPolicy, comp.serverLevel(), pos,
+                    actionExecutor.getOpenContainerDimension(), generation, evidenceBus))
+                return Map.of("menu_open", true, "state", "unreadable");
+        }
+        return Map.of("menu_open", external, "state", external ? "known" : "empty",
+            "container_id", menu.containerId, "menu_generation", generation,
+            "carried", decisionStack(menu.getCarried()));
     }
 
     private Map<String, Object> computeObserve(
@@ -2418,6 +2702,16 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         java.util.function.Supplier<Map<String, Object>> briefState,
         java.util.function.Function<String, Map<String, Object>> jobLookup
     ) {
+        return dispatchPlanSubmit(cursor, args, onGameThread, submit, briefState, jobLookup, null);
+    }
+
+    private static Map<String, Object> dispatchPlanSubmit(
+        EventCursor cursor, JsonObject args, boolean onGameThread,
+        java.util.function.Supplier<Map<String, Object>> submit,
+        java.util.function.Supplier<Map<String, Object>> briefState,
+        java.util.function.Function<String, Map<String, Object>> jobLookup,
+        @Nullable McpSessions.Call call
+    ) {
         JsonElement wait = args.get("wait_s");
         JsonElement after = args.get("after");
         double seconds = 0;
@@ -2450,9 +2744,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> accepted = submit.get();
         if (!Boolean.TRUE.equals(accepted.get("ok"))) return accepted;
         if (seconds == 0) {
-            if (!reportCursor) return accepted;
+            // A fresh job can resume from the same boundary as an inline wait. A replay
+            // must not advance past events emitted since the original submission.
+            if (!reportCursor && !Boolean.FALSE.equals(accepted.get("deduplicated"))) return accepted;
             Map<String, Object> out = new LinkedHashMap<>(accepted);
-            out.put("submit_cursor", start);
+            out.put(reportCursor ? "submit_cursor" : "next_cursor", start);
             return out;
         }
 
@@ -2461,7 +2757,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             case "queued", "running", "waiting" -> true;
             default -> false;
         };
-        EventCursor.PollResult poll = cursor.pollForJob(start, active && !onGameThread ? seconds : 0, jobId);
+        EventCursor.PollResult poll = cursor.poll(start, active && !onGameThread ? seconds : 0, "attention", true,
+            jobId, call == null ? null : call::verify);
         Map<String, Object> result = new LinkedHashMap<>(accepted);
         result.putAll(pollFields(poll));
         Map<String, Object> brief = new LinkedHashMap<>(briefState.get());
@@ -2520,10 +2817,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return id;
     }
 
-    private record Submission(ActionControl.PreparedRequest request, long epoch, String dimension, String owner, String sceneId,
+    private record Submission(ActionControl.PreparedRequest request, long epoch, long processedThrough, String dimension, String owner, String sceneId,
                               String questId, List<PositionSets.Batch> batches) {}
 
-    private Map<String, Object> prepareAndSubmit(JsonObject args) {
+    private static long decisionCursor(JsonObject args, long receivedAt) {
+        long processed = args.has("after") && !args.get("after").isJsonNull() ? eventOffset(args.get("after")) : receivedAt;
+        // A cursor ahead of the request cannot authorize a message that arrives while it waits.
+        return processed <= receivedAt ? processed : -1;
+    }
+
+    private Map<String, Object> prepareAndSubmit(JsonObject args, @Nullable McpSessions.Call call) {
+        long receivedAt = eventCursor.currentCursor();
         long epoch = actionControl.submissionEpoch();
         String owner = (String) cachedStatusSnapshot.get("owner_uuid");
         String dimension = (String) cachedBriefStateSnapshot.get("dimension");
@@ -2556,21 +2860,21 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             var request = actionControl.prepareRequest(requestId, signature, () -> {
                 List<PlanStepDto> steps = input == null ? List.of() :
                     parseSteps(PositionBatch.expand(input, batches, actionControl::findPositionSet), 0);
-                return ActionControl.preparePlan(worldId, requestId, goal, budget, steps, priority, objective);
+                return ActionControl.preparePlan(worldId, requestId, goal, budget, steps, priority, objective, scene != null);
             });
             if (signature == null && questId != null) request = new ActionControl.PreparedRequest(requestId,
                 request.signature() + ":quest:" + questId, request.plan());
-            submission = new Submission(request, epoch, dimension, owner, scene, questId, batches);
+            submission = new Submission(request, epoch, decisionCursor(args, receivedAt),
+                dimension, owner, scene, questId, batches);
         } catch (PositionSets.Unavailable expired) {
             return error("POSITION_REF_EXPIRED", expired.getMessage());
         } catch (IllegalArgumentException | IllegalStateException | UnsupportedOperationException invalid) {
             return error("INVALID_PARAMS", invalid.getMessage());
         }
-        return dispatchOnGameThread("plan_submit", args, submission, null);
+        return dispatchOnGameThread("plan_submit", args, submission, null, call);
     }
 
     private Map<String, Object> handlePlanSubmit(Submission submission) {
-        ownerRegistry.reload();
         CompanionPlayer companion = companionLifecycle.getCompanion();
         if (companion != null) actionControl.invalidateChangedScope(worldId, companion.serverLevel(), serverTickCount, companion);
         if (!ownerRegistry.isBound()) {
@@ -2594,9 +2898,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
         var batches = submission.batches().isEmpty() ? null :
             new PositionSets(historyScope(submission.dimension()), submission.batches());
+        long processed = submission.processedThrough();
         ActionControl.SubmitOutcome res = actionControl.submitPrepared(submission.request(), companionLifecycle.isAlive(),
             companion, current, batches != null, batches, selection == null ? null :
-                () -> companionLifecycle.getCompanion() == companion && questCurrent(companion, selection));
+                () -> companionLifecycle.getCompanion() == companion && questCurrent(companion, selection),
+            () -> eventCursor.ownerIntentCurrent(processed));
         if (!res.ok()) {
             return error(res.errorCode(), res.message());
         }
@@ -2668,6 +2974,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         java.util.function.Predicate<BlockPosDto> protectedCell =
             pos -> pos != null && policy.isProtected(pos.x(), pos.y(), pos.z());
         if (scope.targets().stream().anyMatch(protectedCell) || scope.sources().stream().anyMatch(protectedCell)
+            || (snap.decision() != null && snap.decision().objective() != null
+                && protectedCell.test(snap.decision().objective().position()))
+            || (snap.decision() != null && snap.decision().step() != null
+                && protectedCell.test(snap.decision().step().targetPos()))
             || (snap.blockInput() != null && protectedCell.test(snap.blockInput().step().targetPos()))
             || (snap.blockGoals() != null && snap.blockGoals().targets().stream().anyMatch(t -> protectedCell.test(t.pos()))))
             return JobVisibility.DENIED;
@@ -2693,12 +3003,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         String detail = optString(args, "detail");
         if (detail != null && !detail.isBlank()) {
             String mode = detail.trim().toLowerCase(Locale.ROOT);
-            if ("summary".equals(mode)) {
-                long receiptVersion = receiptVersionTracker.versionFor(snap.jobId(), snap.receipt());
-                return buildPlanQuerySummary(snap, receiptVersion, visible);
+            if ("summary".equals(mode) || "brief".equals(mode)) {
+                var job = buildPlanQuerySummary(snap, snap.receiptVersion(), visible);
+                if ("brief".equals(mode)) {
+                    job.put("detail_mode", mode);
+                    job.values().removeIf(v -> v == null || v instanceof List<?> list && list.isEmpty());
+                    shortenConfirmedJob(job);
+                }
+                return job;
             }
             if (!"full".equals(mode)) {
-                return error("INVALID_PARAMS", "Invalid plan_query detail '" + detail + "'; expected 'summary' or 'full'");
+                return error("INVALID_PARAMS", "Expected plan_query detail 'brief', 'summary' or 'full'");
             }
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -2779,13 +3094,24 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private static Map<String, Object> buildPlanQuerySummary(ActionControl.JobQuerySnapshot snap, long receiptVersion, JobVisibility visible) {
+        if (!visible.targets()) {
+            var job = unreadableJob(snap);
+            job.put("ok", true);
+            job.put("detail_mode", "summary");
+            return job;
+        }
         JobReceiptView r = snap.receipt() == null ? JobReceiptView.empty() : snap.receipt();
         List<OperationReceiptView> ops = r.operations();
         int confirmed = 0;
+        int noEffect = 0;
+        OperationReceiptView lastNoEffect = null;
         List<OperationReceiptView> unresolved = new ArrayList<>();
         for (OperationReceiptView op : ops) {
             if (op.effects() == io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState.CONFIRMED) {
                 confirmed++;
+            } else if (op.effects() == io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState.NONE) {
+                noEffect++;
+                lastNoEffect = op;
             }
             if (op.effects() == io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState.UNKNOWN
                 || op.pendingUnknownCount() > 0) {
@@ -2841,12 +3167,24 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("captured_at_tick", snap.capturedAtTick());
         out.put("receipt_version", receiptVersion);
         out.put("progress", Map.of("confirmed", confirmed, "total", ops.size()));
+        out.put("effects", r.effects().wire());
+        if (lastNoEffect != null) {
+            out.put("no_effect_count", noEffect);
+            out.put("last_no_effect", Map.of("op_id", lastNoEffect.opId(), "step_id", lastNoEffect.stepId(),
+                "kind", lastNoEffect.kind()));
+        }
+        if (r.takenCount() > 0) out.put("taken_count", r.takenCount());
+        if (r.putCount() > 0) out.put("put_count", r.putCount());
+        if (r.droppedCount() > 0) out.put("dropped_count", r.droppedCount());
+        if (r.deficitCount() > 0) out.put("deficit_count", r.deficitCount());
         addTaskProgress(out, snap, visible.targets(), false);
         out.put("unresolved_count", unresolved.size());
         out.put("blocking_ops", blockingOps);
         out.put("more_blocking", unresolved.size() > MAX_SUMMARY_BLOCKING_OPS);
         out.put("recent_op", recentOp);
-        out.put("next_action", deriveSummaryNextAction(snap, !unresolved.isEmpty()));
+        out.put("next_action", deriveSummaryNextAction(snap, r.hasUnresolvedEffects() || !unresolved.isEmpty(),
+            noEffect > 0 || r.deficitCount() > 0 || r.deliveredCount() < snap.deliveryTarget()
+                || r.supply() != null && r.supply().remaining() > 0));
         return out;
     }
 
@@ -2885,6 +3223,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private static void addTaskProgress(Map<String, Object> out, ActionControl.JobQuerySnapshot snap, boolean readable, boolean full) {
         if (!readable) out.put("unreadable", true);
+        if (snap.decision() != null) {
+            if (snap.decision().historyTruncated()) out.put("history_truncated", true);
+            if (readable && snap.decision().requirements() != null)
+                out.put("requirements", snap.decision().requirements().fields());
+        }
         var balance = snap.balance();
         if (balance != null) {
             boolean editedRoute = balance.pathClear() > 0 || balance.pathScaffold() > 0;
@@ -2905,7 +3248,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             var step = input.step();
             var fields = new LinkedHashMap<String, Object>();
             fields.put("step_id", step.id());
-            fields.put("kind", step.type());
+            fields.put("kind", step.blockInputKind());
             fields.put("state", input.state());
             if (input.opId() != null) fields.put("op_id", input.opId());
             if (step.targetPos() != null) fields.put("pos", posToMap(step.targetPos()));
@@ -2933,17 +3276,29 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             hm.put("truncated", hs.truncated());
             out.put("harvest", hm);
         }
-        if (snap.deliveryTarget() <= 0 || snap.receipt() == null) return;
+        if (readable && snap.receipt() != null && snap.receipt().supply() != null) {
+            var supply = snap.receipt().supply();
+            out.put("supply", Map.of("step_id", supply.stepId(), "kind", supply.kind(), "item", supply.item(),
+                "target", supply.target(), "confirmed", supply.confirmed(), "remaining", supply.remaining(),
+                "state", supply.state()));
+        }
+        if (snap.receipt() == null) return;
         int delivered = snap.receipt().deliveredCount();
+        if (snap.deliveryTarget() <= 0) {
+            // The ledger may settle before the plan records its target. A drop is not the order quantity.
+            if (delivered > 0 || snap.receipt().pendingUnknownCount() > 0)
+                out.put("delivery", Map.of("received", delivered, "pending", snap.receipt().pendingUnknownCount()));
+            return;
+        }
         out.put("delivery", Map.of("target", snap.deliveryTarget(), "received", delivered,
             "remaining", Math.max(0, snap.deliveryTarget() - delivered),
             "pending", snap.receipt().pendingUnknownCount()));
     }
 
-    private static String deriveSummaryNextAction(ActionControl.JobQuerySnapshot snap, boolean hasUnresolved) {
+    private static String deriveSummaryNextAction(ActionControl.JobQuerySnapshot snap, boolean hasUnresolved, boolean incomplete) {
         return switch (snap.status()) {
             case STOPPED -> "submit_new_plan";
-            case COMPLETED -> "report_result";
+            case COMPLETED -> hasUnresolved ? "wait_for_evidence" : incomplete ? "inspect_receipt" : "report_result";
             case FAILED, INVALIDATED -> hasUnresolved ? "wait_for_evidence" : "inspect_error";
             case BLOCKED -> "resolve_blocker";
             case QUEUED -> snap.nextAction() != null ? snap.nextAction() : "wait_for_turn";
@@ -2965,6 +3320,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private static String fingerprintReceipt(JobReceiptView r) {
         StringBuilder sb = new StringBuilder(256);
+        if (r.supply() != null) appendField(sb, r.supply().toString());
         appendField(sb, r.effects().wire());
         appendField(sb, r.evidenceSource().wire());
         sb.append(r.takenCount()).append(',').append(r.putCount()).append(',').append(r.droppedCount()).append(',')
@@ -3006,7 +3362,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         sb.append(value.length()).append(':').append(value).append('|');
     }
 
-    private Map<String, Object> handlePlanModify(JsonObject args) {
+    private Map<String, Object> handlePlanModify(JsonObject args, long receivedAt) {
         if (!args.has("job_id") || !args.has("expected_rev") || !args.has("tail_steps")) {
             return error("INVALID_PARAMS", "plan_modify requires job_id, expected_rev, tail_steps");
         }
@@ -3015,6 +3371,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (!args.get("tail_steps").isJsonArray()) return error("INVALID_PARAMS", "tail_steps must be an array");
         List<PlanStepDto> tail;
         try {
+            if (!eventCursor.ownerIntentCurrent(decisionCursor(args, receivedAt))) {
+                return error("STALE_INTENT", "Read owner messages and check confirmed progress before changing the plan.");
+            }
             tail = parseSteps(args.getAsJsonArray("tail_steps"));
         } catch (IllegalArgumentException invalid) {
             return error("INVALID_PARAMS", invalid.getMessage());
@@ -3052,7 +3411,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("ok", true);
         out.put("stopped", res.stopped());
         out.put("stop_tick", res.stopTick());
-        out.put("stop_latency_ms", res.stopLatencyMs());
+        out.put("stop_latency_ms", res.stopLatencyMs() > 0 ? res.stopLatencyMs() : null);
         out.put("invalidated_job_id", res.invalidatedJobId());
         out.put("in_flight_operations", res.inFlightOperations());
         return out;
@@ -3062,7 +3421,15 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     private Map<String, Object> publishedJobSummary(String jobId) {
         ActionControl.JobQuerySnapshot snap = actionControl.queryJobOffThread(jobId, null);
         if (snap == null) return null;
-        return buildPlanQuerySummary(snap, receiptVersionTracker.versionFor(snap.jobId(), snap.receipt()), visibility(snap));
+        var visible = visibility(snap);
+        if (!visible.details()) return unreadableJob(snap);
+        return buildPlanQuerySummary(snap, snap.receiptVersion(), visible);
+    }
+
+    private static Map<String, Object> unreadableJob(ActionControl.JobQuerySnapshot snap) {
+        var job = DecisionObservation.jobIdentity(snap);
+        addTaskProgress(job, snap, false, false);
+        return job;
     }
 
     static boolean isValidSplitWaitContinuation(@Nullable JsonObject args) {
@@ -3103,26 +3470,28 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             && res.get("events") instanceof List<?> evs && !evs.isEmpty();
     }
 
-    private Map<String, Object> handleGetEvents(JsonObject args) {
+    private Map<String, Object> handleGetEvents(JsonObject args, @Nullable McpSessions.Call call) {
         Map<String, Object> res = dispatchGetEvents(
             eventCursor,
             args,
             () -> runOnServerThread(() -> handleCompanionStatus(new JsonObject())),
             () -> cachedBriefStateSnapshot,
-            this::publishedJobSummary
+            this::publishedJobSummary,
+            call
         );
         if (shouldIncrementModelWakeupForGetEvents(args, res)) {
             totalModelWakeups.incrementAndGet();
         }
-        return encodeBriefDelta(args, res);
+        return encodeBriefDelta(call, args, res);
     }
 
     /** Keep events and cursors outside the baseline. The scope belongs to exactly one job and stock selection. */
-    private Map<String, Object> encodeBriefDelta(JsonObject args, Map<String, Object> result) {
+    private Map<String, Object> encodeBriefDelta(@Nullable McpSessions.Call call, JsonObject args, Map<String, Object> result) {
         filterTaskEvents(result);
-        if (!(result.get("brief_state") instanceof Map<?, ?> brief)
-            || !(brief.get("job") instanceof Map<?, ?> job) || !(job.get("job_id") instanceof String jobId)) return result;
-        if (!briefDeltaEnabled(args, false)) return result;
+        if (!(result.get("brief_state") instanceof Map<?, ?> brief) || !briefDeltaEnabled(args, false)) return result;
+        Map<?, ?> job = brief.get("job") instanceof Map<?, ?> current ? current : Map.of();
+        String jobId = job.get("job_id") instanceof String id ? id : optString(args, "job_id");
+        if (jobId == null) return result;
         String base = args.has("want_delta") && !args.get("want_delta").getAsBoolean() ? null : optString(args, "base_id");
         Map<String, Object> state = new LinkedHashMap<>();
         brief.forEach((k, v) -> state.put((String) k, v));
@@ -3132,16 +3501,19 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (progress.get("recent_op") instanceof Map<?, ?> op && progress.get("step_input") instanceof Map<?, ?> input
             && op.get("op_id") != null && op.get("op_id").equals(input.get("op_id"))
             && !Boolean.TRUE.equals(op.get("late_evidence"))) progress.remove("recent_op");
-        state.put("job", progress);
+        if (job.isEmpty()) state.put("job_state", "stale");
+        else state.put("job", progress);
         long tick = serverTickCount;
         state.put("observed_at_tick", tick);
         var status = cachedStatusSnapshot;
         var identity = new ObservationStore.DeltaScopeIdentity((String) status.get("instance_id"),
             (String) status.get("world_id"), (String) state.get("dimension"), "brief", jobId,
-            (String) status.get("owner_uuid"), (String) status.get("companion_uuid"), observationStore.currentVersion(),
-            String.join(",", watchItems(args)));
-        if (Boolean.TRUE.equals(result.get("resync_required"))) base = null;
-        var encoded = observationStore.encodeIncrementalResponse(identity, tick, base, true, state);
+            (String) status.get("owner_uuid"), status.get("companion_uuid") + ":" + evidenceBus.getConnectionSessionId(),
+            observationStore.currentVersion(), evidenceBus.getCurrentMenuGeneration() + ":" + evidenceBus.getOpenContainerId()
+                + "|" + String.join(",", new java.util.TreeSet<>(watchItems(args))));
+        if (job.isEmpty() || Boolean.TRUE.equals(result.get("resync_required"))) base = null;
+        var reader = call == null ? null : call.snapshots(observationStore);
+        var encoded = observationStore.encodeIncrementalResponse(reader, identity, tick, base, true, state);
         result.put("brief_state", encoded);
         if (jobId.equals(result.get("job_id"))) {
             result.remove("job_id");
@@ -3157,6 +3529,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         java.util.function.Supplier<Map<String, Object>> fullStateSupplier,
         java.util.function.Supplier<Map<String, Object>> briefStateSupplier,
         java.util.function.Function<String, Map<String, Object>> jobSummaryLookup
+    ) {
+        return dispatchGetEvents(cursor, args, fullStateSupplier, briefStateSupplier, jobSummaryLookup, null);
+    }
+
+    private static Map<String, Object> dispatchGetEvents(
+        EventCursor cursor,
+        @Nullable JsonObject args,
+        java.util.function.Supplier<Map<String, Object>> fullStateSupplier,
+        java.util.function.Supplier<Map<String, Object>> briefStateSupplier,
+        java.util.function.Function<String, Map<String, Object>> jobSummaryLookup,
+        @Nullable McpSessions.Call call
     ) {
         long after;
         Set<String> watch;
@@ -3209,9 +3592,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         boolean scopedAttention = jobId != null && "attention".equalsIgnoreCase(waitMode);
         if (incremental && !scopedAttention)
             return error("INVALID_PARAMS", "Incremental job feedback requires job_id and wait_mode=attention");
-        EventCursor.PollResult poll = scopedAttention
-            ? cursor.pollForJob(after, waitS, summary, jobId)
-            : cursor.poll(after, waitS, waitMode, summary);
+        EventCursor.PollResult poll = cursor.poll(after, waitS, waitMode, summary,
+            scopedAttention ? jobId : null, call == null ? null : call::verify);
         return projectBriefState(args, formatPollResult(
             cursor,
             poll,
@@ -3256,9 +3638,23 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 if (key instanceof String name && value != null && !name.equals("ok") && !name.equals("detail_mode")
                     && !(value instanceof List<?> list && list.isEmpty())) fields.put(name, value);
             });
+            shortenConfirmedJob(fields);
             brief.put("job", fields);
         }
         return result;
+    }
+
+    /** Only elide routine evidence. Events, watched stock and the job/version needed for plan_query stay intact. */
+    private static void shortenConfirmedJob(Map<String, Object> job) {
+        if (!"completed".equals(job.get("status")) || !"confirmed".equals(job.get("effects"))
+            || !"report_result".equals(job.get("next_action")) || job.containsKey("unreadable")
+            || job.containsKey("history_truncated") || job.containsKey("delivery") || job.containsKey("supply")
+            || job.containsKey("requirements") || job.containsKey("harvest")
+            || job.get("step_input") instanceof Map<?, ?> input && !"confirmed".equals(input.get("state"))) return;
+        job.remove("detail");
+        job.remove("next_action");
+        job.remove("recent_op");
+        job.remove("more_blocking");
     }
 
     private static boolean hasAttentionEvent(EventCursor cursor, List<Map<String, Object>> events, String waitMode) {
@@ -3368,7 +3764,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ? args.get("dimension").getAsString() : null;
         ServerLevel dimLevel = resolveLevel(requestedDim, comp);
         if (requestedDim != null && !requestedDim.isBlank() && dimLevel == null) {
-            return error("INVALID_PARAMS", "Unknown dimension: " + requestedDim);
+            return error("INVALID_PARAMS", "Unknown dimension");
         }
         String dimId = dimLevel != null
             ? dimLevel.dimension().location().toString()
@@ -3430,7 +3826,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 eventCursor.publish("protection_changed", serverTickCount, Map.of("action", action, "name", name));
             }
             default -> {
-                return error("INVALID_PARAMS", "Unknown protection action: " + action);
+                return error("INVALID_PARAMS", "Unknown protection action");
             }
         }
         if (mutated && !companionStore.isWriteBlockedByUnknownSchema()) {
@@ -3508,8 +3904,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         @Nullable Double maxMainThreadStallMs,
         double rawLastStopLatencyMs,
         long rawLastStopLatencyTicks,
-        double memUsedMb,
-        int loadedChunksCount,
+        @Nullable Double memUsedMb,
+        @Nullable Integer loadedChunksCount,
         long modelWakeups,
         long agentMcpRoundtrips,
         long recorderMcpCalls,
@@ -3526,7 +3922,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         m.put("max_main_thread_stall_ms", maxMainThreadStallMs == null ? null : round3(maxMainThreadStallMs));
         m.put("stop_latency_ms", hasStopLatency ? round3(rawLastStopLatencyMs) : null);
         m.put("stop_latency_ticks", hasStopLatency ? rawLastStopLatencyTicks : null);
-        m.put("memory_used_mb", round3(memUsedMb));
+        m.put("memory_used_mb", memUsedMb == null ? null : round3(memUsedMb));
         m.put("loaded_chunks_count", loadedChunksCount);
         m.put("model_wakeups", modelWakeups);
         m.put("mcp_roundtrips", agentMcpRoundtrips);
@@ -3560,8 +3956,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             }
             return ts;
         });
-        Runtime rt = Runtime.getRuntime();
-        double memUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0);
+        boolean sampling = diagnostics.enabled();
+        Double memUsedMb = null;
+        if (sampling) {
+            Runtime rt = Runtime.getRuntime();
+            memUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0);
+        }
         Map<String, Object> result = buildMetricsMap(
             (Double) tickStats.get("tick_median_ms"),
             (Double) tickStats.get("tick_p95_ms"),
@@ -3569,7 +3969,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             actionControl.getLastStopLatencyMs(),
             actionControl.getLastStopLatencyTicks(),
             memUsedMb,
-            cachedLoadedChunksCount,
+            sampling ? cachedLoadedChunksCount : null,
             totalModelWakeups.get(),
             totalMcpRoundtrips.get(),
             totalRecorderMcpCalls.get(),
@@ -3645,7 +4045,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 throw new IllegalArgumentException("Expected action type or top-level for_each_pos");
             }
             String id = o.has("id") && !o.get("id").isJsonNull() ? o.get("id").getAsString() : ("step_" + idx);
-            String type = o.get("type").getAsString();
+            String inputType = o.get("type").getAsString();
+            String type = ActionRegistry.canonicalInputType(inputType);
             BlockPosDto targetPos = null;
             for (String field : List.of("pos", "target", "origin")) {
                 if (!o.has(field) || o.get(field).isJsonNull()) continue;
@@ -3674,8 +4075,19 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 ? o.get("max_iterations").getAsInt() : null;
             Integer slotIndex = o.has("slot_index") && !o.get("slot_index").isJsonNull()
                 ? o.get("slot_index").getAsInt() : null;
-            Integer button = o.has("button") && !o.get("button").isJsonNull()
-                ? o.get("button").getAsInt() : null;
+            // Menu buttons remain numeric. A block click carries only the non-default button in its value.
+            Map<String, Object> rawExtras = new LinkedHashMap<>();
+            Integer button = null;
+            if ("use_block".equals(type)) {
+                boolean alias = !inputType.equals(type);
+                JsonElement value = o.get("button");
+                if (value != null && (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString()
+                    || !ActionRegistry.BLOCK_BUTTONS.contains(value.getAsString())
+                    || (alias && !"left".equals(value.getAsString())))) {
+                    throw new IllegalArgumentException("Expected button=left or right on use_block and left only on left_click_block");
+                }
+                if (alias || (value != null && "left".equals(value.getAsString()))) rawExtras.put("button", "left");
+            } else if (o.has("button") && !o.get("button").isJsonNull()) button = o.get("button").getAsInt();
             String clickType = o.has("click_type") && !o.get("click_type").isJsonNull()
                 ? o.get("click_type").getAsString() : null;
             Long expectedMenuGen = o.has("expected_menu_gen") && !o.get("expected_menu_gen").isJsonNull()
@@ -3717,8 +4129,24 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Boolean skipIfAir = optBoolPair(o, "skip_if_air", "skipIfAir");
             String onFail = optStringPair(o, "on_fail", "onFail");
             Boolean allowPlace = optBoolPair(o, "allow_place", "allowPlace");
-            Map<String, Object> rawExtras = new LinkedHashMap<>();
+            if ("accept_team_invite".equals(type)) {
+                if (depth > 0) throw new IllegalArgumentException("Invitation acceptance requires a top-level step");
+                JsonElement idArg = o.get("invitation_id");
+                JsonElement approved = o.get("owner_authorized");
+                if (idArg != null && idArg.isJsonPrimitive() && idArg.getAsJsonPrimitive().isString())
+                    rawExtras.put("invitation_id", idArg.getAsString());
+                if (approved != null && approved.isJsonPrimitive() && approved.getAsJsonPrimitive().isBoolean())
+                    rawExtras.put("owner_authorized", approved.getAsBoolean());
+            }
             BlockAim.parse(o, type, face, rawExtras);
+            if (o.has("require_space")) {
+                var required = o.get("require_space");
+                if (!"place_block".equals(type) || !"up".equalsIgnoreCase(face)
+                    || !required.isJsonPrimitive() || !required.getAsJsonPrimitive().isBoolean()) {
+                    throw new IllegalArgumentException("require_space needs a boolean on place_block with face=up");
+                }
+                if (required.getAsBoolean()) rawExtras.put("require_space", true);
+            }
             if (o.has("ensure")) {
                 JsonElement ensure = o.get("ensure");
                 if (!ensure.isJsonPrimitive() || !ensure.getAsJsonPrimitive().isBoolean()
@@ -3807,7 +4235,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         );
     }
 
-    private static Map<String, Object> posToMap(BlockPosDto p) {
+    static Map<String, Object> posToMap(BlockPosDto p) {
         return Map.of("x", p.x(), "y", p.y(), "z", p.z());
     }
 
@@ -3889,6 +4317,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private static Map<String, Object> receiptToMap(JobReceiptView r, JobVisibility visible) {
+        if (!visible.targets()) return Map.of("unreadable", true, "effects", r.effects().wire(),
+            "pending_unknown_count", r.pendingUnknownCount(), "operations", List.of());
         List<Map<String, Object>> ops = new ArrayList<>(r.operations().size());
         for (OperationReceiptView op : r.operations()) {
             boolean readable = visible.operation(op.opId());

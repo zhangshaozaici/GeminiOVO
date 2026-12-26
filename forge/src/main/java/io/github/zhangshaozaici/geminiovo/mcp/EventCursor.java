@@ -42,6 +42,10 @@ public final class EventCursor {
         return type != null && (ATTENTION_TYPES.contains(type) || SETTLED_PLAN_TYPES.contains(type));
     }
 
+    static boolean isSettlement(String type) {
+        return type != null && SETTLED_PLAN_TYPES.contains(type);
+    }
+
     public static boolean isAttentionEvent(@Nullable EventItem item) {
         if (item == null) {
             return false;
@@ -107,6 +111,7 @@ public final class EventCursor {
     private final Semaphore blockingPollPermits;
     private long nextSeq = 1L;
     private long latestAttentionSeq = 0L;
+    private long latestOwnerSeq;
     private long latestSceneSeq = 0L;
     private final List<EventItem> buffer = new ArrayList<>();
     private final LinkedHashSet<String> settledJobIds = new LinkedHashSet<>();
@@ -145,6 +150,9 @@ public final class EventCursor {
             latestAttentionSeq = seq;
         }
         if ("idle_scene".equals(type)) latestSceneSeq = seq;
+        if ("owner_chat".equals(type) || ("plan_stopped".equals(type) && safeFields.containsKey("stop_generation"))) {
+            latestOwnerSeq = seq;
+        }
         while (buffer.size() > MAX_BUFFER) {
             buffer.remove(0);
         }
@@ -197,8 +205,20 @@ public final class EventCursor {
         return currentCursorLocked();
     }
 
+    /** Progress may outlive the event buffer. Only owner chat or a new stop supersedes an authorized decision. */
+    public synchronized boolean ownerIntentCurrent(long processedThrough) {
+        return processedThrough >= latestOwnerSeq && processedThrough <= currentCursorLocked();
+    }
+
     public synchronized long earliestSeq() {
         return earliestSeqLocked();
+    }
+
+    /** Preserve public chat and monotonic cursors, retire instructions and choices from the old binding. */
+    public synchronized void retireOwner(long tick) {
+        buffer.removeIf(event -> "owner_chat".equals(event.type()) || "idle_scene".equals(event.type()));
+        latestSceneSeq = 0L;
+        latestOwnerSeq = publish("protection_changed", tick, Map.of("action", "binding_changed")).seq();
     }
 
     public synchronized void clear() {
@@ -245,6 +265,11 @@ public final class EventCursor {
     }
 
     private PollResult poll(long afterSeq, double waitSeconds, String waitMode, boolean summary, String jobId) {
+        return poll(afterSeq, waitSeconds, waitMode, summary, jobId, null);
+    }
+
+    public PollResult poll(long afterSeq, double waitSeconds, String waitMode, boolean summary,
+                           @Nullable String jobId, @Nullable Runnable verifySession) {
         boolean initiative = "initiative".equalsIgnoreCase(waitMode);
         boolean attention = initiative || "attention".equalsIgnoreCase(waitMode);
         double safeWait = Double.isFinite(waitSeconds) ? waitSeconds : 0.0;
@@ -254,6 +279,8 @@ public final class EventCursor {
 
         try {
             while (true) {
+                // Check outside the cursor monitor. The game thread can publish while retiring a session.
+                if (verifySession != null) verifySession.run();
                 synchronized (this) {
                     long earliest = earliestSeqLocked();
                     boolean resyncRequired = isResyncRequiredLocked(afterSeq);

@@ -5,6 +5,7 @@ import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ItemView;
 import io.github.zhangshaozaici.geminiovo.perception.StorageViews;
+import io.github.zhangshaozaici.geminiovo.runtime.DiagnosticClock;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import net.minecraft.core.BlockPos;
 import net.minecraft.tags.BlockTags;
@@ -62,6 +63,7 @@ public final class CompanionLifecycle {
     private final CompanionStore store;
     private final PacketEvidenceBus evidenceBus;
     private final CompanionPlayer.LifecycleHooks hooks;
+    private final DiagnosticClock diagnostics;
 
     private CompanionPlayer activePlayer;
     private CompanionConnection activeConnection;
@@ -87,12 +89,14 @@ public final class CompanionLifecycle {
         MinecraftServer server,
         CompanionStore store,
         PacketEvidenceBus evidenceBus,
-        CompanionPlayer.LifecycleHooks hooks
+        CompanionPlayer.LifecycleHooks hooks,
+        DiagnosticClock diagnostics
     ) {
         this.server = server;
         this.store = store;
         this.evidenceBus = evidenceBus;
         this.hooks = hooks;
+        this.diagnostics = diagnostics;
     }
 
     @Nullable
@@ -139,15 +143,15 @@ public final class CompanionLifecycle {
         String name = store.getCompanionName();
         GameProfile profile = new GameProfile(uuid, name);
 
-        long start = System.nanoTime();
+        long start = diagnostics.start();
         resetEvidenceSession();
         CompanionConnection conn = pending == null ? new CompanionConnection() : pending.take();
-        long connectionReady = System.nanoTime();
+        long connectionReady = diagnostics.start();
         CompanionPlayer player = new CompanionPlayer(server, overworld, profile, hooks);
         CompanionPacketListener listener = new CompanionPacketListener(server, conn, player);
         player.connection = listener;
 
-        long playerReady = System.nanoTime();
+        long playerReady = diagnostics.start();
         // Load vanilla playerdata/<uuid>.dat if it already exists
         CompoundTag savedTag = server.getPlayerList().load(player);
         boolean spawnedFresh = (savedTag == null && !store.isCompanionEverSpawned());
@@ -168,9 +172,9 @@ public final class CompanionLifecycle {
         }
 
         // Register in PlayerList and ServerLevel cleanly using real Minecraft player lifecycle
-        long loaded = System.nanoTime();
+        long loaded = diagnostics.start();
         server.getPlayerList().placeNewPlayer(conn, player);
-        long registered = System.nanoTime();
+        long registered = diagnostics.start();
         // Re-attach our CompanionPacketListener so keep-alive never kicks
         player.connection = new CompanionPacketListener(server, conn, player);
         player.setGameMode(GameType.SURVIVAL);
@@ -190,7 +194,7 @@ public final class CompanionLifecycle {
         store.setCompanionWasPresentOnShutdown(true);
 
         applySkinLayersAndSync(player);
-        lastJoinMicros = Map.of("connection", (connectionReady - start) / 1000,
+        lastJoinMicros = start == 0L ? Map.of() : Map.of("connection", (connectionReady - start) / 1000,
             "player", (playerReady - connectionReady) / 1000, "load_spawn", (loaded - playerReady) / 1000,
             "registration", (registered - loaded) / 1000, "sync", (System.nanoTime() - registered) / 1000);
 

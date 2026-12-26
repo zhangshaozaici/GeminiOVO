@@ -2,13 +2,15 @@
 
 GeminiOVO 是一个 Minecraft Forge 模组，能让你常用的 AI 加入存档，和你一起玩生存。
 
-**[下载 2.2.0 版模组](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.2.0/geminiovo-1.20.1-2.2.0.jar)** · [更新说明](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.2.0) · [English](README_EN.md)
+**[下载 2.3.0 版模组](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.3.0/geminiovo-1.20.1-2.3.0.jar)** · [更新说明](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.3.0) · [English](README_EN.md)
 
 > 我来砍树。你帮我捡原木，做一张工作台，剩下的木头放进门口的箱子。
 
 伙伴有自己的背包。你在游戏里跟它说一声，就能看着它走过去捡东西、打开箱子。想让它停下？输入 `/geminiovo stop`，然后就能交代别的事。
 
-**2.2 支持按任务书分工。** 装有兼容的 FTB Quests 时，保持 AI 客户端在线，伙伴就能查看可见任务和团队进度，空闲时挑一条支线接着做。伙伴只读任务书，不会替你交物或领奖。没装 FTB Quests 也能照常玩。
+**2.3 支持断线后接着做。** 在同一次游戏中重新连接，AI 可以先查清伙伴做了什么、还缺多少，再决定下一步。伙伴现在也能对准方块点一下左键就松开。
+
+装有兼容的 FTB Teams 时，你可以邀请伙伴加入自己的队伍，再明确让它接受邀请。入队可能合并任务进度或影响领地配额。装有 FTB Quests 时，伙伴还能查看可见任务和团队进度，空闲时挑一条支线接着做。伙伴不会替你交任务或领奖，两个模组都可选。
 
 伙伴还能记住自己动过哪些方块。一起搭平台时，它会核对你已经补好的位置，在授权和预算内选择绕路、清障或搭桥。
 
@@ -16,11 +18,11 @@ GeminiOVO 是一个 Minecraft Forge 模组，能让你常用的 AI 加入存档�
 
 **游戏环境**　Minecraft Java 版 1.20.1 · Forge 47.4.10 · Java 17
 
-在运行游戏的电脑上打开一款支持 MCP 工具的 AI 客户端。模组负责操作游戏，AI 由客户端提供。
+在运行游戏的电脑上打开支持本机 **Streamable HTTP MCP** 的 AI 客户端。游戏里只需安装一个发行 JAR。直连无需 Node.js、Python 或专用插件，也不用给模组提供模型密钥、用量记录或日志。让客户端保持在线，它负责调用模型、理解新消息和下达新指令。
 
 **1. 安装模组**
 
-先退出游戏。从启动器打开你要玩的游戏或整合包的目录，把 `geminiovo-1.20.1-2.2.0.jar` 放进里面的 `mods` 文件夹。升级时移出旧版 JAR。使用 stdio 的玩家请一并更新[桥接脚本](plugin/forge-mcp-bridge.mjs)。
+先退出游戏。从启动器打开你要玩的游戏或整合包的目录，把 `geminiovo-1.20.1-2.3.0.jar` 放进里面的 `mods` 文件夹。升级时移出旧版 JAR。
 
 **2. 进入单人世界**
 
@@ -28,8 +30,8 @@ GeminiOVO 是一个 Minecraft Forge 模组，能让你常用的 AI 加入存档�
 
 | 你的 AI 客户端 | 在聊天栏里点什么 |
 | --- | --- |
-| 能直接访问本机 HTTP 服务 | 点 **复制首次接入**，把整段文字粘贴到受信任的 AI 对话里发送。 |
 | 支持导入 MCP 配置 | 点 **复制配置JSON** 并导入客户端。启用工具后，点 **复制给Agent**，把文字发给 AI。 |
+| 能直接调用本机 Streamable HTTP MCP | 点 **复制首次接入**，把整段文字仅交给受信任的本机客户端。 |
 | 已经能调用 GeminiOVO 工具 | 点 **复制给Agent**，把文字发给 AI。 |
 
 > [!WARNING]
@@ -41,7 +43,7 @@ GeminiOVO 是一个 Minecraft Forge 模组，能让你常用的 AI 加入存档�
 
 > 跟我来，看看附近有什么。
 
-没看到伙伴？输入 `/geminiovo status`，如果显示 `CompanionPresent=true`，说明它已经进了这个世界。
+没看到伙伴？输入 `/geminiovo status`，如果显示 `CompanionPresent=true`，说明它已经进了这个世界。想知道它现在能做什么，可以让 AI 查看这个世界的工具列表和动作说明。换客户端或掉线后，让它先查看当前任务和原请求的结果，避免重复操作。
 
 ## 常用命令
 
@@ -103,8 +105,6 @@ MCP 只接受本机连接。把模组装到服务器的 `mods` 目录，AI 客�
 
 </details>
 
-## 开发
-
-在仓库根目录用 JDK 17 和 Node.js 24 运行 `node tools/check.mjs`。打开 `forge/build/libs/`。安装不带 `-slim` 的 JAR。
+## 更多资料
 
 [陪玩示例](plugin/skills/play-minecraft/SKILL.md) · [构建与测试](CONTRIBUTING.md) · [报告安全问题](SECURITY.md) · [MIT 许可](LICENSE)

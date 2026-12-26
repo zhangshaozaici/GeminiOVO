@@ -13,8 +13,10 @@ const root = fileURLToPath(new URL("../forge/", import.meta.url));
 const props = await readFile(path.join(root, "gradle.properties"), "utf8");
 const version = key => props.match(new RegExp("^" + key + "=(.+)$", "m"))[1].trim();
 const mode = process.argv[2] ?? "all";
-if (!["all", "doctor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests"].includes(mode)) throw Error("Unknown feature");
-if (mode === "quests" && !process.env.GEMINI_OVO_QUEST_SERVER)
+if (!["all", "doctor", "session", "cursor", "observe", "plan", "footing", "placement", "precision", "observer", "batch", "series", "stop", "profile", "objective", "continuity", "initiative", "memory", "goals", "positions", "scaffold", "dynamic", "refs", "mixed", "routecost", "feedback", "reroute", "journey", "quests", "owner", "teams", "held", "tap", "slots", "supply", "space", "direct", "diagnostics"].includes(mode)) throw Error("Unknown feature");
+if (["owner", "held", "tap", "slots", "supply", "space", "direct", "diagnostics"].includes(mode) && !process.env.GEMINI_OVO_VERIFY_SERVER)
+  throw Error("Set GEMINI_OVO_VERIFY_SERVER to an installed Forge server.");
+if (["quests", "teams"].includes(mode) && !process.env.GEMINI_OVO_QUEST_SERVER)
   throw Error("Set GEMINI_OVO_QUEST_SERVER to an installed Forge server with the test dependencies.");
 if (process.env.GEMINI_OVO_ACCEPT_EULA !== "true") throw Error("Minecraft EULA consent required for this disposable Forge server.");
 if (mode === "observer" && !process.argv.includes("--open-game-window"))
@@ -35,9 +37,9 @@ function check(value, label, data = {}) {
   proof.checks.push({ label, ...data });
   console.log("PASS", label);
 }
-async function rpc(method, params = {}) {
+async function rpc(method, params = {}, signal = AbortSignal.timeout(25000)) {
   const reply = await fetch(endpoint.url, {
-    method: "POST", signal: AbortSignal.timeout(25000),
+    method: "POST", signal,
     headers: { Authorization: "Bearer " + endpoint.token, "Content-Type": "application/json",
       Accept: "application/json, text/event-stream", ...(session && { "MCP-Session-Id": session }) },
     body: JSON.stringify({ jsonrpc: "2.0", id: ++seq, method, params }),
@@ -55,12 +57,14 @@ async function call(name, args = {}) {
   if (!body.ok) throw Error(name + " rejected " + String(body.error_code).replace(/[^A-Z_]/g, ""));
   return body;
 }
-async function switchSession(name) {
+async function switchSession(name, readOnly = false) {
   const response = await fetch(endpoint.url, { method: "DELETE", signal: AbortSignal.timeout(3000),
     headers: { Authorization: "Bearer " + endpoint.token, "MCP-Session-Id": session } });
   if (!response.ok) throw Error("Unable to release isolated MCP controller");
   session = undefined;
-  await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name, version: "1" } });
+  await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name, version: "1" },
+    ...(readOnly && { read_only: true }) });
+  check((await call("companion_status")).instance_id === endpoint.instance_id, "new session checked the current world");
 }
 async function seed() {
   await mkdir(home);
@@ -107,7 +111,26 @@ async function launch(runDir = dir, startRelease) {
 async function doctor(restarted = false) {
   check(!closed && endpoint.url === "http://127.0.0.1:" + endpoint.port + "/mcp" &&
     endpoint.forge_version === proof.forge && endpoint.mod_version === proof.mod, "isolated Forge endpoint and build");
-  await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "verify-geminiovo", version: "1" } });
+  if (mode === "direct") {
+    const request = (url, method, params, id) => fetch(url, {
+      method: "POST", signal: AbortSignal.timeout(5000),
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+        ...(session && { "MCP-Session-Id": session }) },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params })
+    }).catch(() => { throw Error("Local pairing request failed"); });
+    const pair = endpoint.url + "/" + endpoint.token;
+    const params = { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "local-client", version: "1" } };
+    const denied = await request(pair + "x", "initialize", params, 1);
+    check(denied.status === 401 && !(await denied.text()).includes(endpoint.token), "invalid pairing rejected privately");
+    const reply = await request(pair, "initialize", params, 2);
+    session = reply.headers.get("mcp-session-id");
+    const init = (await reply.json()).result;
+    check(session && init?.capabilities?.tools && init.instructions.includes("companion_status") &&
+      init.instructions.includes("plan_query") && !init.instructions.includes(endpoint.token) &&
+      (await request(pair, "notifications/initialized", {})).status === 202, "pairing opened one Streamable HTTP session");
+  } else {
+    await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "verify-geminiovo", version: "1" } });
+  }
   const definitions = (await rpc("tools/list")).tools;
   const tools = definitions.map(t => t.name);
   if (mode === "all") check(!/ftbquests|\bquest[s_]|任务书/i.test(JSON.stringify(definitions)), "plain tools contain no quest guidance");
@@ -132,6 +155,21 @@ async function drive() {
   const status = await call("companion_status");
   check(status.companion_present && status.alive && status.position, "join visible in companion_status");
   let origin = status.position;
+  if (mode === "all") {
+    const { compareSpace } = await import("./verify-space.mjs");
+    await compareSpace({ call, check, sleep, consoleCmd: line => child.stdin.write(line + "\n") });
+  }
+  if (mode === "all" || mode === "cursor") {
+    const { verifyCursor } = await import("./verify-cursor.mjs");
+    await verifyCursor({ home, call, switchSession, check, command: line => child.stdin.write(line + "\n") });
+    await switchSession("verify-geminiovo");
+  }
+  if (mode === "all" || mode === "session") {
+    const { verifySession } = await import("./verify-session.mjs");
+    await verifySession({ endpoint, session, home, call, check, command: line => child.stdin.write(line + "\n") });
+    await switchSession("verify-geminiovo");
+    origin = (await call("companion_status")).position;
+  }
   if (mode === "profile") {
     await measure("idle", () => sleep(3000));
     await measure("warm_idle", () => sleep(5000));
@@ -870,7 +908,7 @@ async function drive() {
     checkRouteAfterRestart = await verifyReroute({ call, check, child });
     origin = (await call("companion_status")).position;
   }
-  if (mode === "all" || mode === "stop" || mode === "memory" || mode === "reroute" || mode === "journey") {
+  if (mode === "all" || mode === "stop" || mode === "session" || mode === "memory" || mode === "reroute" || mode === "journey") {
     const plan = await call("plan_submit", { request_id: "wait", steps: [{ id: "pause", type: "wait", ticks: 200 }] });
     await call("stop");
     const state = await call("companion_status");
@@ -885,12 +923,20 @@ async function drive() {
     const persisted = await readFile(path.join(dir, "world", "data", "geminiovo_world.dat"));
     check(persisted.length > 0, "companion history saved before server shutdown");
     const instance = endpoint.instance_id;
+    const retired = session;
     const world = endpoint.world_id;
     await shutdown();
     await rm(endpointFile, { force: true });
     await launch();
     await doctor(true);
     check(instance !== endpoint.instance_id && world === endpoint.world_id, "same saved world in a new server process");
+    if (mode === "session" || mode === "all") {
+      const response = await fetch(endpoint.url, { method: "POST", signal: AbortSignal.timeout(3000),
+        headers: { Authorization: "Bearer " + endpoint.token, "Content-Type": "application/json", "MCP-Session-Id": retired },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "stop", arguments: {} } }) });
+      check(response.status === 404 && (await response.json()).error?.data?.error_code === "SESSION_EXPIRED",
+        "a pre-restart controller cannot write to the new instance");
+    }
     await call("companion_join");
     check((await nextPlan("after-restart")).status === "completed", "fresh work runs after restart without resume");
     if (checkRouteAfterRestart) await checkRouteAfterRestart();
@@ -954,9 +1000,9 @@ async function cleanup() {
 }
 try {
   await seed();
-  if (mode === "quests") {
-    const { verifyQuestServers } = await import("./quests/release.mjs");
-    await verifyQuestServers({ root, dir, version, call, rpc, switchSession, check, sleep,
+  if (["quests", "owner", "teams", "held", "tap", "slots", "supply", "space", "direct", "diagnostics"].includes(mode)) {
+    const { verifyReleaseServers } = await import("./quests/release.mjs");
+    await verifyReleaseServers({ root, dir, mode, version, call, rpc, switchSession, check, sleep,
       consoleCmd: line => child.stdin.write(line + "\n"),
       failedSample: data => { proof.failedSample = data; },
       async close() {

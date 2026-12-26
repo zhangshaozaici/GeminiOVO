@@ -2,13 +2,15 @@
 
 GeminiOVO is a Forge mod that lets your AI join your Minecraft world as a survival companion.
 
-**[Download the 2.2.0 mod](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.2.0/geminiovo-1.20.1-2.2.0.jar)** · [Release notes](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.2.0) · [简体中文](README.md)
+**[Download the 2.3.0 mod](https://github.com/zhangshaozaici/GeminiOVO/releases/download/v2.3.0/geminiovo-1.20.1-2.3.0.jar)** · [Release notes](https://github.com/zhangshaozaici/GeminiOVO/releases/tag/v2.3.0) · [简体中文](README.md)
 
 > I'll chop the trees. Can you pick up the logs, make a crafting table and put the rest in the chest by the door?
 
 Your companion has its own inventory. Ask in game chat and you can watch it collect the logs and put them away. Changed your mind? Type `/geminiovo stop` and give it a new job.
 
-**New in 2.2** · With a compatible version of FTB Quests and your AI client connected, your companion can check visible quests and team progress, then pick a branch to work on while idle. Quest book access is read-only. Your companion won't turn in items or claim rewards for you. FTB Quests is optional.
+**New in 2.3** · Reconnect during the same game session and your AI can check what your companion has already done and what it still needs. Your companion can also tap the left mouse button on a block without continuing to mine it.
+
+With a compatible version of FTB Teams, invite your companion to your team and explicitly ask it to accept. Joining may merge quest progress or affect claim limits. With FTB Quests, your companion can check visible quests and team progress and pick a branch to work on while idle. It won't turn in items or claim rewards for you. Both mods are optional.
 
 Your companion also remembers the blocks it changed. When you build a platform together, it can check the spots you've already filled and choose a detour, clear a path or bridge a gap within the permissions and limits you set.
 
@@ -16,11 +18,11 @@ Your companion also remembers the blocks it changed. When you build a platform t
 
 **Game setup** · Minecraft Java Edition 1.20.1 · Forge 47.4.10 · Java 17
 
-You'll also need an AI client that can call MCP tools. Run it on the same computer as Minecraft so it can connect to the mod's local server.
+Use an AI client that supports local **Streamable HTTP MCP** on the computer running Minecraft. Install just the release JAR in the game. Direct connections need no Node.js, Python or client-specific plugin. You don't need to give the mod a model key, usage export or logs. Keep your AI client online so it can run the model, read new messages and give the companion new instructions.
 
 **1. Install the mod**
 
-Close Minecraft. Put `geminiovo-1.20.1-2.2.0.jar` in the `mods` folder of the instance you play. Playing a modpack? Your launcher can open the game directory for that specific pack. Remove older GeminiOVO JARs. If you use stdio, update the [bridge script](plugin/forge-mcp-bridge.mjs) too.
+Close Minecraft. Put `geminiovo-1.20.1-2.3.0.jar` in the `mods` folder of the instance you play. Playing a modpack? Your launcher can open the game directory for that specific pack. Remove older GeminiOVO JARs.
 
 **2. Open a singleplayer world**
 
@@ -28,8 +30,8 @@ GeminiOVO automatically registers the host as the owner on first use. Press `T` 
 
 | Your AI client | Which button to click in chat |
 | --- | --- |
-| Can make local HTTP requests | Click **复制首次接入** and send the entire prompt to your trusted AI client. |
 | Imports MCP configurations | Click **复制配置JSON** and import the JSON. Once the tools are available, click **复制给Agent** and send the prompt to your AI. |
+| Can call local Streamable HTTP MCP directly | Click **复制首次接入** and share the full prompt only with a trusted local client. |
 | Already has the GeminiOVO tools | Click **复制给Agent** and send the copied prompt to your AI. |
 
 > [!WARNING]
@@ -41,7 +43,7 @@ Once your companion joins the world, try asking it to come along.
 
 > Follow me for a bit and tell me what you see nearby.
 
-Can't see your companion? Run `/geminiovo status` and look for `CompanionPresent=true` to confirm it joined your world.
+Can't see your companion? Run `/geminiovo status` and look for `CompanionPresent=true` to confirm it joined your world. Ask your AI to check the tools and action descriptions available in this world. After reconnecting or switching clients, have it check the current job and the previous request's result before repeating any action.
 
 ## Commands
 
@@ -103,8 +105,6 @@ Save your PNG on the computer hosting the world and load it in game with `/gemin
 
 </details>
 
-## Development
-
-Run `node tools/check.mjs` from the repository root with JDK 17 and Node.js 24. Look in `forge/build/libs/`. Install the JAR without the `-slim` suffix.
+## More resources
 
 [Agent examples](plugin/skills/play-minecraft/SKILL.md) · [Build and test](CONTRIBUTING.md) · [Report a security issue](SECURITY.md) · [MIT license](LICENSE)

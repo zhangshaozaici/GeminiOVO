@@ -3,6 +3,7 @@ package io.github.zhangshaozaici.geminiovo.evidence;
 import io.github.zhangshaozaici.geminiovo.model.BlockChange;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
+import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.SupplyProgress;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EvidenceSource;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.JobReceiptView;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.OperationReceiptView;
@@ -46,6 +47,8 @@ public final class OperationJournal {
         int pathScaffold = 0;
         boolean hasConfirmedOp = false;
         boolean hasUnknownOp = false;
+        boolean historyTruncated = false;
+        @Nullable SupplyProgress supply;
         @Nullable JobReceiptView cachedReceipt = null;
     }
 
@@ -56,6 +59,7 @@ public final class OperationJournal {
         final String itemId;
         final int requestedCount;
         final int droppedCap;
+        @Nullable final UUID recipient;
         final long issuedAtTick;
         int delivered = 0;
 
@@ -66,6 +70,7 @@ public final class OperationJournal {
             String itemId,
             int requestedCount,
             int droppedCap,
+            @Nullable UUID recipient,
             long issuedAtTick
         ) {
             this.opId = opId;
@@ -74,6 +79,7 @@ public final class OperationJournal {
             this.itemId = itemId;
             this.requestedCount = requestedCount;
             this.droppedCap = droppedCap;
+            this.recipient = recipient;
             this.issuedAtTick = issuedAtTick;
         }
     }
@@ -102,9 +108,9 @@ public final class OperationJournal {
         return opId;
     }
 
-    private volatile java.util.function.Consumer<String> deliveryChanged = jobId -> {};
+    private volatile java.util.function.ObjLongConsumer<String> deliveryChanged = (jobId, tick) -> {};
 
-    public void setDeliveryListener(java.util.function.Consumer<String> listener) {
+    public void setDeliveryListener(java.util.function.ObjLongConsumer<String> listener) {
         deliveryChanged = java.util.Objects.requireNonNull(listener);
     }
 
@@ -211,6 +217,27 @@ public final class OperationJournal {
         return opId;
     }
 
+    /** Upgrade the original accepted click, preserving its identity, issue tick and any budget debit. */
+    public synchronized void confirmHeldClick(String jobId, String opId, long tick, String detail) {
+        JobState state = jobs.get(jobId);
+        if (state == null) return;
+        for (var op : state.recentOps) {
+            if (!op.opId().equals(opId) || !"use_block".equals(op.kind()) || op.effects() != EffectsState.NONE) continue;
+            replaceOrAppendRecent(state, new OperationReceiptView(opId, op.stepId(), op.kind(), op.itemId(),
+                op.requestedCount(), op.takenCount(), op.putCount(), op.droppedCount(), op.deliveredCount(),
+                op.pendingUnknownCount(), op.deficitCount(), EffectsState.CONFIRMED, EvidenceSource.SERVER_DIRECT,
+                false, op.issuedAtTick(), tick, detail, op.changedCell()));
+            state.hasConfirmedOp = true;
+            state.cachedReceipt = null;
+            return;
+        }
+    }
+
+    public String beginDeliveryOp(String jobId, String stepId, String itemId, int requested,
+                                  int droppedCount, @Nullable UUID itemEntityUuid, long tick) {
+        return beginDeliveryOp(jobId, stepId, itemId, requested, droppedCount, itemEntityUuid, tick, null);
+    }
+
     public synchronized String beginDeliveryOp(
         String jobId,
         String stepId,
@@ -218,7 +245,8 @@ public final class OperationJournal {
         int requested,
         int droppedCount,
         @Nullable UUID itemEntityUuid,
-        long tick
+        long tick,
+        @Nullable UUID recipient
     ) {
         String opId = nextOpId();
         String effJobId = jobId == null ? "" : jobId;
@@ -262,16 +290,21 @@ public final class OperationJournal {
 
         if (itemEntityUuid != null && safeDropped > 0) {
             deliveryByEntity.put(itemEntityUuid, new DeliveryRef(
-                opId, effJobId, effStepId, normItem, safeReq, safeDropped, tick
+                opId, effJobId, effStepId, normItem, safeReq, safeDropped, recipient, tick
             ));
         }
         return opId;
     }
 
     public void onOwnerPickedUpDelivery(@Nullable UUID itemEntityUuid, @Nullable String itemId, int count, long tick) {
-        String changedJob = applyPickup(itemEntityUuid, itemId, count, tick);
+        onOwnerPickedUpDelivery(itemEntityUuid, itemId, count, tick, null);
+    }
+
+    public void onOwnerPickedUpDelivery(@Nullable UUID itemEntityUuid, @Nullable String itemId, int count, long tick,
+                                        @Nullable UUID picker) {
+        String changedJob = applyPickup(itemEntityUuid, itemId, count, tick, picker);
         // Publish only after releasing the journal lock. Queries acquire control first, then journal.
-        if (changedJob != null) deliveryChanged.accept(changedJob);
+        if (changedJob != null) deliveryChanged.accept(changedJob, tick);
     }
 
     @Nullable
@@ -279,13 +312,14 @@ public final class OperationJournal {
         @Nullable UUID itemEntityUuid,
         @Nullable String itemId,
         int count,
-        long tick
+        long tick,
+        @Nullable UUID picker
     ) {
         if (itemEntityUuid == null || count <= 0) {
             return null;
         }
         DeliveryRef ref = deliveryByEntity.get(itemEntityUuid);
-        if (ref == null) {
+        if (ref == null || !java.util.Objects.equals(ref.recipient, picker)) {
             return null;
         }
         if (itemId != null && !itemId.isBlank()) {
@@ -431,6 +465,18 @@ public final class OperationJournal {
         return state == null ? 0 : state.placeBudgetUsed;
     }
 
+    public synchronized boolean historyTruncated(String jobId) {
+        var state = jobs.get(jobId);
+        return state != null && state.historyTruncated;
+    }
+
+    public synchronized void recordSupply(String jobId, SupplyProgress supply) {
+        var state = stateFor(jobId);
+        if (supply.equals(state.supply)) return;
+        state.supply = supply;
+        state.cachedReceipt = null;
+    }
+
     public synchronized JobReceiptView buildJobReceipt(String jobId) {
         if (jobId == null || jobId.isBlank()) {
             return EMPTY_RECEIPT;
@@ -454,7 +500,7 @@ public final class OperationJournal {
             state.deliveredCount,
             state.pendingDeliveries,
             state.deficitCount,
-            List.copyOf(state.recentOps)
+            List.copyOf(state.recentOps), state.supply
         );
         state.cachedReceipt = built;
         return built;
@@ -484,6 +530,7 @@ public final class OperationJournal {
     private static void appendRecent(JobState state, OperationReceiptView op) {
         state.recentOps.addLast(op);
         while (state.recentOps.size() > MAX_RECENT_OPS) {
+            state.historyTruncated = true;
             state.recentOps.removeFirst();
         }
     }

@@ -11,17 +11,9 @@ import dev.ftb.mods.ftbquests.quest.reward.ChoiceReward;
 import dev.ftb.mods.ftbteams.api.FTBTeamsAPI;
 import dev.ftb.mods.ftbteams.api.Team;
 import dev.ftb.mods.ftbteams.data.PartyTeam;
-import io.netty.channel.Channel;
-import io.netty.channel.embedded.EmbeddedChannel;
-import io.netty.util.AttributeKey;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.core.BlockPos;
-import net.minecraft.network.Connection;
-import net.minecraft.network.ConnectionProtocol;
-import net.minecraft.network.PacketSendListener;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.protocol.Packet;
-import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraftforge.common.MinecraftForge;
@@ -29,8 +21,6 @@ import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.ServerChatEvent;
 import net.minecraftforge.fml.common.Mod;
 
-import java.net.InetSocketAddress;
-import java.net.SocketAddress;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -40,31 +30,6 @@ import java.util.UUID;
 @Mod("probe88")
 public class Probe88 {
     private static final UUID OWNER = UUID.fromString(System.getProperty("probe88.owner"));
-
-    // The second synthetic player participates in normal server-side team and inventory events.
-    private static class Local extends Connection {
-        final EmbeddedChannel channel = new EmbeddedChannel();
-
-        Local() {
-            super(PacketFlow.SERVERBOUND);
-            channel.pipeline().addLast("packet_handler", this);
-            channel.attr(AttributeKey.valueOf("fml:netversion")).set("FML3");
-            channel.attr(Connection.f_129461_).set(ConnectionProtocol.PLAY);
-        }
-
-        public Channel channel() { return channel; }
-        public SocketAddress m_129523_() { return InetSocketAddress.createUnresolved("127.0.0.1", 0); }
-        public void m_129512_(Packet<?> packet) {}
-        public void m_243124_(Packet<?> packet, PacketSendListener listener) {
-            if (listener != null) listener.m_243096_();
-        }
-        public boolean m_129536_() { return channel.isOpen(); }
-        public boolean m_129531_() { return true; }
-        public void m_129483_() {}
-        public void m_129541_() {}
-        public void m_129540_() {}
-        public void m_129507_(Component reason) { channel.close(); }
-    }
 
     public Probe88() {
         MinecraftForge.EVENT_BUS.addListener(this::register);

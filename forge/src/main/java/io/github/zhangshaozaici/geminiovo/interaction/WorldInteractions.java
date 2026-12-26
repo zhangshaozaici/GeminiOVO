@@ -6,6 +6,7 @@ import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
+import io.github.zhangshaozaici.geminiovo.perception.SpaceCheck;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
@@ -38,7 +39,9 @@ import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.common.ForgeHooks;
 import net.minecraftforge.common.capabilities.ForgeCapabilities;
+import net.minecraftforge.eventbus.api.Event;
 import net.minecraftforge.fluids.FluidStack;
 import net.minecraftforge.fluids.capability.IFluidHandler;
 import net.minecraftforge.registries.ForgeRegistries;
@@ -154,6 +157,8 @@ public final class WorldInteractions {
         public final int sequence;
         public final String initialToolId;
         public final int initialHotbarSlot;
+        private ItemStack pressedStack;
+        private ItemStack initialStack;
         public float progress;
         public boolean started;
         public int ticksElapsed;
@@ -244,8 +249,18 @@ public final class WorldInteractions {
         @Nullable String beforeBlockId,
         @Nullable String expectedAfterBlockId,
         boolean placedSideEffect,
-        @Nullable BlockChange change
+        @Nullable BlockChange change,
+        boolean rejectedUnchanged
     ) {
+        public ActionResult(Status status, String detail, @Nullable String beforeBlockId,
+                            @Nullable String expectedAfterBlockId, boolean placedSideEffect, @Nullable BlockChange change) {
+            this(status, detail, beforeBlockId, expectedAfterBlockId, placedSideEffect, change, false);
+        }
+
+        public ActionResult withDetail(String text) {
+            return new ActionResult(status, text, beforeBlockId, expectedAfterBlockId, placedSideEffect, change, rejectedUnchanged);
+        }
+
         public ActionResult(Status status, String detail, @Nullable String beforeBlockId,
                             @Nullable String expectedAfterBlockId, boolean placedSideEffect) {
             this(status, detail, beforeBlockId, expectedAfterBlockId, placedSideEffect, null);
@@ -438,9 +453,14 @@ public final class WorldInteractions {
         String currentToolId = PacketEvidenceBus.itemIdOf(companion.getMainHandItem());
         int currentHotbarSlot = companion.getInventory().selected;
         if (existingSession != null && existingSession.started
-            && (!existingSession.targetPos.equals(pos)
-                || !Objects.equals(existingSession.initialToolId, currentToolId)
-                || existingSession.initialHotbarSlot != currentHotbarSlot)) {
+            && (existingSession.initialHotbarSlot != currentHotbarSlot
+                || existingSession.pressedStack != companion.getMainHandItem()
+                || !ItemStack.matches(existingSession.initialStack, companion.getMainHandItem()))) {
+            abortBlockBreak(companion, level, existingSession);
+            return new BreakTickResult(Status.ABORTED,
+                "Tool changed mid-break; inspect inventory and aim before starting a new break", null);
+        }
+        if (existingSession != null && existingSession.started && !existingSession.targetPos.equals(pos)) {
             abortBlockBreak(companion, level, existingSession);
             existingSession = null;
         }
@@ -504,6 +524,8 @@ public final class WorldInteractions {
             companion.swing(InteractionHand.MAIN_HAND, true);
             int seq = ACTION_SEQ.getAndIncrement();
             BreakSession session = new BreakSession(pos, effectiveFace, currentBlockId, seq, currentToolId, currentHotbarSlot);
+            session.pressedStack = companion.getMainHandItem();
+            session.initialStack = session.pressedStack.copy();
             companion.gameMode.handleBlockBreakAction(
                 mcPos,
                 ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK,
@@ -669,6 +691,17 @@ public final class WorldInteractions {
     }
 
     @Nullable
+    public static PrecheckResult spaceDenial(
+        ServerLevel level, AccessPolicy policy, CompanionPlayer companion, BlockPosDto pos
+    ) {
+        var current = SpaceCheck.inspect(level, policy, companion, pos, true);
+        if (current.usable()) return null;
+        var status = "protected".equals(current.state()) || "unreadable".equals(current.state())
+            ? Status.PROTECTION_DENIED : Status.FAILED;
+        return new PrecheckResult(status, "Placement space: " + current.state(), null, null);
+    }
+
+    @Nullable
     public static PrecheckResult placementHandDenial(ItemStack held, InteractionHand hand, @Nullable String expectedItemId) {
         if (held.isEmpty() || !(held.getItem() instanceof BlockItem)) {
             return new PrecheckResult(Status.FAILED, "No BlockItem held in " + hand.name(), null, null);
@@ -767,6 +800,16 @@ public final class WorldInteractions {
         @Nullable TargetReachPolicy.HitCandidate verifiedLookHit,
         Map<String,String> expected, boolean autoSecondaryUse
     ) {
+        return placeBlockWithHit(level, companion, accessPolicy, placePos, face, hand, remainingPlaceBudget,
+            expectedItemId, verifiedLookHit, expected, autoSecondaryUse, false);
+    }
+
+    public static ActionResult placeBlockWithHit(
+        ServerLevel level, CompanionPlayer companion, AccessPolicy accessPolicy, BlockPosDto placePos,
+        @Nullable Direction face, InteractionHand hand, int remainingPlaceBudget, @Nullable String expectedItemId,
+        @Nullable TargetReachPolicy.HitCandidate verifiedLookHit, Map<String,String> expected,
+        boolean autoSecondaryUse, boolean requireSpace
+    ) {
         PlacePlan plan = planPlace(level, companion, accessPolicy, placePos, face, hand,
             remainingPlaceBudget, expectedItemId, verifiedLookHit);
         PrecheckResult check = plan.precheck();
@@ -788,7 +831,7 @@ public final class WorldInteractions {
         AbstractContainerMenu previousMenu = companion.containerMenu;
         try {
             if (autoSecondaryUse) companion.setShiftKeyDown(true);
-            if (!expected.isEmpty()) {
+            if (requireSpace || !expected.isEmpty()) {
                 BlockItem item = (BlockItem) held.getItem();
                 BlockPlaceContext context = item.updatePlacementContext(new BlockPlaceContext(companion, hand, held, hit));
                 if (context == null || !context.getClickedPos().equals(mcPos))
@@ -796,6 +839,10 @@ public final class WorldInteractions {
                 BlockState preview = item.getBlock().getStateForPlacement(context);
                 String mismatch = stateMismatch(preview, expected);
                 if (mismatch != null) return new ActionResult(Status.FAILED, "Placement preview: " + mismatch, null, null);
+            }
+            if (requireSpace) {
+                var denied = spaceDenial(level, accessPolicy, companion, placePos);
+                if (denied != null) return new ActionResult(denied.status(), denied.detail(), null, null);
             }
             result = companion.gameMode.useItemOn(companion, level, held, hand, hit);
         } finally {
@@ -897,7 +944,7 @@ public final class WorldInteractions {
             return true;
         }
         return !(item instanceof BlockItem)
-            && held.getCapability(ForgeCapabilities.FLUID_HANDLER_ITEM).isPresent();
+            && (held.getUseDuration() > 0 || held.getCapability(ForgeCapabilities.FLUID_HANDLER_ITEM).isPresent());
     }
 
     @Nullable
@@ -1038,6 +1085,92 @@ public final class WorldInteractions {
         return useBlockWithHit(level, companion, accessPolicy, pos, face, active, remainingPlaceBudget, actual);
     }
 
+    /**
+     * A tap uses the Forge START hook and the native attack callback, without arming
+     * ServerPlayerGameMode's multi-tick destroy progress. STOP would finish mining or
+     * schedule a delayed break, so release the Forge input with ABORT instead.
+     */
+    public static ActionResult leftClickBlock(
+        ServerLevel level, CompanionPlayer player, AccessPolicy policy, BlockPosDto pos, Direction face,
+        @Nullable BlockAim aim, int breakBudget, BooleanSupplier current
+    ) {
+        BlockPos target = pos.toBlockPos();
+        if (!level.hasChunkAt(target) || policy.isBlockProtectedForModify(level, pos)
+            || policy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED
+            || !level.mayInteract(player, target)
+            || player.blockActionRestricted(level, target, player.gameMode.getGameModeForPlayer())) {
+            return new ActionResult(Status.PROTECTION_DENIED, "Left click denied at " + pos.key(), null, null);
+        }
+        BlockState before = level.getBlockState(target);
+        String id = blockIdOf(before);
+        boolean instant = player.gameMode.isCreative() || before.getDestroyProgress(player, level, target) >= 1.0F;
+        if (instant && breakBudget <= 0) {
+            return new ActionResult(Status.BUDGET_EXHAUSTED, "Instant break requires break_budget", id, null);
+        }
+        if (instant && wouldBreakRemoveOwnSupport(level, player, target)) {
+            return new ActionResult(Status.FAILED, "Instant break would remove companion footing", id, null);
+        }
+        BooleanSupplier onTarget = () -> level.hasChunkAt(target) && player.serverLevel() == level
+            && !player.isRemoved() && !player.isUsingItem() && player.containerMenu == player.inventoryMenu
+            && player.inventoryMenu.getCarried().isEmpty() && current.getAsBoolean()
+            && !policy.isBlockProtectedForModify(level, pos)
+            && policy.checkContainerAccess(level, pos) == AccessPolicy.ContainerAccess.ALLOWED
+            && level.mayInteract(player, target)
+            && !player.blockActionRestricted(level, target, player.gameMode.getGameModeForPlayer())
+            && player.canReach(target, 0.0D)
+            && TargetReachPolicy.resolveLookHitLive(level, player, TargetReachPolicy.ActionKind.BREAK,
+                pos, null, face, MAX_INTERACT_REACH, ClipContext.Fluid.NONE, null, aim).reachable();
+        if (before.isAir() || !onTarget.getAsBoolean()) {
+            return new ActionResult(Status.ABORTED, "Left click lost its target or hand", id, null);
+        }
+        CompoundTag data = snapshotBlockEntityTag(level, target);
+        long inventory = snapshotInventoryFingerprint(player);
+        AbstractContainerMenu menu = player.containerMenu;
+        AABB dropArea = new AABB(target).inflate(0.6);
+        List<ItemEntity> drops = level.getEntitiesOfClass(ItemEntity.class, dropArea);
+        boolean accepted = false;
+        boolean destroyed = false;
+        player.swing(InteractionHand.MAIN_HAND, true);
+        try {
+            var start = ForgeHooks.onLeftClickBlock(player, target, face, ServerboundPlayerActionPacket.Action.START_DESTROY_BLOCK);
+            if (!start.isCanceled() && start.getResult() != Event.Result.DENY && start.getUseBlock() != Event.Result.DENY
+                && onTarget.getAsBoolean()) {
+                if (!player.gameMode.isCreative()) before.attack(level, target, player);
+                accepted = !instant;
+                // A Forge listener or attack can replace the block, hand or native permission.
+                // Never apply the original mining decision to the new situation.
+                if (instant && level.hasChunkAt(target)
+                    && (player.gameMode.isCreative() || before.getDestroyProgress(player, level, target) >= 1.0F)
+                    && onTarget.getAsBoolean() && !wouldBreakRemoveOwnSupport(level, player, target)) {
+                    destroyed = player.gameMode.destroyBlock(target);
+                }
+            }
+        } finally {
+            if (!destroyed) {
+                ForgeHooks.onLeftClickBlock(player, target, face, ServerboundPlayerActionPacket.Action.ABORT_DESTROY_BLOCK);
+            }
+        }
+        player.inventoryMenu.broadcastChanges();
+        if (!level.hasChunkAt(target)) {
+            return new ActionResult(Status.UNKNOWN_EFFECT, "Chunk unloaded after left click", id, null);
+        }
+        BlockState after = level.getBlockState(target);
+        // A listener may consume the tap and cancel mining after changing a block entity or the player's inventory.
+        List<String> changes = new ArrayList<>();
+        if (!after.equals(before)) changes.add("block_changed");
+        if (!Objects.equals(data, snapshotBlockEntityTag(level, target))) changes.add("block_entity_changed");
+        if (inventory != snapshotInventoryFingerprint(player)) changes.add("inventory_changed");
+        if (menu != player.containerMenu) changes.add("opened_menu");
+        if (hasNewDrop(level, dropArea, drops)) changes.add("item_spawned");
+        if (!changes.isEmpty()) {
+            return new ActionResult(Status.COMPLETED_ACTION,
+                "Left click verified (" + String.join(",", changes) + ") at " + pos.key(), id, null, false,
+                after.equals(before) ? null : BlockChange.capture(AccessPolicy.dimensionIdOf(level), pos, before, after));
+        }
+        return new ActionResult(accepted ? Status.OK : Status.FAILED,
+            accepted ? "Left click released without a visible change" : "Left click interrupted or denied", id, null);
+    }
+
     public static ActionResult useBlockWithHit(
         ServerLevel level, CompanionPlayer companion, AccessPolicy accessPolicy, BlockPosDto pos,
         @Nullable Direction face, @Nullable InteractionHand hand, int remainingPlaceBudget,
@@ -1106,6 +1239,7 @@ public final class WorldInteractions {
             return new ActionResult(Status.FAILED, "Hand changed before use_block", check.beforeBlockId(), null);
         }
         InteractionResult result = companion.gameMode.useItemOn(companion, level, held, effectiveHand, hit);
+        boolean rejected = result == InteractionResult.FAIL;
         companion.inventoryMenu.broadcastChanges();
         if (companion.containerMenu != null) {
             companion.containerMenu.broadcastChanges();
@@ -1120,12 +1254,10 @@ public final class WorldInteractions {
 
         if (changes.isEmpty() && hasNewDrop(level, dropArea, dropsBefore)) changes.add("item_spawned");
 
-        // Vanilla parity: when useItemOn returns PASS with zero effect for fluid/surface items
-        // (empty/filled buckets, glass bottles, lily pads, boats, fluid containers), fall through
-        // once to Item.use() along the already-verified live crosshair (never double-clicking).
-        if (changes.isEmpty() && result == InteractionResult.PASS && canFallbackToItemUse) {
+        // PASS can itself start native use. Never press a second time after that transition.
+        if (changes.isEmpty() && !companion.isUsingItem() && result == InteractionResult.PASS && canFallbackToItemUse) {
             ItemStack currentHeld = companion.getItemInHand(effectiveHand);
-            if (!companion.isRemoved()
+            if (!companion.isRemoved() && currentHeld == held
                 && !currentHeld.isEmpty()
                 && PacketEvidenceBus.captureItemStack(-1, currentHeld).equals(handBefore)) {
                 result = companion.gameMode.useItem(companion, level, currentHeld, effectiveHand);
@@ -1152,7 +1284,7 @@ public final class WorldInteractions {
                 null
             );
         }
-        if (changes.isEmpty() && result.consumesAction()) {
+        if (changes.isEmpty() && (result.consumesAction() || companion.isUsingItem())) {
             // Vanilla accepted the input. No observed change can be credited to a repeat loop.
             return new ActionResult(Status.OK, "use_block accepted without a visible change at " + pos.key(),
                 check.beforeBlockId(), null);
@@ -1189,13 +1321,15 @@ public final class WorldInteractions {
                 change
             );
         }
-        return new ActionResult(
-            Status.FAILED,
-            "useItemOn caused no change at " + pos.key() + " (" + result + ")",
-            check.beforeBlockId(),
-            null,
-            placedSideEffect
-        );
+        // PASS (even with a later failed air-use), acceptance and incomplete reads never authorize another click.
+        boolean complete = !targetBefore.hasBlockEntity() || beBefore != null;
+        for (int i = 0; i < dirs.length && complete; i++) {
+            complete = neighborsBefore[i] != null && level.hasChunkAt(mcPos.relative(dirs[i]));
+        }
+        return new ActionResult(Status.FAILED, "useItemOn caused no change at " + pos.key() + " (" + result + ")",
+            check.beforeBlockId(), null, placedSideEffect, null, rejected && complete && !placedSideEffect
+                && !companion.isUsingItem() && held == companion.getItemInHand(effectiveHand)
+                && companion.containerMenu == companion.inventoryMenu && companion.inventoryMenu.getCarried().isEmpty());
     }
 
     private static boolean hasNewDrop(ServerLevel level, AABB area, List<ItemEntity> before) {

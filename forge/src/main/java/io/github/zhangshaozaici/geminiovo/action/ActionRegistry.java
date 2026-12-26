@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.action;
 
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
+import io.github.zhangshaozaici.geminiovo.quest.TeamInvitations;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
@@ -16,13 +17,19 @@ import java.util.function.Function;
 import java.util.function.UnaryOperator;
 
 /**
- * Single source of truth for all 29 GeminiOVO plan step types.
+ * Single source of truth for all available GeminiOVO plan step types.
  * Declares execution metadata, validation rules, default canonicalization, and tool descriptions.
  */
 public final class ActionRegistry {
 
     public static final int MAX_NESTING_DEPTH = 6;
-    public static final String DEFINITION_VERSION = "1.2.0";
+    public static final String DEFINITION_VERSION = "1.4.0";
+    public static final List<String> BLOCK_BUTTONS = List.of("right", "left");
+
+    /** Input shorthand only. Both spellings are normalized before validation and request deduplication. */
+    public static String canonicalInputType(String type) {
+        return "left_click_block".equals(type) ? "use_block" : type;
+    }
 
     private record ActionMetadata(
         List<String> requiredParams,
@@ -64,7 +71,7 @@ public final class ActionRegistry {
         "mainhand", "offhand", "head", "chest", "legs", "feet", "auto"
     );
     private static final Set<String> VALID_USE_END_MODES = Set.of("release", "cancel", "hold");
-    private static final Set<String> AUTO_EQUIP_ACTIONS = Set.of("break_block", "place_block", "harvest_blocks");
+    private static final Set<String> AUTO_EQUIP_ACTIONS = Set.of("break_block", "place_block", "harvest_blocks", "use_block");
     private static final Set<String> SKIP_IF_AIR_ACTIONS = Set.of("break_block", "harvest_blocks");
     public static final Set<String> SKIPPABLE_ON_FAIL_ACTIONS = Set.of("break_block", "harvest_blocks");
     public static final Set<String> LOCAL_WATCH_WAKE_TYPES = Set.of(
@@ -183,7 +190,8 @@ public final class ActionRegistry {
                 s.hand(),
                 s.clickType()
             ),
-            "Take or put items between the open container and companion inventory."
+            "Take or put count items. Set allow_partial=false to preflight all stock and destination space. "
+                + "Check supply.confirmed and supply.remaining before continuing. Unconfirmed clicks must not be retried."
         ));
         register(m, new ActionSpec(
             "drop_item", "inventory", false, true, false, true, false, false,
@@ -195,7 +203,8 @@ public final class ActionRegistry {
             "deliver_to_owner", "inventory", false, true, false, true, false, false,
             ActionRegistry::validateItemAndCount,
             s -> s.count() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), 1, s.hand(), s.clickType()) : s,
-            "Move near the bound owner and toss items with pickup attribution."
+            "Toss near the bound owner. Only delivery.received counts as delivered. Wait up to max_wait_ticks. "
+                + "Set allow_partial=false to require the full stock before throwing."
         ));
         register(m, new ActionSpec(
             "say", "communication", false, false, false, false, false, false,
@@ -237,19 +246,20 @@ public final class ActionRegistry {
             "break_block", "world", false, false, true, true, true, false,
             ActionRegistry::validateRequirePos,
             UnaryOperator.identity(),
-            "Break an unprotected block using break_budget. ensure=true skips existing air and rechecks at settlement. on_fail='skip' handles a miss before any write."
+            "Break an unprotected block using break_budget. auto_equip=true chooses a usable tool, optionally of exact item_id. ensure=true skips existing air and rechecks at settlement. on_fail='skip' handles a miss before any write."
         ));
         register(m, new ActionSpec(
             "place_block", "world", false, true, true, true, false, true,
             ActionRegistry::validatePlaceBlock,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Place into pos using place_budget. Optional face plus aim {u,v,tolerance?,yaw?,yaw_tolerance?,pitch?,pitch_tolerance?} on support. expect_state is a map of property strings, checked before and after. ensure=true skips matching item_id block and properties, rechecks at settlement."
+            "Place into pos using place_budget. For a dry supported cell from observe(scope=space), use face=up and require_space=true. Optional face plus aim {u,v,tolerance?,yaw?,yaw_tolerance?,pitch?,pitch_tolerance?} on support. expect_state is a map of property strings, checked before and after. ensure=true skips matching item_id block and properties, rechecks at settlement."
         ));
         register(m, new ActionSpec(
             "use_block", "world", false, true, true, true, false, false,
-            ActionRegistry::validateUseBlock,
+            ActionRegistry::validateBlockClick,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Right-click pos. use_ticks repeats every 4 ticks after verified changes only. item_id requires that held item. empty_hand=true instead keeps the main hand empty via a free slot, even after pickups. Stop on target/menu changes or unexpected hand changes. Optional face plus aim uses block-local u,v (N/S=x,y E/W=z,y up/down=x,z), tolerance defaults to 1/16. View limits in degrees."
+            "button=left taps pos once with the main hand, releases immediately, and needs break_budget for instant mining. "
+                + "Use break_block for sustained mining. button=right (default) right-clicks pos. For right clicks only, use_ticks holds native use until release (default) or cancel, otherwise repeats each 4 ticks after verified changes. item_id requires that held item. For one main-hand click, auto_equip=true selects a usable tool of that exact ID and allows one distinct spare only after verified rejection. empty_hand=true instead keeps the main hand empty via a free slot, even after pickups. Stop on target/menu changes or unexpected hand changes. Optional face plus aim uses block-local u,v (N/S=x,y E/W=z,y up/down=x,z), tolerance defaults to 1/16. View limits in degrees."
         ));
         register(m, new ActionSpec(
             "select_hotbar", "inventory", false, true, false, false, false, false,
@@ -292,7 +302,7 @@ public final class ActionRegistry {
             "use_entity", "world", false, false, true, true, false, false,
             ActionRegistry::validateUseEntity,
             s -> s.hand() == null ? withDefaults(s, s.range(), s.sprint(), s.direction(), s.count(), "main_hand", s.clickType()) : s,
-            "Interact with a targeted entity by entity_uuid or entity_type."
+            "Interact with an entity. If the click starts native use, hold for use_ticks, then release or cancel."
         ));
         register(m, new ActionSpec(
             "sleep", "survival", false, false, true, false, false, false,
@@ -331,9 +341,17 @@ public final class ActionRegistry {
             "collect_drops", "world", false, false, false, false, false, false,
             ActionRegistry::validateCollectDrops,
             UnaryOperator.identity(),
-            "Walk to safe reachable nearby dropped items (ItemEntity) within radius (1..16, default 6) and pick them up via vanilla touch."
+            "Walk to safe reachable nearby dropped items (ItemEntity) within radius (1..16, default 6) and pick them up via vanilla touch. "
+                + "Optional count requires item_id or item_tag and sets a minimum main inventory total. "
+                + "Without count this is a best-effort sweep."
         ));
 
+        if (TeamInvitations.available()) register(m, new ActionSpec(
+            "accept_team_invite", "teams", false, false, true, true, false, false,
+            ActionRegistry::validateTeamInvitation, UnaryOperator.identity(),
+            "After the bound owner's explicit approval, accept their party invitation from observe(scope=teams). "
+                + "Progress may merge and claim quotas may change. Leaving may not undo this."
+        ));
         REGISTRY = Collections.unmodifiableMap(m);
         METADATA = buildMetadata();
     }
@@ -355,14 +373,24 @@ public final class ActionRegistry {
             Map.of("auto_approach", true), List.of(), Map.of("id", "o1", "type", "open_container", "pos", pos)));
         md.put("close_container", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "c1", "type", "close_container")));
-        md.put("transfer_item", new ActionMetadata(List.of("item_id|item_tag"), Map.of("direction", "take", "count", 1), List.of(),
+        md.put("transfer_item", new ActionMetadata(List.of("item_id|item_tag"),
+            List.of("pos", "direction", "count", "allow_partial", "shortage_policy", "expected_menu_gen", "confirm_ambiguous", "from_step_ref"),
+            Map.of("direction", "take", "count", 1, "allow_partial", true), List.of(),
             Map.of("id", "t1", "type", "transfer_item", "direction", "take", "item_id", "minecraft:oak_log", "count", 4)));
-        md.put("drop_item", new ActionMetadata(List.of("item_id|item_tag"), Map.of("count", 1), List.of(),
+        md.put("drop_item", new ActionMetadata(List.of("item_id|item_tag"),
+            List.of("count", "allow_partial", "shortage_policy", "from_step_ref"),
+            Map.of("count", 1, "allow_partial", true), List.of(),
             Map.of("id", "d1", "type", "drop_item", "item_id", "minecraft:cobblestone", "count", 1)));
-        md.put("deliver_to_owner", new ActionMetadata(List.of("item_id|item_tag"), List.of("allow_clear", "allow_place"), Map.of("count", 1), List.of(),
+        md.put("deliver_to_owner", new ActionMetadata(List.of("item_id|item_tag"),
+            List.of("count", "allow_partial", "shortage_policy", "max_wait_ticks", "allow_clear", "allow_place", "from_step_ref", "dimension_id"),
+            Map.of("count", 1, "allow_partial", true, "max_wait_ticks", 160), List.of(),
             Map.of("id", "dl1", "type", "deliver_to_owner", "item_id", "minecraft:oak_log", "count", 1)));
         md.put("say", new ActionMetadata(List.of("text"), List.of("reply_to"),
             Map.of(), List.of(), Map.of("id", "s1", "type", "say", "text", "done")));
+        if (isKnown("accept_team_invite")) md.put("accept_team_invite", new ActionMetadata(
+            List.of("invitation_id", "owner_authorized"), Map.of(), List.of(),
+            Map.of("id", "accept", "type", "accept_team_invite", "invitation_id", "<teams.invitation_id>",
+                "owner_authorized", true)));
         md.put("wait", new ActionMetadata(List.of(),
             List.of("ticks", "wake_on", "max_wait_ticks", "range", "pos", "radius", "block_ids", "entity_type", "entity_uuid", "item_id", "item_tag", "dimension_id"),
             Map.of("ticks", 1), List.of(), Map.of("id", "w1", "type", "wait", "ticks", 10)));
@@ -378,16 +406,17 @@ public final class ActionRegistry {
             Map.of("click_type", "PICKUP"), List.of(),
             Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
         md.put("break_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "aim", "ensure", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_clear", "allow_place"),
+            List.of("face", "aim", "ensure", "item_id", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_clear", "allow_place"),
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
             List.of(), Map.of("id", "bb1", "type", "break_block", "pos", pos)));
         md.put("place_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "aim", "expect_state", "ensure", "item_id", "hand", "sneak", "auto_approach", "auto_equip", "allow_clear", "allow_place"),
+            List.of("face", "aim", "expect_state", "ensure", "require_space", "item_id", "hand", "sneak", "auto_approach", "auto_equip", "allow_clear", "allow_place"),
             Map.of("hand", "main_hand", "auto_approach", true, "auto_equip", false),
-            List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand")));
+            List.of(), Map.of("id", "pb1", "type", "place_block", "pos", pos, "hand", "main_hand",
+                "face", "up", "require_space", true)));
         md.put("use_block", new ActionMetadata(List.of("pos"),
-            List.of("face", "aim", "hand", "item_id", "empty_hand", "sneak", "auto_approach", "allow_clear", "allow_place", "use_ticks", "end_mode"),
-            Map.of("hand", "main_hand", "auto_approach", true),
+            List.of("button", "face", "aim", "hand", "item_id", "empty_hand", "sneak", "auto_approach", "auto_equip", "allow_clear", "allow_place", "use_ticks", "end_mode"),
+            Map.of("button", "right", "hand", "main_hand", "auto_approach", true, "auto_equip", false, "end_mode", "release"),
             List.of(), Map.of("id", "ub1", "type", "use_block", "pos", pos, "face", "north", "hand", "main_hand")));
         md.put("select_hotbar", new ActionMetadata(List.of("hotbar_slot"), Map.of(), List.of(),
             Map.of("id", "sh1", "type", "select_hotbar", "hotbar_slot", 0)));
@@ -398,8 +427,10 @@ public final class ActionRegistry {
         md.put("craft", new ActionMetadata(List.of("recipe_id|item_id|item_tag"), List.of("count", "auto_approach", "allow_clear", "allow_place"),
             Map.of("count", 1, "auto_approach", true), List.of(),
             Map.of("id", "cr1", "type", "craft", "item_id", "minecraft:oak_planks", "count", 4)));
-        md.put("smelt", new ActionMetadata(List.of("recipe_id|item_id|item_tag"), List.of("count", "auto_approach", "allow_clear", "allow_place"),
-            Map.of("count", 1, "auto_approach", true), List.of(),
+        md.put("smelt", new ActionMetadata(List.of("recipe_id|item_id|item_tag"),
+            List.of("count", "fuel_item_id", "max_wait_ticks", "allow_partial", "shortage_policy", "expected_menu_gen",
+                "auto_approach", "allow_clear", "allow_place"),
+            Map.of("count", 1, "auto_approach", true, "allow_partial", true), List.of(),
             Map.of("id", "sm1", "type", "smelt", "item_id", "minecraft:iron_ingot", "count", 1)));
         md.put("eat", new ActionMetadata(List.of(), Map.of("hand", "main_hand"), List.of(),
             Map.of("id", "ea1", "type", "eat", "hand", "main_hand")));
@@ -408,8 +439,8 @@ public final class ActionRegistry {
             Map.of("range", 3.0, "auto_approach", true), List.of(),
             Map.of("id", "ae1", "type", "attack_entity", "entity_type", "minecraft:zombie", "range", 3.0)));
         md.put("use_entity", new ActionMetadata(List.of("entity_uuid|entity_type"),
-            List.of("hand", "auto_approach", "allow_clear", "allow_place"),
-            Map.of("hand", "main_hand", "auto_approach", true), List.of(),
+            List.of("hand", "auto_approach", "allow_clear", "allow_place", "use_ticks", "end_mode"),
+            Map.of("hand", "main_hand", "auto_approach", true, "end_mode", "release"), List.of(),
             Map.of("id", "ue1", "type", "use_entity", "entity_type", "minecraft:villager", "hand", "main_hand")));
         md.put("sleep", new ActionMetadata(List.of(), List.of("pos", "max_wait_ticks", "auto_approach", "allow_clear", "allow_place"),
             Map.of("auto_approach", true), List.of(), Map.of("id", "sl1", "type", "sleep", "pos", pos)));
@@ -430,7 +461,7 @@ public final class ActionRegistry {
             Map.of("slot", "mainhand"), List.of(),
             Map.of("id", "eq1", "type", "equip_item", "item_id", "minecraft:iron_axe", "slot", "mainhand")));
         md.put("collect_drops", new ActionMetadata(List.of(),
-            List.of("pos", "radius", "item_id", "item_tag", "max_wait_ticks"),
+            List.of("pos", "radius", "item_id", "item_tag", "count", "max_wait_ticks"),
             Map.of("radius", 6, "max_wait_ticks", 100), List.of(),
             Map.of("id", "cd1", "type", "collect_drops", "radius", 6)));
         return Collections.unmodifiableMap(md);
@@ -456,7 +487,7 @@ public final class ActionRegistry {
     }
 
     public static boolean requiresPosition(String type) {
-        ActionMetadata metadata = METADATA.get(type);
+        ActionMetadata metadata = METADATA.get(canonicalInputType(type));
         return metadata != null && metadata.requiredParams().contains("pos");
     }
 
@@ -470,11 +501,13 @@ public final class ActionRegistry {
 
     public static Map<String, Object> describeActions(@Nullable String query, boolean summary) {
         String normalized = (query == null || query.isBlank()) ? null : query.trim().toLowerCase(Locale.ROOT);
+        String canonical = canonicalInputType(normalized);
+        boolean alias = !Objects.equals(canonical, normalized);
         List<ActionSpec> selected = new ArrayList<>();
         if (normalized == null) {
             selected.addAll(REGISTRY.values());
         } else {
-            ActionSpec exact = REGISTRY.get(normalized);
+            ActionSpec exact = REGISTRY.get(canonical);
             if (exact != null) {
                 selected.add(exact);
             } else {
@@ -489,26 +522,49 @@ public final class ActionRegistry {
         for (ActionSpec spec : selected) {
             ActionMetadata meta = METADATA.get(spec.type());
             Map<String, Object> item = new LinkedHashMap<>();
-            item.put("type", spec.type());
+            item.put("type", alias ? normalized : spec.type());
+            if (alias) item.put("alias_for", canonical);
+            if ("use_block".equals(spec.type())) item.put("buttons", alias ? List.of("left") : BLOCK_BUTTONS);
             item.put("category", spec.category());
+            if (summary && !spec.type().equals(canonical)) {
+                entries.add(item);
+                continue;
+            }
+            item.put("required_params", meta.requiredParams());
+            var defaults = new LinkedHashMap<>(meta.defaults());
+            var optional = meta.optionalParams();
+            if (alias) {
+                var rightOnly = Set.of("use_ticks", "end_mode", "auto_equip");
+                optional = optional.stream().filter(k -> !rightOnly.contains(k)).toList();
+                defaults.keySet().removeAll(rightOnly);
+                defaults.put("button", "left");
+            }
+            item.put("optional_params", optional);
+            if (TRAVERSAL_ACTIONS.contains(spec.type())) {
+                defaults.put("allow_clear", false);
+                defaults.put("allow_place", false);
+            }
+            item.put("defaults", defaults);
+            item.put("requires_break_budget", spec.requiresBreakBudget());
+            item.put("requires_place_budget", spec.requiresPlaceBudget());
             if (summary) {
                 entries.add(item);
                 continue;
             }
-            item.put("description", spec.toolDescription());
-            item.put("required_params", meta == null ? List.of() : meta.requiredParams());
-            item.put("optional_params", meta == null ? List.of() : meta.optionalParams());
-            item.put("defaults", meta == null ? Map.of() : meta.defaults());
-            item.put("mutual_exclusions", meta == null ? List.of() : meta.mutualExclusions());
+            item.put("description", alias ? "Alias for use_block button=left. Tap once with the main hand. "
+                + "Instant mining requires break_budget." : spec.toolDescription());
+            item.put("mutual_exclusions", meta.mutualExclusions());
             item.put("mutates_container", spec.mutatesContainer());
             item.put("mutates_inventory", spec.mutatesInventory());
             item.put("mutates_world", spec.mutatesWorld());
             item.put("mutates_entity", spec.mutatesEntity());
             item.put("unsafe_to_preempt", spec.unsafeToPreempt());
-            item.put("requires_break_budget", spec.requiresBreakBudget());
-            item.put("requires_place_budget", spec.requiresPlaceBudget());
             item.put("skippable_on_fail", isSkippableOnFail(spec.type()));
-            item.put("example", meta == null ? Map.of("id", "s1", "type", spec.type()) : meta.example());
+            if (alias) {
+                var example = new LinkedHashMap<>(meta.example());
+                example.put("type", normalized);
+                item.put("example", example);
+            } else item.put("example", meta.example());
             entries.add(item);
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -674,27 +730,41 @@ public final class ActionRegistry {
         return null;
     }
 
-    private static String validateUseBlock(PlanStepDto s) {
+    private static String validateBlockClick(PlanStepDto s) {
         if (s.targetPos() == null && !refAllowsOmittedPos(s)) {
-            return "use_block step '" + s.id() + "' requires pos";
+            return s.type() + " step '" + s.id() + "' requires pos";
         }
         if (s.face() != null && !VALID_FACES.contains(s.face().trim().toLowerCase(Locale.ROOT))) {
-            return "Invalid use_block face '" + s.face() + "'";
+            return "Invalid " + s.type() + " face '" + s.face() + "'";
         }
         if (s.hand() != null && !VALID_HANDS.contains(s.hand().trim().toLowerCase(Locale.ROOT))) {
-            return "Invalid use_block hand '" + s.hand() + "'";
+            return "Invalid " + s.type() + " hand '" + s.hand() + "'";
         }
         if (requiresEmptyHand(s) && ((s.hand() != null && !"main_hand".equalsIgnoreCase(s.hand().trim()))
             || s.itemId() != null || s.itemTag() != null)) {
-            return "use_block empty_hand=true requires main_hand without item_id or item_tag";
+            return s.type() + " empty_hand=true requires main_hand without item_id or item_tag";
         }
         if (s.itemTag() != null || (s.itemId() != null && !isExactResourceId(s.itemId()))) {
-            return "use_block requires an exact held item_id or empty_hand=true";
+            return s.type() + " requires an exact held item_id or empty_hand=true";
         }
-        if (s.useTicks() != null && s.useTicks() < 0) return "use_block requires non-negative use_ticks";
+        if (s.leftClickBlock() && (s.useTicks() != null || s.rawExtras().containsKey("end_mode")
+            || Boolean.TRUE.equals(s.autoEquip())
+            || (s.hand() != null && !"main_hand".equalsIgnoreCase(s.hand().trim())))) {
+            return "use_block button=left is a single main-hand tap without use_ticks, end_mode or auto_equip";
+        }
+        if (Boolean.TRUE.equals(s.autoEquip()) && (s.itemId() == null || requiresEmptyHand(s)
+            || (s.useTicks() != null && s.useTicks() != 0)
+            || (s.hand() != null && !"main_hand".equalsIgnoreCase(s.hand().trim())))) {
+            return "use_block auto_equip requires an exact tool item_id and a single main_hand click";
+        }
+        return validateClickDuration(s);
+    }
+
+    private static String validateClickDuration(PlanStepDto s) {
+        if (s.useTicks() != null && s.useTicks() < 0) return s.type() + " requires non-negative use_ticks";
         Object end = s.rawExtras().get("end_mode");
-        if (end != null && !"release".equals(end)) {
-            return "use_block ends on release. Use use_item for sustained hold or cancel";
+        if (end != null && !"release".equals(end) && !"cancel".equals(end)) {
+            return s.type() + " supports release or cancel. Use use_item for cross-step hold";
         }
         return null;
     }
@@ -937,6 +1007,15 @@ public final class ActionRegistry {
         return null;
     }
 
+    private static String validateTeamInvitation(PlanStepDto step) {
+        if (!Boolean.TRUE.equals(step.rawExtras().get("owner_authorized")))
+            return "Explicit approval from the bound owner is required for this invitation";
+        if (!(step.rawExtras().get("invitation_id") instanceof String id)
+            || !id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"))
+            return "Use the invitation_id from observe(scope=teams)";
+        return null;
+    }
+
     private static String validateEat(PlanStepDto s) {
         if (s.hand() != null && !VALID_HANDS.contains(s.hand().trim().toLowerCase(Locale.ROOT))) {
             return "Invalid eat hand '" + s.hand() + "'";
@@ -965,7 +1044,7 @@ public final class ActionRegistry {
         if (s.hand() != null && !VALID_HANDS.contains(s.hand().trim().toLowerCase(Locale.ROOT))) {
             return "Invalid use_entity hand '" + s.hand() + "'";
         }
-        return null;
+        return validateClickDuration(s);
     }
 
     static boolean requiresEmptyHand(PlanStepDto step) {
@@ -981,6 +1060,11 @@ public final class ActionRegistry {
         }
         if (s.allowPlace() != null && !TRAVERSAL_ACTIONS.contains(type)) {
             return type + " step '" + s.id() + "' does not support allow_place";
+        }
+        if (s.rawExtras().containsKey("require_space")
+            && (!"place_block".equals(type) || !"up".equalsIgnoreCase(s.face())
+                || !(s.rawExtras().get("require_space") instanceof Boolean))) {
+            return "require_space needs a boolean on place_block with face=up";
         }
         if (s.rawExtras().containsKey("empty_hand")
             && (!"use_block".equals(type) || !(s.rawExtras().get("empty_hand") instanceof Boolean))) {
@@ -1084,6 +1168,10 @@ public final class ActionRegistry {
     }
 
     private static String validateCollectDrops(PlanStepDto s) {
+        if (s.count() != null && (s.count() <= 0 || ((s.itemId() == null || s.itemId().isBlank())
+            && (s.itemTag() == null || s.itemTag().isBlank())))) {
+            return "collect_drops requires a positive count with item_id or item_tag";
+        }
         if (s.radius() != null && (s.radius() < 1 || s.radius() > 16)) {
             return "collect_drops step '" + s.id() + "' radius must be in 1..16";
         }

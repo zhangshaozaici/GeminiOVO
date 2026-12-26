@@ -289,6 +289,19 @@ class PlanAndControlTest {
     }
 
     @Test
+    fun `only the recipient at throw time can settle a delivery after rebinding`() {
+        val journal = OperationJournal()
+        val drop = UUID.randomUUID()
+        val recipient = UUID.randomUUID()
+        journal.beginDeliveryOp("j1", "deliver", "minecraft:coal", 3, 3, drop, 100L, recipient)
+        journal.onOwnerPickedUpDelivery(drop, "minecraft:coal", 1, 105L, UUID.randomUUID())
+        journal.onOwnerPickedUpDelivery(drop, "minecraft:coal", 1, 106L)
+        assertEquals(0, journal.buildJobReceipt("j1").deliveredCount())
+        journal.onOwnerPickedUpDelivery(drop, "minecraft:coal", 2, 110L, recipient)
+        assertEquals(2, journal.buildJobReceipt("j1").deliveredCount())
+    }
+
+    @Test
     fun `OperationJournal attributes owner pickups capped to droppedCount and tracks budgets`() {
         val journal = OperationJournal()
         val dropUuid = UUID.randomUUID()

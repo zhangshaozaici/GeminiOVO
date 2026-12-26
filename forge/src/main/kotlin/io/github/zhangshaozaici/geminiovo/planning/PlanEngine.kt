@@ -279,10 +279,10 @@ object PlanEngine {
 
     private fun advanceObjective(state: PlanState, input: PlanTickInput, ticks: Int): PlanTickOutput {
         val advice = input.objectiveAdvice
-        if (advice?.satisfied == true && input.latestReceipt.pendingUnknownCount() == 0)
+        if (advice?.satisfied == true && !input.latestReceipt.hasUnresolvedEffects())
             return finalizeCompletion(state, ticks)
         val reason = when {
-            advice == null || input.latestReceipt.pendingUnknownCount() > 0 -> PauseReason.UNKNOWN_EFFECTS
+            advice == null || input.latestReceipt.hasUnresolvedEffects() -> PauseReason.UNKNOWN_EFFECTS
             state.executedActionCount >= state.budget.maxSteps -> PauseReason.BUDGET_EXHAUSTED
             else -> advice.blocker
         }
@@ -311,6 +311,10 @@ object PlanEngine {
         nextTicks: Int,
         input: PlanTickInput
     ): PlanTickOutput {
+        // Exiting an exhausted loop neither probes the condition nor spends another action.
+        if (step.type == "loop" && (state.loopIterations[step.id] ?: 0) >= loopLimit(state, step)) {
+            return expandLoop(state, step, nextTicks, input)
+        }
         // Enforce step execution budget before starting next step
         if (state.budget.maxSteps > 0 && state.executedActionCount >= state.budget.maxSteps) {
             val next = state.recordDecision(
@@ -326,6 +330,13 @@ object PlanEngine {
             )
         }
 
+        if (state.objective == null) {
+            PlanDemand.check(state, input)?.let { pause ->
+                val next = state.recordDecision(newStatus = JobStatus.PAUSED, newPauseReason = pause.reason,
+                    newDetail = pause.detail, newTicksElapsed = nextTicks, rule = pause.ruleName)
+                return PlanTickOutput(next, pause)
+            }
+        }
         // Pure control-flow expansion in Kotlin (`branch`, `loop`, `wait`) or action dispatch
         return when (step.type) {
             "branch" -> expandBranch(state, step, nextTicks, input)
@@ -1005,7 +1016,6 @@ object PlanEngine {
 
         // Resolve outgoing items against the available inventory before dispatch.
         var dispatchedStep = resolvedStep
-        var nextSteps = state.steps
         var dispatchDetail = "Dispatching ${resolvedStep.type} (${resolvedStep.id})"
         val isOutgoingInventoryStep = resolvedStep.type == "deliver_to_owner"
             || resolvedStep.type == "drop_item"
@@ -1052,27 +1062,12 @@ object PlanEngine {
                 // One logical delivery owns all matching stacks. Never count a tag continuation as a new order.
                 dispatchedStep = copyStepWithResolvedRefs(resolvedStep, resolvedStep.targetPos, resolvedStep.itemId, available)
                 if (deficit > 0) dispatchDetail = "Delivering $available/$requested (remaining=$deficit)"
-            } else if (available < requested || (resolvedStep.itemId.isNullOrBlank() && !resolvedStep.itemTag.isNullOrBlank())) {
-                val first = allocations[0]
-                dispatchedStep = copyStepWithResolvedRefs(
-                    resolvedStep, resolvedStep.targetPos, first.itemId, first.count,
-                    itemTag = null, fromStepRef = null
-                )
-                if (allocations.size > 1) {
-                    val continuations = allocations.drop(1).mapIndexed { idx, alloc ->
-                        copyStepWithResolvedRefs(
-                            resolvedStep, resolvedStep.targetPos, alloc.itemId, alloc.count,
-                            id = "${resolvedStep.id}#alloc${idx + 1}",
-                            itemTag = null, fromStepRef = null
-                        )
-                    }
-                    nextSteps = state.steps.take(state.stepIndex + 1) +
-                        continuations +
-                        state.steps.drop(state.stepIndex + 1)
-                }
-                if (deficit > 0) {
-                    dispatchDetail = "Dispatching ${resolvedStep.type} (${resolvedStep.id}) partial $available/$requested (deficit=$deficit)"
-                }
+            } else if (resolvedStep.type == "transfer_item") {
+                // The menu rechecks stock and destination capacity together for the whole authorized quantity.
+                if (deficit > 0) dispatchDetail = "Transferring up to $available/$requested (remaining=$deficit)"
+            } else if (deficit > 0) {
+                // A drop resolves matching stacks together and settles against the original request.
+                dispatchDetail = "Dropping up to $available/$requested (remaining=$deficit)"
             }
         }
 
@@ -1086,7 +1081,7 @@ object PlanEngine {
             newTicksElapsed = nextTicks,
             newStepStarted = true,
             newStepStartTick = input.currentTick,
-            newSteps = nextSteps,
+            newSteps = state.steps,
             newDetail = dispatchDetail,
             rule = rule
         ).copy(
@@ -1098,7 +1093,7 @@ object PlanEngine {
         return PlanTickOutput(next, PlanDecision.IssueAction(activeState.stepIndex, dispatchedStep, rule))
     }
 
-    private fun loopLimit(state: PlanState, step: PlanStepDto): Int =
+    internal fun loopLimit(state: PlanState, step: PlanStepDto): Int =
         minOf(step.maxIterations ?: 1, state.budget.maxLoops.takeIf { it > 0 } ?: Int.MAX_VALUE)
 
     /** Read only the current step's facts, never a skipped arm or an exhausted loop. */
@@ -1169,6 +1164,12 @@ object PlanEngine {
         nextTicks: Int,
         input: PlanTickInput
     ): PlanTickOutput {
+        if (input.latestReceipt.hasUnresolvedEffects()) {
+            val rule = "loop_unconfirmed_${step.id}"
+            val paused = state.recordDecision(newStatus = JobStatus.PAUSED, newPauseReason = PauseReason.UNKNOWN_EFFECTS,
+                newDetail = "Check unresolved operations before continuing loop '${step.id}'", newTicksElapsed = nextTicks, rule = rule)
+            return PlanTickOutput(paused, PlanDecision.Pause(PauseReason.UNKNOWN_EFFECTS, paused.detail, rule))
+        }
         val prevCount = state.loopIterations[step.id] ?: 0
         val limit = loopLimit(state, step)
 
@@ -1671,22 +1672,23 @@ object PlanEngine {
         val outs = state.stepOutputs.entries
             .filterNot { it.key.startsWith(INTERNAL_META_PREFIX) }
             .sortedBy { it.key }
-            .joinToString(";") { (stepKey, fields) ->
+            .mapNotNull { (stepKey, fields) ->
                 val filtered = fields.entries
-                    .filterNot { it.key == "tick" || it.key == "captured_at_tick" }
+                    .filter { it.key == "pos" || it.key == "item_id" || it.key == "count" }
                     .sortedBy { it.key }
                     .joinToString(",") { "${it.key}=${it.value}" }
-                "$stepKey:{$filtered}"
+                if (filtered.isEmpty()) null else "$stepKey:{$filtered}"
             }
+            .joinToString(";")
         val r = input.latestReceipt
         // A verified block or block-entity change can precede inventory output by many clicks.
         // Use identity rather than the size of the bounded journal or the issue tick.
         val lastChange = r.operations.lastOrNull {
             it.effects == EffectsState.CONFIRMED && it.pendingUnknownCount == 0 &&
-                (it.kind == "use_block" || it.kind == "break_block" || it.kind == "place_block")
+                (it.kind == "use_block" || it.kind == "left_click_block" || it.kind == "break_block" || it.kind == "place_block")
         }?.opId.orEmpty()
         return "world=$lastChange|t=${r.takenCount}|p=${r.putCount}|dr=${r.droppedCount}|dl=${r.deliveredCount}" +
-            "|cd=${input.confirmedDeliveredForJob}|def=${r.deficitCount}|inv=$inv|unres=$unres|out=$outs"
+            "|cd=${input.confirmedDeliveredForJob}|inv=$inv|unres=$unres|out=$outs"
     }
 
     /**

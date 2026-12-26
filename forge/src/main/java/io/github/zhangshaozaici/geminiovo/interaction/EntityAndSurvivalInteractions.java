@@ -188,6 +188,7 @@ public final class EntityAndSurvivalInteractions {
         boolean mountedChanged,
         boolean handChanged,
         boolean verifiedStateChange,
+        boolean startedUsing,
         String detail
     ) {
         public boolean ok() {
@@ -1043,6 +1044,7 @@ public final class EntityAndSurvivalInteractions {
         int passengersBefore = target.getPassengers().size();
         boolean removedBefore = target.isRemoved();
         Pose poseBefore = target.getPose();
+        boolean usingBefore = companion.isUsingItem();
 
         if (aimPoint != null) {
             companion.stepFacingToward(aimPoint, CompanionPlayer.FacingOwner.AIM);
@@ -1071,7 +1073,7 @@ public final class EntityAndSurvivalInteractions {
         boolean passengersChanged = target.getPassengers().size() != passengersBefore;
         boolean targetRemoved = target.isRemoved() && !removedBefore;
         boolean poseChanged = target.getPose() != poseBefore;
-        boolean startedUsing = companion.isUsingItem();
+        boolean startedUsing = !usingBefore && companion.isUsingItem();
         boolean consumed = res.consumesAction();
         boolean stateChanged = mountedChanged || menuOpened || handChanged || passengersChanged
             || targetRemoved || poseChanged || startedUsing;
@@ -1088,12 +1090,12 @@ public final class EntityAndSurvivalInteractions {
 
         if (!changes.isEmpty()) {
             return new EntityInteractResult(
-                Status.OK, menuOpened, mountedChanged, handChanged, stateChanged,
+                Status.OK, menuOpened, mountedChanged, handChanged, stateChanged, startedUsing,
                 "interactOn verified (" + String.join(",", changes) + ") on " + entityTypeIdOf(target) + " (id=" + target.getId() + ")"
             );
         }
         return new EntityInteractResult(
-            Status.FAILED, false, false, false, false,
+            Status.FAILED, false, false, false, false, false,
             "interactOn caused no change on " + entityTypeIdOf(target) + " (" + res + ")"
         );
     }

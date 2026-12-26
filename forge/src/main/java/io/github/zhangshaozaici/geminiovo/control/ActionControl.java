@@ -7,6 +7,7 @@ import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting;
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
+import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
 import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions.EffectOutcome;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.DecisionTraceView;
@@ -24,6 +25,7 @@ import io.github.zhangshaozaici.geminiovo.perception.WorldObservation;
 import io.github.zhangshaozaici.geminiovo.planning.PlanDecision;
 import io.github.zhangshaozaici.geminiovo.planning.Objective;
 import io.github.zhangshaozaici.geminiovo.planning.PlanEngine;
+import io.github.zhangshaozaici.geminiovo.planning.PlanDemand;
 import io.github.zhangshaozaici.geminiovo.planning.PlanModifyResult;
 import io.github.zhangshaozaici.geminiovo.planning.PlanState;
 import io.github.zhangshaozaici.geminiovo.planning.PlanTickInput;
@@ -31,6 +33,7 @@ import io.github.zhangshaozaici.geminiovo.planning.PlanTickOutput;
 import io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import io.github.zhangshaozaici.geminiovo.protection.OwnerRegistry;
+import io.github.zhangshaozaici.geminiovo.runtime.DiagnosticClock;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
@@ -292,6 +295,8 @@ public final class ActionControl {
 
     public static final class JobEntry {
         @Nullable private JobScope scope;
+        @Nullable private BooleanSupplier ownerIntent;
+        private boolean fromScene;
         @Nullable private BooleanSupplier directionCurrent;
         private final BlockGoals goals = new BlockGoals();
         @Nullable private BlockInput blockInput;
@@ -299,6 +304,7 @@ public final class ActionControl {
         @Nullable private PositionSets batches;
         private Map<String, PositionSets.Published> positionSets = Map.of();
         private ObjectiveController.Memory objectiveMemory;
+        private final Deque<Map<String, String>> attempts = new ArrayDeque<>();
         public final String jobId;
         public final String requestId;
         public final String payloadHash;
@@ -400,11 +406,18 @@ public final class ActionControl {
     /** One occurrence, even when a loop reuses a step name. Navigation and hand swaps are separate operations. */
     public record BlockInput(int index, PlanStepDto step, String state, @Nullable String opId, @Nullable String actualBlock) {}
 
-    /** Immutable admission identity and cells. HTTP readers must not consult a live level. */
+    /** Immutable admission identity and cells used so far. HTTP readers must not consult a live level. */
     public record JobScope(BlockHistory.Scope identity, List<BlockPosDto> targets, List<BlockPosDto> sources) {
         JobScope withSteps(List<PlanStepDto> steps) {
             return new JobScope(identity, steps.stream().map(PlanStepDto::targetPos)
                 .filter(Objects::nonNull).distinct().toList(), sources);
+        }
+
+        JobScope withSource(List<BlockPosDto> cluster) {
+            if (sources.containsAll(cluster)) return this;
+            var cells = new java.util.LinkedHashSet<>(sources);
+            cells.addAll(cluster);
+            return new JobScope(identity, targets, List.copyOf(cells));
         }
 
         boolean matches(String world, String dimension, @Nullable UUID owner, @Nullable CompanionPlayer player) {
@@ -412,6 +425,23 @@ public final class ActionControl {
                 && Objects.equals(identity.owner(), owner)
                 && (player == null || identity.companion().equals(player.getUUID())
                     && identity.dimension().equals(AccessPolicy.dimensionIdOf(player.serverLevel())));
+        }
+    }
+
+    /** Inputs frozen alongside the receipt, including remaining authorizations for the published revision. */
+    public record DecisionInputs(@Nullable Objective objective, @Nullable PlanStepDto step, boolean started,
+                                 @Nullable Integer remainingSteps, @Nullable Integer remainingTicks,
+                                 boolean historyTruncated, @Nullable PlanDemand requirements,
+                                 List<Map<String, String>> attempts) {
+        static DecisionInputs from(JobEntry entry, boolean historyTruncated) {
+            var state = entry.state;
+            var budget = state.getBudget();
+            int index = state.getStepIndex();
+            var step = index >= 0 && index < state.getSteps().size() ? state.getSteps().get(index) : null;
+            return new DecisionInputs(state.getObjective(), step, state.getStepStarted(),
+                budget.maxSteps() > 0 ? Math.max(0, budget.maxSteps() - state.getExecutedActionCount()) : null,
+                budget.maxTicks() > 0 ? Math.max(0, budget.maxTicks() - state.getTicksElapsed()) : null,
+                historyTruncated, PlanDemand.remaining(state), List.copyOf(entry.attempts));
         }
     }
 
@@ -438,7 +468,8 @@ public final class ActionControl {
         Map<String, PositionSets.Published> positionSets,
         @Nullable BlockInput blockInput,
         @Nullable JobScope scope,
-        @Nullable OperationJournal.BudgetBalance balance
+        @Nullable OperationJournal.BudgetBalance balance,
+        @Nullable DecisionInputs decision
     ) {
         public JobQuerySnapshot(
             String jobId,
@@ -461,7 +492,7 @@ public final class ActionControl {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
                 completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, harvestSummary, stepId,
-                -1L, 0L, null, Map.of(), null, null, null
+                -1L, 0L, null, Map.of(), null, null, null, null
             );
         }
 
@@ -483,7 +514,7 @@ public final class ActionControl {
         ) {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
-                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of(), null, null, null
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of(), null, null, null, null
             );
         }
 
@@ -506,7 +537,7 @@ public final class ActionControl {
                 queueStatus == null ? null : queueStatus.queuedReason(),
                 queueStatus == null ? List.of() : queueStatus.blockingOps(),
                 queueStatus == null ? null : queueStatus.nextAction(),
-                null, null, -1L, 0L, null, Map.of(), null, null, null
+                null, null, -1L, 0L, null, Map.of(), null, null, null, null
             );
         }
     }
@@ -693,6 +724,7 @@ public final class ActionControl {
     private final Map<String, Integer> pendingByJob = new LinkedHashMap<>();
     private final ConcurrentHashMap<String, String> publishedJobIdByRequestId = new ConcurrentHashMap<>();
     private volatile @Nullable String publishedActiveJobId = null;
+    @Nullable private String lastSettledJobId;
     private final Deque<String> queuedJobIds = new ArrayDeque<>();
     private final Deque<String> preemptedJobIds = new ArrayDeque<>();
     private final List<String> stoppedTodoJobIds = new ArrayList<>();
@@ -710,6 +742,7 @@ public final class ActionControl {
     private int localWatchMaxEntitiesPerTick = DEFAULT_LOCAL_WATCH_MAX_ENTITIES_PER_TICK;
     @Nullable private volatile ActiveLocalWatch activeLocalWatch = null;
     private final LocalWatchStats localWatchStats = new LocalWatchStats();
+    private final DiagnosticClock diagnostics;
     @Nullable private java.util.function.ToLongBiFunction<String, JobReceiptView> receiptVersionSupplier = null;
     private final Map<String, LocalReceiptVersion> localReceiptVersions = new HashMap<>();
     @Nullable private Map<String, Integer> lastObservedInventoryCounts = null;
@@ -755,7 +788,7 @@ public final class ActionControl {
         }
         if (lastExecOpId != null) {
             var op = findReceiptOp(journal.buildJobReceipt(entry.jobId), lastExecOpId);
-            if (op != null && input.step().id().equals(op.stepId()) && input.step().type().equals(op.kind())) {
+            if (op != null && input.step().id().equals(op.stepId()) && input.step().blockInputKind().equals(op.kind())) {
                 String state = op.effects().wire();
                 if (outcome.blockEffect() == EffectOutcome.ACCEPTED_ONLY) state = "accepted";
                 if (outcome.blockEffect() == EffectOutcome.NOT_ISSUED) state = "not_issued";
@@ -790,6 +823,19 @@ public final class ActionControl {
         EventPublisher eventPublisher,
         int maxDedupEntries
     ) {
+        this(ownerRegistry, accessPolicy, journal, executor, eventPublisher, maxDedupEntries, new DiagnosticClock());
+    }
+
+    public ActionControl(
+        OwnerRegistry ownerRegistry,
+        AccessPolicy accessPolicy,
+        OperationJournal journal,
+        ActionExecutor executor,
+        EventPublisher eventPublisher,
+        int maxDedupEntries,
+        DiagnosticClock diagnostics
+    ) {
+        this.diagnostics = diagnostics;
         this.ownerRegistry = ownerRegistry;
         this.accessPolicy = accessPolicy;
         this.journal = journal;
@@ -799,6 +845,7 @@ public final class ActionControl {
         this.journal.setDeliveryListener(this::onDeliveryChanged);
         this.executor.setBudgetSupplier(this::remainingBreakBudgetForActive, this::remainingPlaceBudgetForActive);
         this.executor.setPendingSteps(this::pendingStepsForActive);
+        this.executor.setMenuSourceListener(this::recordMenuSource);
         this.accessPolicy.addChangeListener(this::onLocalWatchPolicyChanged);
     }
 
@@ -963,11 +1010,12 @@ public final class ActionControl {
         }
     }
 
-    private void onDeliveryChanged(String jobId) {
+    private void onDeliveryChanged(String jobId, long pickupTick) {
         boolean durable;
         synchronized (this) {
             JobEntry entry = jobsById.get(jobId);
             if (entry == null) return;
+            lastServerTick = Math.max(lastServerTick, pickupTick);
             publishJobSnapshot(entry);
             durable = stoppedTodoJobIds.contains(jobId) || pendingByJob.containsKey(jobId) || entry.state.getStatus().isSettled();
             JobQuerySnapshot snap = publishedJobSnapshots.get(jobId);
@@ -1090,9 +1138,14 @@ public final class ActionControl {
             receiptVersion,
             entry.blockGoals, entry.positionSets, entry.blockInput, entry.scope,
             journal.budgetBalance(entry.jobId, entry.state.getBudget().breakBudget() - entry.pathClearBlocksUsed,
-                entry.state.getBudget().placeBudget())
+                entry.state.getBudget().placeBudget()), DecisionInputs.from(entry, journal.historyTruncated(entry.jobId))
         );
         publishedJobSnapshots.put(entry.jobId, snap);
+        // Only the foreground transition changes the default decision. A later pickup,
+        // query, or cancellation of a queued job must not replace it.
+        if (snap.status().isSettled() && entry.jobId.equals(publishedActiveJobId)) {
+            lastSettledJobId = entry.jobId;
+        }
         if (snap.receipt().pendingUnknownCount() > 0) {
             pendingByJob.put(entry.jobId, snap.receipt().pendingUnknownCount());
         } else {
@@ -1206,6 +1259,7 @@ public final class ActionControl {
         synchronized (this) {
             this.stopGeneration = Math.max(0L, stopGeneration);
             this.activeJobId = null;
+            this.lastSettledJobId = null;
             this.queuedJobIds.clear();
             this.preemptedJobIds.clear();
             this.stoppedTodoJobIds.clear();
@@ -1291,11 +1345,17 @@ public final class ActionControl {
         }
     }
 
+    private synchronized void recordMenuSource(String jobId, List<BlockPosDto> cluster) {
+        JobEntry entry = jobsById.get(jobId);
+        if (entry != null && entry.scope != null) entry.scope = entry.scope.withSource(cluster);
+    }
+
     private boolean isContainerAccessAllowedForStep(@Nullable PlanStepDto step, @Nullable ServerLevel level) {
         if (step == null) return true;
         if ("open_container".equals(step.type()) || "transfer_item".equals(step.type()) || "smelt".equals(step.type())) {
             BlockPosDto pos = step.targetPos() != null ? step.targetPos() : executor.getOpenContainerPos();
             if (pos != null) {
+                recordMenuSource(activeJobId, accessPolicy.resolveChestCluster(level, pos));
                 return accessPolicy.checkContainerAccess(level, pos) == AccessPolicy.ContainerAccess.ALLOWED;
             }
         }
@@ -1348,9 +1408,10 @@ public final class ActionControl {
         private final PlanBudgetDto budget;
         private final List<PlanStepDto> steps;
         private final Objective objective;
+        private final boolean fromScene;
 
         private PreparedPlan(String worldId, String requestId, String goal, PlanBudgetDto budget,
-                             List<PlanStepDto> steps, String priority, Objective objective) {
+                             List<PlanStepDto> steps, String priority, Objective objective, boolean fromScene) {
             this.worldId = worldId;
             this.requestId = requestId;
             this.goal = goal;
@@ -1358,6 +1419,7 @@ public final class ActionControl {
             this.steps = steps;
             this.priority = priority;
             this.objective = objective;
+            this.fromScene = fromScene;
             this.signature = RequestDedupIndex.computePayloadSignature(worldId, priority,
                 objective == null ? goal : goal + "\n" + objective, budget, steps);
         }
@@ -1365,10 +1427,15 @@ public final class ActionControl {
 
     public static PreparedPlan preparePlan(String worldId, String requestId, String goal, PlanBudgetDto budget,
         List<PlanStepDto> steps, @Nullable String priority, @Nullable Objective objective) {
+        return preparePlan(worldId, requestId, goal, budget, steps, priority, objective, false);
+    }
+
+    public static PreparedPlan preparePlan(String worldId, String requestId, String goal, PlanBudgetDto budget,
+        List<PlanStepDto> steps, @Nullable String priority, @Nullable Objective objective, boolean fromScene) {
         if (requestId == null || requestId.isBlank()) throw new IllegalArgumentException("request_id is required");
         if (steps == null) throw new IllegalArgumentException("Plan must contain at least one step");
         List<PlanStepDto> canonical = canonicalizeSteps(steps, 0);
-        String invalid = objective == null ? PlanEngine.validateSteps(canonical)
+        String invalid = objective == null ? validatePlanSteps(canonical, fromScene)
             : canonical.isEmpty() ? null : "Cannot combine steps and objective";
         if (invalid != null) throw new IllegalArgumentException(invalid);
         String normalized = RequestDedupIndex.normalizeAndValidatePriority(priority);
@@ -1376,7 +1443,13 @@ public final class ActionControl {
         String budgetErr = objective == null ? validateCompositeBudget(canonical, limits) : limits.validateForComposite(true);
         if (objective != null && limits.maxSteps() > 256) budgetErr = "Objective max_steps exceeds 256";
         if (budgetErr != null) throw new IllegalArgumentException(budgetErr);
-        return new PreparedPlan(worldId, requestId, goal == null ? "" : goal, limits, canonical, normalized, objective);
+        return new PreparedPlan(worldId, requestId, goal == null ? "" : goal, limits, canonical, normalized, objective, fromScene);
+    }
+
+    private static String validatePlanSteps(List<PlanStepDto> steps, boolean fromScene) {
+        if (fromScene && containsStepType(steps, "accept_team_invite", null))
+            return "Invitation acceptance requires a direct owner-authorized request";
+        return PlanEngine.validateSteps(steps);
     }
 
     public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion) {
@@ -1415,6 +1488,12 @@ public final class ActionControl {
     public SubmitOutcome submitPrepared(PreparedRequest request, boolean companionPresent, @Nullable CompanionPlayer companion,
                                         boolean currentContext, boolean hasPositionBatch, @Nullable PositionSets batches,
                                         @Nullable BooleanSupplier directionCurrent) {
+        return submitPrepared(request, companionPresent, companion, currentContext, hasPositionBatch, batches, directionCurrent, null);
+    }
+
+    public SubmitOutcome submitPrepared(PreparedRequest request, boolean companionPresent, @Nullable CompanionPlayer companion,
+                                        boolean currentContext, boolean hasPositionBatch, @Nullable PositionSets batches,
+                                        @Nullable BooleanSupplier directionCurrent, @Nullable BooleanSupplier ownerIntent) {
         synchronized (this) {
             String requestId = request.requestId(), payloadHash = request.signature();
             RequestDedupIndex.LookupResult dup = dedupIndex.lookup(requestId, payloadHash);
@@ -1442,6 +1521,11 @@ public final class ActionControl {
             if (!currentContext) {
                 return new SubmitOutcome(false, "STALE_SCENE",
                     "Idle context changed. Read new events and choose from current facts.",
+                    null, requestId, false, 0, null);
+            }
+            if (ownerIntent != null && !ownerIntent.getAsBoolean()) {
+                return new SubmitOutcome(false, "STALE_INTENT",
+                    "Read owner messages and check confirmed progress before choosing again. Pass the processed cursor as after.",
                     null, requestId, false, 0, null);
             }
             if (!companionPresent) {
@@ -1476,6 +1560,8 @@ public final class ActionControl {
                     .withSteps(plan.steps);
             }
             entry.batches = batches;
+            entry.ownerIntent = ownerIntent;
+            entry.fromScene = plan.fromScene;
             entry.directionCurrent = directionCurrent;
             if (objective != null) entry.objectiveMemory = new ObjectiveController.Memory();
             jobsById.put(jobId, entry);
@@ -1488,6 +1574,7 @@ public final class ActionControl {
                 JobEntry prev = activeJobId != null ? jobsById.get(activeJobId) : null;
                 if (prev != null && !prev.state.getStatus().isSettled()) {
                     if (!canYield(companion)) {
+                        executor.interruptUseForPreemption(companion);
                         preemptedJobIds.addFirst(jobId);
                         updateQueueState(entry, QUEUED_REASON_DEFERRED_PREEMPT, NEXT_ACTION_WAIT_TURN);
                         outcomeMessage = "deferred_preempt_write_in_flight";
@@ -1527,7 +1614,8 @@ public final class ActionControl {
                 return "Step " + step.id() + " outside current world bounds at " + target.key();
             }
             // A zone restricts direct modifications, not walking, looking, or ordinary container use.
-            boolean modifying = "place_block".equals(step.type()) || "break_block".equals(step.type());
+            boolean modifying = "place_block".equals(step.type()) || "break_block".equals(step.type())
+                || step.leftClickBlock();
             boolean interacting = modifying || "open_container".equals(step.type()) || "use_block".equals(step.type());
             if (modifying && accessPolicy.isBlockProtectedForModify(level, target)
                 || interacting && accessPolicy.checkContainerAccess(level, target) == AccessPolicy.ContainerAccess.PRIVATE_DENIED) {
@@ -1637,6 +1725,10 @@ public final class ActionControl {
                 return new ModifyOutcome(false, "REV_CONFLICT", "Plan revision conflict",
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
             }
+            if (entry.ownerIntent != null && !entry.ownerIntent.getAsBoolean()) {
+                return new ModifyOutcome(false, "STALE_INTENT", "Owner instructions changed. Check the job before choosing again.",
+                    jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
+            }
             if (entry.state.getStatus().isTerminal() || entry.state.getStatus() == JobStatus.BLOCKED) {
                 return new ModifyOutcome(false, "INVALID_PARAMS", "Cannot modify terminal or blocked plan",
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
@@ -1650,7 +1742,7 @@ public final class ActionControl {
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
             }
             List<PlanStepDto> canonicalTail = canonicalizeSteps(tailSteps, 0);
-            String validationErr = PlanEngine.validateSteps(canonicalTail);
+            String validationErr = validatePlanSteps(canonicalTail, entry.fromScene);
             if (validationErr != null) {
                 return new ModifyOutcome(false, "INVALID_PARAMS", validationErr,
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
@@ -1704,6 +1796,7 @@ public final class ActionControl {
     ) {
         StopOutcome outcome;
         synchronized (this) {
+            ownerRegistry.reload();
             if (speakerUuid == null || !ownerRegistry.isBoundOwner(speakerUuid)) {
                 return null;
             }
@@ -1723,7 +1816,7 @@ public final class ActionControl {
     }
 
     private StopOutcome cancelPlans(String reason, long currentTick, @Nullable CompanionPlayer companion) {
-        long startNs = System.nanoTime();
+        long startNs = diagnostics.start();
         String stopText = reason != null && !reason.isBlank() ? reason : "Stopped by owner";
         this.lastServerTick = Math.max(this.lastServerTick, currentTick);
         submissionEpoch++;
@@ -1767,15 +1860,15 @@ public final class ActionControl {
         } finally {
             cancelling = false;
         }
-        this.lastStopLatencyMs = Math.max(0.01, (System.nanoTime() - startNs) / 1_000_000.0);
+        this.lastStopLatencyMs = startNs == 0L ? 0.0 : Math.max(0.01, (System.nanoTime() - startNs) / 1_000_000.0);
 
         Map<String, Object> fields = new LinkedHashMap<>();
         fields.put("reason", reason == null ? "stop" : reason);
         fields.put("stop_generation", stopGeneration);
         fields.put("invalidated_job_id", invalidatedId);
         fields.put("in_flight_operations", List.of());
-        fields.put("stop_latency_ms", lastStopLatencyMs);
-        fields.put("stop_latency_ticks", lastStopLatencyTicks);
+        fields.put("stop_latency_ms", startNs == 0L ? null : lastStopLatencyMs);
+        fields.put("stop_latency_ticks", startNs == 0L ? null : lastStopLatencyTicks);
         eventPublisher.publish("plan_stopped", fields);
         evictTerminalJobsIfNeeded();
         return new StopOutcome(true, stopGeneration, currentTick, lastStopLatencyMs, invalidatedId, List.of());
@@ -1819,10 +1912,11 @@ public final class ActionControl {
     }
 
     private boolean directionCurrent(JobEntry entry) {
+        // Check the same decision at every dispatch, including repeated input, rescue and preemption.
+        if (entry.scope != null || entry.directionCurrent != null) ownerRegistry.reload();
+        if (entry.scope != null && !ownerRegistry.isBoundOwner(entry.scope.identity().owner())) return false;
+        if (entry.ownerIntent != null && !entry.ownerIntent.getAsBoolean()) return false;
         if (entry.directionCurrent == null) return true;
-        // Re-read the local authority before the scoped callback, including rescue and
-        // resumption. Ordinary jobs have no direction and never perform this extra I/O.
-        ownerRegistry.reload();
         if (entry.directionCurrent.getAsBoolean()) return true;
         // Once a check fails, restoring permissions or resuming a suspended step needs a fresh choice.
         entry.directionCurrent = () -> false;
@@ -2101,7 +2195,7 @@ public final class ActionControl {
 
                 Objective.Advice advice = null;
                 if (curState.getObjective() != null && currentPlanStep == null && !cancelling
-                    && companion != null && companion.isAlive() && latestReceipt.pendingUnknownCount() == 0) {
+                    && companion != null && companion.isAlive() && !latestReceipt.hasUnresolvedEffects()) {
                     try {
                         advice = objectives.decide(curState, entry.objectiveMemory, companion, level,
                             invSnap.mainCounts(), accessPolicy, currentTick);
@@ -2110,6 +2204,16 @@ public final class ActionControl {
                         advice = Objective.Advice.blocked(PauseReason.RECIPE_UNAVAILABLE,
                             "Failed to inspect objective inputs: " + failure.getClass().getSimpleName());
                     }
+                }
+                var mainStock = companion == null ? null : invSnap.mainCounts();
+                // With an empty hand the current target may already forbid placement. Keep
+                // the executor's more specific denial instead of blaming inventory.
+                if (mainStock != null && !curState.getStepStarted() && currentPlanStep != null
+                    && "place_block".equals(currentPlanStep.type()) && !currentPlanStep.ensureBlock()
+                    && currentPlanStep.targetPos() != null && currentPlanStep.itemId() != null
+                    && !mainStock.containsKey(currentPlanStep.itemId())
+                    && WorldInteractions.placementDenial(level, accessPolicy, currentPlanStep.targetPos(), remPlace) != null) {
+                    mainStock = null;
                 }
                 PlanTickInput input = new PlanTickInput(
                     worldId,
@@ -2148,7 +2252,8 @@ public final class ActionControl {
                     ownerSameDim,
                     inventoryChangeSeq,
                     menuChangeSeq,
-                    advice
+                    advice,
+                    mainStock
                 );
 
                 PlanTickOutput output = PlanEngine.tick(curState, input);
@@ -2167,7 +2272,10 @@ public final class ActionControl {
 
                 if (decision instanceof PlanDecision.IssueAction issue) {
                     if ((companion != null || driverMode) && !cancelling) {
+                        if (invalidateStaleDirection(entry, companion)) return;
                         PlanStepDto nextStep = issue.getStep();
+                        if (entry.attempts.size() == 4) entry.attempts.removeFirst();
+                        entry.attempts.addLast(Map.of("step_id", nextStep.id(), "type", nextStep.type()));
                         entry.blockInput = switch (nextStep.type()) {
                             case "place_block", "break_block", "use_block" ->
                                 new BlockInput(issue.getStepIndex(), nextStep, "not_issued", null, null);
@@ -2236,7 +2344,8 @@ public final class ActionControl {
                 } else {
                     TransitionKind transitionKind = (decision instanceof PlanDecision.Complete)
                         ? TransitionKind.COMPLETE
-                        : (decision instanceof PlanDecision.Pause ? TransitionKind.YIELD : TransitionKind.CANCEL_OR_INVALIDATE);
+                        : (decision instanceof PlanDecision.Pause || decision instanceof PlanDecision.Fail
+                            ? TransitionKind.YIELD : TransitionKind.CANCEL_OR_INVALIDATE);
                     cleanupStepTransition(transitionKind, companion);
                     clearLastExecStatus();
                     clearLocalWatch();
@@ -2312,7 +2421,7 @@ public final class ActionControl {
         boolean alreadyStarted,
         WatchBudget budget
     ) {
-        long startNs = System.nanoTime();
+        long startNs = diagnostics.start();
         localWatchStats.totalChecks++;
         try {
             LocalWatchProbe probe = localWatchProbeForTest != null
@@ -2436,7 +2545,7 @@ public final class ActionControl {
             }
             return payload;
         } finally {
-            localWatchStats.recordDuration(System.nanoTime() - startNs);
+            if (startNs != 0L) localWatchStats.recordDuration(System.nanoTime() - startNs);
         }
     }
 
@@ -2823,6 +2932,7 @@ public final class ActionControl {
     }
 
     private void clearJobVolatileState(JobEntry entry) {
+        entry.ownerIntent = null;
         entry.directionCurrent = null;
         entry.objectiveMemory = null;
         entry.suspendedStep = null;
@@ -2970,7 +3080,8 @@ public final class ActionControl {
             }
         }
         if (confirmedOpId != null && !confirmedOpId.isBlank()) {
-            OperationReceiptView op = findReceiptOp(journal.buildJobReceipt(entry.jobId), confirmedOpId);
+            var receipt = journal.buildJobReceipt(entry.jobId);
+            OperationReceiptView op = findReceiptOp(receipt, confirmedOpId);
             if (op != null && op.effects() == EffectsState.CONFIRMED && stepId.equals(op.stepId())) {
                 if (op.itemId() != null && !op.itemId().isBlank() && !"minecraft:air".equals(op.itemId())) {
                     out.putIfAbsent("item_id", op.itemId());
@@ -2982,6 +3093,13 @@ public final class ActionControl {
                     case "deliver" -> op.deliveredCount();
                     default -> 0;
                 };
+                // A reference follows the logical step, not the last stack. A mixed tag has no single item to return.
+                var supply = receipt.supply();
+                if (supply != null && "transfer_item".equals(completedStep.type())
+                    && stepId.equals(supply.stepId()) && op.kind().equals(supply.kind())) {
+                    if (supply.concreteItem().isEmpty()) out.remove("item_id");
+                    confirmedCount = supply.confirmed();
+                }
                 if (confirmedCount > 0) {
                     out.putIfAbsent("count", Integer.toString(confirmedCount));
                 }
@@ -3011,6 +3129,13 @@ public final class ActionControl {
         if (snapshot == null) return null;
         var published = snapshot.positionSets().get(parts[2]);
         return published != null && ref.equals(published.ref()) ? published : null;
+    }
+
+    @Nullable
+    public synchronized JobQuerySnapshot decisionJob(@Nullable String jobId) {
+        String selected = jobId == null ? getActiveJobId() : jobId;
+        if (selected == null) selected = lastSettledJobId;
+        return selected == null ? null : publishedJobSnapshots.get(selected);
     }
 
     @Nullable

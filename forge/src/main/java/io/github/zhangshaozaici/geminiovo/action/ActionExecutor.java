@@ -15,6 +15,7 @@ import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
+import io.github.zhangshaozaici.geminiovo.quest.TeamInvitations;
 import io.github.zhangshaozaici.geminiovo.navigation.PathFollower;
 import io.github.zhangshaozaici.geminiovo.navigation.PathSearch;
 import io.github.zhangshaozaici.geminiovo.navigation.TerrainSnapshot;
@@ -161,6 +162,7 @@ public final class ActionExecutor {
         List<ConcreteAllocation> pendingAllocations = List.of();
         int pendingAllocationIndex = 0;
         int allocationConfirmedTotal = 0;
+        @Nullable TransferProgress transfer;
         int allocationRequestedTotal = 0;
         boolean allocationsInitialized = false;
         @Nullable String activeResolvedItemId = null;
@@ -186,6 +188,7 @@ public final class ActionExecutor {
         void reset() {
             this.activeJobId = null;
             this.activeStep = null;
+            this.transfer = null;
             this.activeOpId = null;
             this.stepDispatchedTick = -1L;
             this.actionIssued = false;
@@ -267,6 +270,16 @@ public final class ActionExecutor {
     PacketEvidenceBus evidenceBus;
     BooleanSupplier isStoppedSupplier = () -> false;
     private Supplier<List<PlanStepDto>> pendingSteps = List::of;
+    private java.util.function.BiConsumer<String, List<BlockPosDto>> menuSource = (job, cells) -> {};
+
+    public void setMenuSourceListener(java.util.function.BiConsumer<String, List<BlockPosDto>> listener) {
+        menuSource = listener;
+    }
+    private java.util.function.BiFunction<CompanionPlayer, PlanStepDto, TeamInvitations.Result> acceptInvitation;
+
+    public void setInvitationHandler(java.util.function.BiFunction<CompanionPlayer, PlanStepDto, TeamInvitations.Result> handler) {
+        acceptInvitation = handler;
+    }
     IntSupplier remainingBreakBudgetSupplier = () -> 0;
     IntSupplier remainingPlaceBudgetSupplier = () -> 0;
 
@@ -488,6 +501,13 @@ public final class ActionExecutor {
         return stepState.activeStep != null;
     }
 
+    /** End the native press now. The original step still owns its receipt and settles on its next tick. */
+    public void interruptUseForPreemption(@Nullable CompanionPlayer companion) {
+        if (stepState.activeSustainedUse && companion != null && companion.isSustainedItemUseActive()) {
+            companion.clearSustainedItemUse();
+        }
+    }
+
     public boolean hasHeldUse() {
         return survivalHandler.hasHeldUseSession();
     }
@@ -631,6 +651,10 @@ public final class ActionExecutor {
         boolean noFuelWarned
     ) {}
 
+    /** A transfer yields only between settled stacks with an empty cursor. */
+    public record TransferProgress(BlockPosDto pos, String dimension, boolean entityMenu,
+                                   int moved, String lastOp, String concreteItem) {}
+
     /** Preserve resolved intent and the frozen harvest/passive smelt, never a live player, menu, route or hit. */
     public record SuspendedStep(
         PlanStepDto step,
@@ -638,8 +662,15 @@ public final class ActionExecutor {
         @Nullable HarvestLoopPlanner.HarvestSession harvest,
         @Nullable String dimension,
         @Nullable SuspendedSmelt smelt,
-        @Nullable BlockRepeat repeat
+        @Nullable BlockRepeat repeat,
+        @Nullable TransferProgress transfer,
+        @Nullable WorldActionHandler.ToolPress toolPress
     ) {
+        public SuspendedStep(PlanStepDto step, long dispatchedTick, @Nullable HarvestLoopPlanner.HarvestSession harvest,
+                             @Nullable String dimension, @Nullable SuspendedSmelt smelt, @Nullable BlockRepeat repeat) {
+            this(step, dispatchedTick, harvest, dimension, smelt, repeat, null, null);
+        }
+
         public SuspendedStep(PlanStepDto step, long dispatchedTick, @Nullable HarvestLoopPlanner.HarvestSession harvest,
                              @Nullable String dimension, @Nullable SuspendedSmelt smelt) {
             this(step, dispatchedTick, harvest, dimension, smelt, null);
@@ -704,7 +735,8 @@ public final class ActionExecutor {
                 : null;
             SuspendedStep base = worldHandler.suspend(stepState);
             String dim = smelt != null ? openContainerDimension : base.dimension();
-            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt, base.repeat());
+            saved = new SuspendedStep(base.step(), base.dispatchedTick(), base.harvest(), dim, smelt, base.repeat(),
+                base.transfer(), base.toolPress());
         }
         clearStep(companion, true);
         if (companion == null || companion.containerMenu == null || companion.containerMenu.getCarried().isEmpty()) {
@@ -716,6 +748,7 @@ public final class ActionExecutor {
     public void resumeAfterPreemption(String jobId, SuspendedStep saved) {
         startStep(jobId, saved.step(), saved.dispatchedTick());
         worldHandler.resume(saved);
+        stepState.transfer = saved.transfer();
         if (saved.harvest() != null) lastHarvestSummary = saved.harvest().summary();
         if (saved.smelt() != null) {
             SuspendedSmelt s = saved.smelt();
@@ -859,6 +892,17 @@ public final class ActionExecutor {
         this.preparedNextStep = nextHint;
     }
 
+    @Nullable
+    private static TargetReachPolicy.ActionKind approachKind(PlanStepDto step) {
+        return switch (step.type()) {
+            case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
+            case "place_block" -> TargetReachPolicy.ActionKind.PLACE;
+            case "use_block" -> step.leftClickBlock() ? TargetReachPolicy.ActionKind.BREAK : TargetReachPolicy.ActionKind.USE_BLOCK;
+            case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
+            default -> null;
+        };
+    }
+
     /**
      * Preview one known step. A plain walk may lead with the view on its final approach.
      * This never gives a preview permission to click, equip, change the route or start another task.
@@ -901,14 +945,7 @@ public final class ActionExecutor {
         boolean moving = companion.getDeltaMovement().horizontalDistanceSqr() > 0.0004;
         if (moving && !leadView) return;
         String type = nextStep.type();
-        TargetReachPolicy.ActionKind kind = switch (type) {
-            case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
-            case "place_block" -> TargetReachPolicy.ActionKind.PLACE;
-            case "use_block" -> TargetReachPolicy.ActionKind.USE_BLOCK;
-            case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
-            case "move_to" -> null;
-            default -> null;
-        };
+        TargetReachPolicy.ActionKind kind = approachKind(nextStep);
         boolean isMove = "move_to".equals(type);
         // Plain previews cannot compare edits with the inventory, heading and
         // remaining budget at dispatch. Leave those routes to the active search.
@@ -1052,7 +1089,8 @@ public final class ActionExecutor {
             InteractionHand stepHand = step != null ? parseHand(step.hand()) : null;
             InteractionHand effectiveStepHand = stepHand != null ? stepHand : InteractionHand.MAIN_HAND;
             InteractionHand hintHand = hint.hand() != null ? hint.hand() : InteractionHand.MAIN_HAND;
-            ClipContext.Fluid expectedFluid = (step != null && "use_block".equals(step.type())
+            TargetReachPolicy.ActionKind kind = step == null ? null : approachKind(step);
+            ClipContext.Fluid expectedFluid = (kind == TargetReachPolicy.ActionKind.USE_BLOCK
                 && companion != null && stepHand != null && !ActionRegistry.requiresEmptyHand(step))
                 ? TargetReachPolicy.fluidModeForHeldItem(companion.getItemInHand(stepHand), TargetReachPolicy.ActionKind.USE_BLOCK)
                 : ClipContext.Fluid.NONE;
@@ -1071,13 +1109,6 @@ public final class ActionExecutor {
             if (valid && !hint.waypoints().isEmpty()) {
                 PathFollower.GoalMode mode = "move_to".equals(step.type())
                     ? PathFollower.GoalMode.MOVE_TO : PathFollower.GoalMode.INTERACTION;
-                TargetReachPolicy.ActionKind kind = switch (step.type()) {
-                    case "break_block" -> TargetReachPolicy.ActionKind.BREAK;
-                    case "place_block" -> TargetReachPolicy.ActionKind.PLACE;
-                    case "use_block" -> TargetReachPolicy.ActionKind.USE_BLOCK;
-                    case "open_container" -> TargetReachPolicy.ActionKind.CONTAINER;
-                    default -> null;
-                };
                 boolean accepted = this.pathFollower.seedPreparedRoute(
                     hint.targetPos(), mode, kind, hint.requestedFace(), null, hint.fluidMode(),
                     hint.standPos(), hint.hitCandidate(), hint.waypoints(), hint.actions(),
@@ -1141,7 +1172,7 @@ public final class ActionExecutor {
             if (releaseMovement) {
                 survivalHandler.clearHeldUse(companion);
             }
-            if (stopUse && (companion.isUsingItem() || companion.isSustainedItemUseActive())) {
+            if (stopUse && companion.isSustainedItemUseActive()) {
                 companion.clearSustainedItemUse();
             }
             if (releaseMovement) {
@@ -1173,6 +1204,12 @@ public final class ActionExecutor {
         if (step == null) {
             return new TickOutcome(StepExecutionStatus.IDLE, "");
         }
+        if (companion.isUsingItem() && !companion.matchesSustainedUse()
+            && (stepState.activeSustainedUse || survivalHandler.hasActiveHeldUse()
+                || "use_item".equals(step.type()) || "eat".equals(step.type()))) {
+            survivalHandler.clearHeldUse(companion);
+            return finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Item use replaced or hand changed"));
+        }
         if (shouldHoldSneakForStep(step) && !companion.isHeldSneak()) {
             companion.setHeldSneak(true);
         }
@@ -1189,7 +1226,7 @@ public final class ActionExecutor {
             case "menu_click" -> menuHandler.executeMenuClick(level, companion, step, currentTick);
             case "break_block" -> worldHandler.executeBreakBlock(level, companion, step, currentTick);
             case "place_block" -> worldHandler.executePlaceBlock(level, companion, step, currentTick);
-            case "use_block" -> worldHandler.executeUseBlock(level, companion, step, currentTick);
+            case "use_block" -> worldHandler.executeBlockClick(level, companion, step, currentTick);
             case "select_hotbar" -> survivalHandler.executeSelectHotbar(companion, step, currentTick);
             case "equip_item" -> survivalHandler.executeEquipItem(level, companion, step, currentTick);
             case "harvest_blocks" -> worldHandler.executeHarvestBlocks(level, companion, step, currentTick);
@@ -1206,6 +1243,13 @@ public final class ActionExecutor {
             case "drop_item" -> menuHandler.executeDropItem(level, companion, step, currentTick);
             case "deliver_to_owner" -> menuHandler.executeDeliverToOwner(level, companion, boundOwner, step, currentTick);
             case "say" -> survivalHandler.executeSay(server, companion, step);
+            case "accept_team_invite" -> {
+                var result = acceptInvitation.apply(companion, step);
+                boolean joined = result.effect() == EffectsState.CONFIRMED;
+                String op = recordOp(step.type(), result.effect(), 1, joined ? 1 : 0, result.status(), currentTick);
+                yield finishStep(companion, new TickOutcome(joined || "member".equals(result.status())
+                    ? StepExecutionStatus.SUCCEEDED : StepExecutionStatus.FAILED, result.status(), op));
+            }
             default -> new TickOutcome(StepExecutionStatus.FAILED, "Unknown action type: " + step.type());
         };
     }
@@ -1371,10 +1415,9 @@ public final class ActionExecutor {
             clearOpenContainerTracking();
             return false;
         }
-        this.menuSession.onExternalMenuOpened(
-            this.openContainerPos, this.openContainerDimension,
-            isEntity ? List.of(pos) : resolveClusterIfLoaded(level, pos), this.openContainerMenuGen
-        );
+        var cluster = isEntity ? List.of(pos) : resolveClusterIfLoaded(level, pos);
+        menuSource.accept(stepState.activeJobId, cluster);
+        this.menuSession.onExternalMenuOpened(this.openContainerPos, this.openContainerDimension, cluster, this.openContainerMenuGen);
         return true;
     }
 
@@ -1400,10 +1443,11 @@ public final class ActionExecutor {
     boolean isOpenMenuAuthorizedForClick(
         @Nullable ServerLevel level, CompanionPlayer companion, @Nullable BlockPosDto pos, long expectedMenuGen
     ) {
-        return pos != null && pos.equals(openContainerPos) && openContainerMenuGen > 0
-            && MenuSession.isExternalAccessAuthorized(
-                syncMenuSession(companion, level), accessPolicy, level, pos, expectedMenuGen, evidenceBus
-            );
+        if (pos == null || !pos.equals(openContainerPos) || openContainerMenuGen <= 0) return false;
+        var session = syncMenuSession(companion, level);
+        // A different job may have opened this menu. Freeze the source for the current reader as well.
+        if (session.isExternalContainer()) menuSource.accept(stepState.activeJobId, session.containerCluster());
+        return MenuSession.isExternalAccessAuthorized(session, accessPolicy, level, pos, expectedMenuGen, evidenceBus);
     }
 
     Predicate<BlockPosDto> buildPlaceSupportFilter(ServerLevel level, BlockPosDto placePos) {
@@ -1556,12 +1600,11 @@ public final class ActionExecutor {
                 if (pathFollower.hasUnconfirmedTraversal()) {
                     return finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, reason));
                 }
-                // A replacement search already ran at the current position. Keep the failed dependency.
-                if (pathFollower.failedRouteRepair()) {
+                // A completed search has either exhausted the frontier or its total allowance.
+                if (pathFollower.routeSearchExhausted()) {
                     return finishStep(companion, new TickOutcome(StepExecutionStatus.PATH_BLOCKED, reason));
                 }
-                // Retrying the same occluded stand search can spend the full ray allowance every tick.
-                // Use the normal bounded relocation retry and keep the precise exhaustion reason.
+                // A traversal can still fail after a successful search. Bound those retries.
                 pathFollower.resetWithAbort(level, companion);
                 stepState.atomicRelocateAttempts++;
                 if (stepState.atomicRelocateAttempts >= HarvestLoopPlanner.MAX_RELOCATES_PER_TARGET) {
@@ -1714,7 +1757,8 @@ public final class ActionExecutor {
             }
             boolean damageable = stack.isDamageableItem();
             int maxDur = damageable ? stack.getMaxDamage() : 0;
-            int remDur = damageable ? Math.max(0, maxDur - stack.getDamageValue()) : 0;
+            int remDur = damageable ? Math.max(0, maxDur - stack.getDamageValue())
+                : stack.getMaxDamage() > 0 ? Integer.MAX_VALUE : 0;
             boolean usable = !damageable || stack.getDamageValue() < maxDur;
             double speed = targetState != null ? stack.getDestroySpeed(targetState) : 1.0;
             boolean canHarvest = targetState == null || !targetState.requiresCorrectToolForDrops()
@@ -1805,7 +1849,7 @@ public final class ActionExecutor {
             return false;
         }
         String spec = (itemFilter != null && !itemFilter.isBlank()) ? itemFilter.trim()
-            : ((itemTagFilter != null && !itemTagFilter.isBlank()) ? itemTagFilter.trim() : null);
+            : ((itemTagFilter != null && !itemTagFilter.isBlank()) ? ItemMatcher.asTagSpec(itemTagFilter) : null);
         if (spec == null) {
             return true;
         }
@@ -1906,6 +1950,11 @@ public final class ActionExecutor {
         int total = 0;
         for (ConcreteAllocation a : allocs) total += Math.max(0, a.count());
         return total;
+    }
+
+    static String supplyItem(PlanStepDto step) {
+        if (step.itemId() != null && !step.itemId().isBlank()) return step.itemId().trim();
+        return step.itemTag() == null ? "" : ItemMatcher.asTagSpec(step.itemTag());
     }
 
     static String itemLabel(PlanStepDto step) {

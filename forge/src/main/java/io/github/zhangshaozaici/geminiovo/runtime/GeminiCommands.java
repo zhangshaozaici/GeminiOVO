@@ -76,7 +76,7 @@ public final class GeminiCommands {
                             rt.sendPairingMessage(player, false);
                             return 1;
                         } catch (Exception e) {
-                            ctx.getSource().sendFailure(Component.literal("[GeminiOVO] Token reset failed: " + e.getMessage()));
+                            ctx.getSource().sendFailure(Component.literal("[GeminiOVO] Token reset failed. Check local file permissions."));
                             return 0;
                         }
                     })))
