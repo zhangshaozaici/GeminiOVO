@@ -260,6 +260,15 @@ public final class ReceiptModels {
             );
         }
 
+        public boolean leftClickBlock() {
+            return "use_block".equals(type) && "left".equals(rawExtras.get("button"));
+        }
+
+        /** Operation receipts distinguish a tap from a right click even though the plan action is shared. */
+        public String blockInputKind() {
+            return leftClickBlock() ? "left_click_block" : type;
+        }
+
         public boolean ensureBlock() {
             return Boolean.TRUE.equals(rawExtras.get("ensure"))
                 && ("place_block".equals(type) || "break_block".equals(type));

@@ -92,6 +92,7 @@ public final class DecisionObservation {
         if (step != null && !job.containsKey("step_input")) {
             var current = new LinkedHashMap<String, Object>();
             current.put("type", step.type());
+            if (step.leftClickBlock()) current.put("button", "left");
             current.put("started", input.started());
             if (step.itemId() != null) current.put("item_id", step.itemId());
             if (step.itemTag() != null) current.put("item_tag", step.itemTag());

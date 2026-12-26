@@ -786,7 +786,7 @@ public final class WorldActionHandler {
         if (!level.hasChunkAt(pos.toBlockPos())) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Target block chunk is unloaded"));
         }
-        boolean left = "left_click_block".equals(step.type());
+        boolean left = step.leftClickBlock();
         boolean emptyHand = ActionRegistry.requiresEmptyHand(step);
         if (repeat != null && !repeat.matchesTarget(level, pos)) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
@@ -917,7 +917,7 @@ public final class WorldActionHandler {
             }
             exec.markWorldWrite(currentTick);
             companion.lockFacingForTick(CompanionPlayer.FacingOwner.AIM);
-            String op = exec.recordBlockOp(step.type(), "target", effect, res.detail(), currentTick, res.change());
+            String op = exec.recordBlockOp(step.blockInputKind(), "target", effect, res.detail(), currentTick, res.change());
             return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapWorldStatus(res.status()),
                 res.detail(), op, effect.outcome()));
         }
