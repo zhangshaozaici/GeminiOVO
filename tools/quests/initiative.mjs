@@ -42,6 +42,13 @@ export async function initiative({probe, consoleCmd, call, rpc, sleep, check}) {
     arguments: {...move, request_id: 'quest-hidden', quest_id: id('A400')}});
   check((reply.structuredContent ?? JSON.parse(reply.content[0].text)).error_code === 'STALE_SCENE',
     'a guessed hidden quest cannot start a normal plan');
+  const denied = await rpc('tools/call', {name: 'plan_submit',
+    arguments: {...move, request_id: 'quest-no-budget', steps: [
+      {id: 'dig', type: 'harvest_blocks', pos: origin, block_ids: [material], radius: 2, max_blocks: 1}]}});
+  const refused = denied.structuredContent ?? JSON.parse(denied.content[0].text);
+  check(refused.error_code === 'INVALID_PARAMS' && /break_budget/.test(refused.message)
+    && !(await call('companion_status')).active_job_id, 'a tracked quest supplies no missing break budget');
+  assert.deepEqual(await probe(), initial);
   assert.deepEqual((await call('companion_status')).position, origin);
   const approach = await call('plan_submit', move);
   assert.equal(approach.status, 'completed');

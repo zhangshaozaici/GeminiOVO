@@ -4,6 +4,7 @@ import io.github.zhangshaozaici.geminiovo.perception.BlockHistory;
 import net.minecraft.server.level.ServerPlayer;
 
 import javax.annotation.Nullable;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -96,11 +97,14 @@ public final class QuestDirections {
         try {
             var view = book.open(player);
             if (view == null || book.accessVersion(view) != offer.accessVersion) return Map.of();
+            var visible = new ArrayList<Map<String, Object>>();
             for (var row : offer.candidates) {
-                if (!row.equals(QuestNodes.candidate(view, (String) row.get("quest_id")))) return Map.of();
+                if (row.equals(QuestNodes.candidate(view, (String) row.get("quest_id")))) visible.add(row);
             }
-            return offer.direction == null ? Map.of("candidates", offer.candidates)
-                : Map.of("candidates", offer.candidates, "direction", offer.direction);
+            if (visible.isEmpty()) return Map.of();
+            if (offer.direction != null && visible.stream().anyMatch(row -> offer.direction.equals(row.get("quest_id"))))
+                return Map.of("candidates", visible, "direction", offer.direction);
+            return Map.of("candidates", visible);
         } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailable) {
             return Map.of();
         }
