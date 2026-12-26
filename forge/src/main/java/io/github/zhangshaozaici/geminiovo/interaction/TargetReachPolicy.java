@@ -51,6 +51,7 @@ public final class TargetReachPolicy {
     public static final int MAX_PROBES_PER_FACE = 1 + 1 + MAX_INSET_POINTS_PER_FACE;
     public static final int MAX_RAYCASTS_PER_TICK = 64;
     public static final int MAX_CANDIDATE_POSITIONS_PER_TICK = 48;
+    public static final int MAX_SEARCH_NODES_PER_TICK = 256;
     public static final int MAX_RECOMPUTES_PER_TICK = 4;
 
     private static final double EPS = 1e-6;
@@ -200,6 +201,11 @@ public final class TargetReachPolicy {
         List<AABB> getOutlineBoxes(BlockPos pos);
 
         RayHit clipFirstHit(Vec3 from, Vec3 to);
+
+        @Nullable
+        default RayHit probe(Vec3 from, Vec3 to, TickBudget budget) {
+            return budget.tryConsumeRaycast() ? clipFirstHit(from, to) : null;
+        }
     }
 
     /**
@@ -209,6 +215,8 @@ public final class TargetReachPolicy {
         private final int maxRaycasts;
         private final int maxCandidates;
         private final int maxRecomputes;
+        private final int maxNodes;
+        private int nodesUsed;
         private boolean hasTick;
         private long lastTick;
         private int raycastsUsed;
@@ -216,6 +224,11 @@ public final class TargetReachPolicy {
         private int recomputesUsed;
 
         public TickBudget(int maxRaycasts, int maxCandidates, int maxRecomputes) {
+            this(maxRaycasts, maxCandidates, maxRecomputes, MAX_SEARCH_NODES_PER_TICK);
+        }
+
+        public TickBudget(int maxRaycasts, int maxCandidates, int maxRecomputes, int maxNodes) {
+            this.maxNodes = Math.max(0, maxNodes);
             this.maxRaycasts = Math.max(0, maxRaycasts);
             this.maxCandidates = Math.max(0, maxCandidates);
             this.maxRecomputes = Math.max(0, maxRecomputes);
@@ -233,10 +246,19 @@ public final class TargetReachPolicy {
             if (!hasTick || lastTick != currentTick) {
                 hasTick = true;
                 lastTick = currentTick;
+                nodesUsed = 0;
                 raycastsUsed = 0;
                 candidatesUsed = 0;
                 recomputesUsed = 0;
             }
+        }
+
+        public int nodesUsed() { return nodesUsed; }
+
+        public boolean tryConsumeNode() {
+            if (nodesUsed >= maxNodes) return false;
+            nodesUsed++;
+            return true;
         }
 
         public boolean tryConsumeRaycast() {
@@ -881,12 +903,12 @@ public final class TargetReachPolicy {
                 failures.sawOutOfReach = true;
                 continue;
             }
-            if (!budget.tryConsumeRaycast()) {
+            Vec3 rayEnd = nudgeIntoBox(eyePos, probe.point(), probe.localBox(), face);
+            RayHit hit = port.probe(eyePos, rayEnd, budget);
+            if (hit == null) {
                 failures.budgetExhausted = true;
                 return null;
             }
-            Vec3 rayEnd = nudgeIntoBox(eyePos, probe.point(), probe.localBox(), face);
-            RayHit hit = port.clipFirstHit(eyePos, rayEnd);
             if (hit.kind() == RayHitKind.UNLOADED) {
                 failures.sawUnloaded = true;
                 continue;
