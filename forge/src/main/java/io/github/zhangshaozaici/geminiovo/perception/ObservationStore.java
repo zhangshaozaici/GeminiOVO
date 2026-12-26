@@ -402,6 +402,9 @@ public final class ObservationStore {
                 fullReason = "identity_mismatch";
             } else if (tick < base.tick() || tick - base.tick() > DELTA_BASELINE_TTL_TICKS) {
                 fullReason = "expired_base";
+            } else if ("quests".equals(identity.scope())
+                && !sameQuestPage(base.payload().get("quests"), frozenFresh.get("quests"))) {
+                fullReason = "identity_mismatch";
             }
         }
 
@@ -616,9 +619,26 @@ public final class ObservationStore {
         }
     }
 
+    // Even the "removed" list of a keyed patch would disclose previously visible IDs.
+    // Keep deltas local to one readable page, replacing it if the visible set changes.
+    private static boolean sameQuestPage(Object before, Object after) {
+        if (!(before instanceof Map<?, ?> oldPage) || !(after instanceof Map<?, ?> page)
+            || !"ready".equals(oldPage.get("status")) || !"ready".equals(page.get("status"))) return false;
+        String field = page.containsKey("nodes") ? "nodes" : "chapters";
+        String id = field.equals("nodes") ? "quest_id" : "id";
+        if (!(oldPage.get(field) instanceof List<?> oldRows) || !(page.get(field) instanceof List<?> rows)
+            || oldRows.size() != rows.size()) return false;
+        for (int i = 0; i < rows.size(); i++) {
+            if (!(oldRows.get(i) instanceof Map<?, ?> oldRow) || !(rows.get(i) instanceof Map<?, ?> row)
+                || !(row.get(id) instanceof String key) || !key.equals(oldRow.get(id))
+                || !Objects.equals(oldRow.get("details_hidden"), row.get("details_hidden"))) return false;
+        }
+        return true;
+    }
+
     private static boolean isStructuredSection(String key) {
         return "job".equals(key) || "menu".equals(key) || "inventory_menu".equals(key)
-            || "world".equals(key) || "blocks".equals(key);
+            || "world".equals(key) || "blocks".equals(key) || "quests".equals(key);
     }
 
     private static Map<String, Object> computeSectionDelta(
@@ -690,6 +710,10 @@ public final class ObservationStore {
         }
         if ("blocks".equals(sectionKey) && "blocks".equals(fieldKey) && blocksComparable) {
             return computeKeyedListDelta(oldList, newList, ObservationStore::posMapKey);
+        }
+        if ("quests".equals(sectionKey)) {
+            if ("chapters".equals(fieldKey)) return computeKeyedListDelta(oldList, newList, row -> row.get("id"));
+            if ("nodes".equals(fieldKey)) return computeKeyedListDelta(oldList, newList, row -> row.get("quest_id"));
         }
         return null;
     }
@@ -772,6 +796,9 @@ public final class ObservationStore {
             applyKeyedDeltaIfPresent(sectionCopy, "containers", sectionDelta.get("containers_delta"), ObservationStore::posMapKey);
         } else if ("blocks".equals(sectionKey)) {
             applyKeyedDeltaIfPresent(sectionCopy, "blocks", sectionDelta.get("blocks_delta"), ObservationStore::posMapKey);
+        } else if ("quests".equals(sectionKey)) {
+            applyKeyedDeltaIfPresent(sectionCopy, "chapters", sectionDelta.get("chapters_delta"), row -> row.get("id"));
+            applyKeyedDeltaIfPresent(sectionCopy, "nodes", sectionDelta.get("nodes_delta"), row -> row.get("quest_id"));
         }
     }
 

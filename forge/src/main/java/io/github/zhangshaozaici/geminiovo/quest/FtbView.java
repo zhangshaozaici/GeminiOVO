@@ -12,7 +12,17 @@ import java.util.UUID;
 import java.util.stream.Collectors;
 
 /** A single game-thread read. Never keep these objects across reads or expose them to the planner. */
-record FtbView(Object file, Object team, ServerPlayer player) {
+record FtbView(Object file, Object team, ServerPlayer player, UUID viewer, Object definition, Access access) {
+    record Access(UUID teamId, String rank, int permission, boolean locked, boolean rewardsBlocked, String dimension) {}
+
+    FtbView(Object file, Object team, ServerPlayer player) {
+        this(file, team, player, player == null ? null : player.getUUID());
+    }
+
+    FtbView(Object file, Object team, ServerPlayer player, UUID viewer) {
+        this(file, team, player, viewer, file, null);
+    }
+
     static QuestBook.Source connect() throws ReflectiveOperationException {
         // Probe the read-only contract once, without initializing an optional mod or retaining world data.
         var loader = FtbView.class.getClassLoader();
@@ -27,6 +37,10 @@ record FtbView(Object file, Object team, ServerPlayer player) {
         var managerType = api.getReturnType().getMethod("getManager").getReturnType();
         managerType.getMethod("getTeamForPlayerID", UUID.class);
         serverFile.getMethod("getNullableTeamData", UUID.class);
+        serverFile.getMethod("isLoading");
+        serverFile.getMethod("getFolder");
+        teamData.getMethod("isLocked");
+        teamData.getMethod("areRewardsBlocked");
         serverFile.getMethod("getVisibleChapters", teamData);
         teamData.getMethod("isStarted", questObject);
         teamData.getMethod("isCompleted", questObject);
@@ -35,7 +49,12 @@ record FtbView(Object file, Object team, ServerPlayer player) {
         return player -> {
             if (player == null || player.isRemoved() || !player.isAlive()) return null;
             Object file = instance.get(null);
-            if (file == null || server.get(file) != player.getServer() || !(boolean) call(file, "isValid")) return null;
+            if (file == null || server.get(file) != player.getServer() || !(boolean) call(file, "isValid")
+                || (boolean) call(file, "isLoading")) return null;
+            // 2001.4 reloads the same ServerQuestFile in place, replacing this reference at load entry.
+            // Compare identity only, never read the directory or include the path in a response.
+            Object definition = call(file, "getFolder");
+            if (definition == null) return null;
             Object service = api.invoke(null);
             if (service == null || !(boolean) call(service, "isManagerLoaded")) return null;
             Object manager = call(service, "getManager");
@@ -43,10 +62,15 @@ record FtbView(Object file, Object team, ServerPlayer player) {
             var membership = (Optional<?>) call(manager, "getTeamForPlayerID", player.getUUID());
             if (membership.isEmpty()) return null;
             // TeamData.get and getOrCreateTeamData would create progress for an unknown player.
-            Object data = call(file, "getNullableTeamData", call(membership.get(), "getTeamId"));
+            UUID teamId = (UUID) call(membership.get(), "getTeamId");
+            Object data = call(file, "getNullableTeamData", teamId);
             if (data == null || call(data, "getFile") != file || !(boolean) call(file, "isPlayerOnTeam", player, data))
                 return null;
-            return new FtbView(file, data, player);
+            var rank = (Enum<?>) call(membership.get(), "getRankForPlayer", player.getUUID());
+            var access = new Access(teamId, rank.name(), player.getServer().getProfilePermissions(player.getGameProfile()),
+                (boolean) call(data, "isLocked"), (boolean) call(data, "areRewardsBlocked"),
+                player.level().dimension().location().toString());
+            return new FtbView(file, data, player, player.getUUID(), definition, access);
         };
     }
 
