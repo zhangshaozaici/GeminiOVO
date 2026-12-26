@@ -46,6 +46,7 @@ public final class OperationJournal {
         int pathScaffold = 0;
         boolean hasConfirmedOp = false;
         boolean hasUnknownOp = false;
+        boolean historyTruncated = false;
         @Nullable JobReceiptView cachedReceipt = null;
     }
 
@@ -102,9 +103,9 @@ public final class OperationJournal {
         return opId;
     }
 
-    private volatile java.util.function.Consumer<String> deliveryChanged = jobId -> {};
+    private volatile java.util.function.ObjLongConsumer<String> deliveryChanged = (jobId, tick) -> {};
 
-    public void setDeliveryListener(java.util.function.Consumer<String> listener) {
+    public void setDeliveryListener(java.util.function.ObjLongConsumer<String> listener) {
         deliveryChanged = java.util.Objects.requireNonNull(listener);
     }
 
@@ -271,7 +272,7 @@ public final class OperationJournal {
     public void onOwnerPickedUpDelivery(@Nullable UUID itemEntityUuid, @Nullable String itemId, int count, long tick) {
         String changedJob = applyPickup(itemEntityUuid, itemId, count, tick);
         // Publish only after releasing the journal lock. Queries acquire control first, then journal.
-        if (changedJob != null) deliveryChanged.accept(changedJob);
+        if (changedJob != null) deliveryChanged.accept(changedJob, tick);
     }
 
     @Nullable
@@ -431,6 +432,11 @@ public final class OperationJournal {
         return state == null ? 0 : state.placeBudgetUsed;
     }
 
+    public synchronized boolean historyTruncated(String jobId) {
+        var state = jobs.get(jobId);
+        return state != null && state.historyTruncated;
+    }
+
     public synchronized JobReceiptView buildJobReceipt(String jobId) {
         if (jobId == null || jobId.isBlank()) {
             return EMPTY_RECEIPT;
@@ -484,6 +490,7 @@ public final class OperationJournal {
     private static void appendRecent(JobState state, OperationReceiptView op) {
         state.recentOps.addLast(op);
         while (state.recentOps.size() > MAX_RECENT_OPS) {
+            state.historyTruncated = true;
             state.recentOps.removeFirst();
         }
     }

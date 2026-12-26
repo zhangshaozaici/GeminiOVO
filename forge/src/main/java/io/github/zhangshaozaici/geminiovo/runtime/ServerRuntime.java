@@ -19,6 +19,7 @@ import io.github.zhangshaozaici.geminiovo.control.SelfRescueController;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
+import io.github.zhangshaozaici.geminiovo.interaction.MenuSession;
 import io.github.zhangshaozaici.geminiovo.mcp.EventCursor;
 import io.github.zhangshaozaici.geminiovo.mcp.LocalMcpEndpoint;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
@@ -1138,7 +1139,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> observeProps = new LinkedHashMap<>();
         var scopes = new ArrayList<>(List.of(
             "world", "inventory", "container", "recipes", "menu", "catalog", "memory", "spatial",
-            "blocks", "schematic", "actions", "all"
+            "blocks", "schematic", "actions", "decision", "all"
         ));
         if (quests) scopes.add("quests");
         observeProps.put("scope", Map.of("type", "string", "enum", scopes));
@@ -1149,7 +1150,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             "items", Map.of("type", "object"), "description", "container only, returns containers in request order instead of container."));
         observeProps.put("source", Map.of("type", "string", "description",
             "spatial only: place_block, break_block, use_block, path_clear, path_scaffold, path_door or rescue_clear"));
-        observeProps.put("job_id", Map.of("type", "string", "description", "spatial only: original job"));
+        observeProps.put("job_id", Map.of("type", "string", "description", "spatial or decision: original job"));
         observeProps.put("item_filter", Map.of("type", "string"));
         observeProps.put("recipe_id", Map.of("type", "string"));
         observeProps.put("item_tag", Map.of("type", "string"));
@@ -1229,7 +1230,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         Map<String, Object> stepArraySchema, Map<String, Object> integer, Map<String, Object> observeProps, boolean quests) {
         var watch = Map.of("type", "array", "minItems", 1, "maxItems", 16, "uniqueItems", true,
             "items", Map.of("type", "string"), "description",
-            "Item IDs to count in main inventory at wake. Returns brief_state.inventory_counts and free_slots.");
+            "Item IDs to count in main inventory (inventory_counts and free_slots).");
+        observeProps.put("watch_items", watch);
         return List.of(
             toolDef("companion_join", "Join the persistent survival companion into the current world save (idempotent).",
                 Map.of("request_id", Map.of("type", "string")), List.of()),
@@ -1237,7 +1239,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map.of("request_id", Map.of("type", "string")), List.of()),
             toolDef("companion_status", "Read current companion survival state, binding, active jobs, Kotlin engine, and optional runtime metrics.",
                 Map.of("include_metrics", Map.of("type", "boolean")), List.of()),
-            toolDef("observe", "Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, exact block_pos also returns current cell and detection tick, radius box or item_filter before/after, source, job_id, limit <=64. Check stale, unreadable, truncated and history_incomplete (older entries expired).",
+            toolDef("observe", "decision: active or last settled job, optional job_id, watch_items and include_menu. Expand via plan_query(job_id,detail=full). Use want_delta=true on first read, then base_id=last snapshot_id for identical requests. full replaces, unchanged reuses, delta patches. blocks: item_filter or tag, detail=full for state. schematic for terrain. container: block_pos={x,y,z}. inventory: include_menu for slots. actions: query one type. recipes: query or recipe_id. spatial: confirmed writes newest first, exact block_pos also returns current cell and detection tick, radius box or item_filter before/after, source, job_id, limit <=64. Check stale, unreadable, truncated and history_incomplete (older entries expired).",
                 observeProps, List.of("scope")),
             toolDef("plan_submit", "Batch authorized steps or for_each_pos with request_id and budgets. wait_s=15, after, compact=true and want_delta=true give one brief_state.job with job_id, status, step_input, delivery and reusable position_sets. Use this result directly. Never replay unknown effects or timeouts.",
                 Map.of(
@@ -1692,7 +1694,18 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
         Map<String, Object> fullPayload;
         QuestBook.Read questRead = null;
-        if ("quests".equals(scope)) {
+        if ("decision".equals(scope)) {
+            ownerRegistry.reload();
+            if (comp != null && comp.serverLevel() != targetLevel)
+                return error("INVALID_PARAMS", "decision requires the companion's current dimension");
+            String jobId = optString(args, "job_id");
+            var selected = actionControl.decisionJob(jobId);
+            boolean readable = running && stateLoaded && ownerRegistry.isBound() && selected != null
+                && selected.scope() != null && selected.scope().identity().dimension().equals(targetDimId)
+                && visibility(selected).details();
+            fullPayload = decisionObservation(targetDimId, comp, jobId, selected, readable, watchItems(args), includeInventoryMenu(args));
+            normalizedQuery += "|selected=" + (selected == null ? "" : selected.jobId()) + "|readable=" + readable;
+        } else if ("quests".equals(scope)) {
             ownerRegistry.reload();
             boolean current = running && stateLoaded && ownerRegistry.isBound() && comp != null;
             // Asking about a different dimension cannot revoke a valid local selection.
@@ -1737,7 +1750,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private String buildDeltaExtraEpoch(String scope, @Nullable JsonObject args, @Nullable CompanionPlayer comp) {
         StringBuilder sb = new StringBuilder(64);
-        boolean menuSensitive = "menu".equals(scope) || "schematic".equals(scope) || "all".equals(scope)
+        boolean menuSensitive = "decision".equals(scope) || "menu".equals(scope) || "schematic".equals(scope) || "all".equals(scope)
             || ("inventory".equals(scope) && includeInventoryMenu(args));
         if (menuSensitive) {
             var menu = (comp != null && !comp.isRemoved()) ? comp.containerMenu : null;
@@ -1757,7 +1770,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public static boolean shouldCacheSameTickObserveScope(@Nullable String scope) {
         return !"container".equals(scope) && !"menu".equals(scope) && !"spatial".equals(scope)
-            && !"quests".equals(scope);
+            && !"quests".equals(scope) && !"decision".equals(scope);
     }
 
     public static String normalizeObserveQueryKey(
@@ -1772,6 +1785,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         String itemFilter = optString(args, "item_filter");
         String normExactFilter = (itemFilter == null || itemFilter.isBlank()) ? "" : itemFilter;
         return switch (scope) {
+            case "decision" -> {
+                if (args != null && args.has("job_id") && (!args.get("job_id").isJsonPrimitive()
+                    || !args.getAsJsonPrimitive("job_id").isString() || args.get("job_id").getAsString().isBlank()))
+                    throw new IllegalArgumentException("job_id must be a non-empty string");
+                yield PRETTY_GSON.toJson(List.of(Objects.toString(optString(args, "job_id"), ""),
+                    new java.util.TreeSet<>(watchItems(args)), includeInventoryMenu(args)));
+            }
             case "container" -> {
                 if (args != null && args.has("block_positions")) {
                     StringBuilder key = new StringBuilder("positions=");
@@ -2004,6 +2024,56 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("observed_at_tick", serverTickCount);
         out.put("snapshot_version", observationStore.currentVersion());
         return out;
+    }
+
+    private Map<String, Object> decisionObservation(String dimension, @Nullable CompanionPlayer comp,
+            @Nullable String jobId, @Nullable ActionControl.JobQuerySnapshot selected, boolean readable,
+            Set<String> watch, boolean includeMenu) {
+        var out = observationHeader(dimension);
+        boolean present = running && stateLoaded && ownerRegistry.isBound() && comp != null && !comp.isRemoved();
+        var input = readable && selected != null ? selected.decision() : null;
+        boolean needsInventory = !watch.isEmpty() || input != null && (
+            input.objective() != null && !input.objective().inventory().isEmpty()
+            || input.step() != null && input.step().itemId() != null);
+        var inventory = present && needsInventory ? actionControl.inventorySnapshot(comp) : null;
+        out.putAll(DecisionObservation.read(jobId, selected, readable, watch, inventory == null ? null : inventory.mainCounts()));
+        if (inventory != null) out.put("free_slots", inventory.freeMainSlots());
+        if (present) {
+            out.put("position", posToMap(BlockPosDto.from(comp.blockPosition())));
+            out.put("main_hand", decisionStack(comp.getMainHandItem()));
+            out.put("off_hand", decisionStack(comp.getOffhandItem()));
+            if (includeMenu || comp.containerMenu != comp.inventoryMenu) out.put("menu", decisionMenu(comp));
+        } else {
+            out.put("companion_state", ownerRegistry.isBound() ? "unknown" : "unreadable");
+            if (needsInventory) out.put("inventory_state", out.get("companion_state"));
+            if (includeMenu) out.put("menu", Map.of("state", out.get("companion_state")));
+        }
+        return out;
+    }
+
+    private static Map<String, Object> decisionStack(ItemStack stack) {
+        return stack.isEmpty() ? Map.of("state", "empty") : briefStack(stack);
+    }
+
+    /** Only the window identity and cursor are needed here. Never enumerate slots or open a menu. */
+    private Map<String, Object> decisionMenu(CompanionPlayer comp) {
+        var menu = comp.containerMenu;
+        if (menu == null) return Map.of("state", "unknown");
+        boolean external = menu != comp.inventoryMenu;
+        long generation = external ? actionExecutor.getOpenContainerMenuGen() : 0;
+        if (external) {
+            var pos = actionExecutor.getOpenContainerPos();
+            if (!evidenceBus.matchesOpenMenu(menu, menu.containerId, generation))
+                return Map.of("menu_open", true, "state", "stale");
+            if (pos == null) return Map.of("menu_open", true, "state", "unknown");
+            if (!comp.serverLevel().hasChunkAt(pos.toBlockPos())) return Map.of("menu_open", true, "state", "unloaded");
+            if (!MenuSession.canInspectExternalMenu(menu, accessPolicy, comp.serverLevel(), pos,
+                    actionExecutor.getOpenContainerDimension(), generation, evidenceBus))
+                return Map.of("menu_open", true, "state", "unreadable");
+        }
+        return Map.of("menu_open", external, "state", external ? "known" : "empty",
+            "container_id", menu.containerId, "menu_generation", generation,
+            "carried", decisionStack(menu.getCarried()));
     }
 
     private Map<String, Object> computeObserve(
@@ -2683,6 +2753,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         java.util.function.Predicate<BlockPosDto> protectedCell =
             pos -> pos != null && policy.isProtected(pos.x(), pos.y(), pos.z());
         if (scope.targets().stream().anyMatch(protectedCell) || scope.sources().stream().anyMatch(protectedCell)
+            || (snap.decision() != null && snap.decision().objective() != null
+                && protectedCell.test(snap.decision().objective().position()))
+            || (snap.decision() != null && snap.decision().step() != null
+                && protectedCell.test(snap.decision().step().targetPos()))
             || (snap.blockInput() != null && protectedCell.test(snap.blockInput().step().targetPos()))
             || (snap.blockGoals() != null && snap.blockGoals().targets().stream().anyMatch(t -> protectedCell.test(t.pos()))))
             return JobVisibility.DENIED;
@@ -3825,7 +3899,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         );
     }
 
-    private static Map<String, Object> posToMap(BlockPosDto p) {
+    static Map<String, Object> posToMap(BlockPosDto p) {
         return Map.of("x", p.x(), "y", p.y(), "z", p.z());
     }
 

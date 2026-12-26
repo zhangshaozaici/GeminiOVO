@@ -416,6 +416,21 @@ public final class ActionControl {
         }
     }
 
+    /** Inputs frozen alongside the receipt, including remaining authorizations for the published revision. */
+    public record DecisionInputs(@Nullable Objective objective, @Nullable PlanStepDto step, boolean started,
+                                 @Nullable Integer remainingSteps, @Nullable Integer remainingTicks,
+                                 boolean historyTruncated) {
+        static DecisionInputs from(PlanState state, boolean historyTruncated) {
+            var budget = state.getBudget();
+            int index = state.getStepIndex();
+            var step = index >= 0 && index < state.getSteps().size() ? state.getSteps().get(index) : null;
+            return new DecisionInputs(state.getObjective(), step, state.getStepStarted(),
+                budget.maxSteps() > 0 ? Math.max(0, budget.maxSteps() - state.getExecutedActionCount()) : null,
+                budget.maxTicks() > 0 ? Math.max(0, budget.maxTicks() - state.getTicksElapsed()) : null,
+                historyTruncated);
+        }
+    }
+
     public record JobQuerySnapshot(
         String jobId,
         String requestId,
@@ -439,7 +454,8 @@ public final class ActionControl {
         Map<String, PositionSets.Published> positionSets,
         @Nullable BlockInput blockInput,
         @Nullable JobScope scope,
-        @Nullable OperationJournal.BudgetBalance balance
+        @Nullable OperationJournal.BudgetBalance balance,
+        @Nullable DecisionInputs decision
     ) {
         public JobQuerySnapshot(
             String jobId,
@@ -462,7 +478,7 @@ public final class ActionControl {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
                 completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, harvestSummary, stepId,
-                -1L, 0L, null, Map.of(), null, null, null
+                -1L, 0L, null, Map.of(), null, null, null, null
             );
         }
 
@@ -484,7 +500,7 @@ public final class ActionControl {
         ) {
             this(
                 jobId, requestId, worldId, planRev, status, pauseReason, detail, receipt, decisionTrace, metrics,
-                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of(), null, null, null
+                completedSteps, totalSteps, deliveryTarget, queuedReason, blockingOps, nextAction, null, null, -1L, 0L, null, Map.of(), null, null, null, null
             );
         }
 
@@ -507,7 +523,7 @@ public final class ActionControl {
                 queueStatus == null ? null : queueStatus.queuedReason(),
                 queueStatus == null ? List.of() : queueStatus.blockingOps(),
                 queueStatus == null ? null : queueStatus.nextAction(),
-                null, null, -1L, 0L, null, Map.of(), null, null, null
+                null, null, -1L, 0L, null, Map.of(), null, null, null, null
             );
         }
     }
@@ -694,6 +710,7 @@ public final class ActionControl {
     private final Map<String, Integer> pendingByJob = new LinkedHashMap<>();
     private final ConcurrentHashMap<String, String> publishedJobIdByRequestId = new ConcurrentHashMap<>();
     private volatile @Nullable String publishedActiveJobId = null;
+    @Nullable private String lastSettledJobId;
     private final Deque<String> queuedJobIds = new ArrayDeque<>();
     private final Deque<String> preemptedJobIds = new ArrayDeque<>();
     private final List<String> stoppedTodoJobIds = new ArrayList<>();
@@ -964,11 +981,12 @@ public final class ActionControl {
         }
     }
 
-    private void onDeliveryChanged(String jobId) {
+    private void onDeliveryChanged(String jobId, long pickupTick) {
         boolean durable;
         synchronized (this) {
             JobEntry entry = jobsById.get(jobId);
             if (entry == null) return;
+            lastServerTick = Math.max(lastServerTick, pickupTick);
             publishJobSnapshot(entry);
             durable = stoppedTodoJobIds.contains(jobId) || pendingByJob.containsKey(jobId) || entry.state.getStatus().isSettled();
             JobQuerySnapshot snap = publishedJobSnapshots.get(jobId);
@@ -1091,9 +1109,14 @@ public final class ActionControl {
             receiptVersion,
             entry.blockGoals, entry.positionSets, entry.blockInput, entry.scope,
             journal.budgetBalance(entry.jobId, entry.state.getBudget().breakBudget() - entry.pathClearBlocksUsed,
-                entry.state.getBudget().placeBudget())
+                entry.state.getBudget().placeBudget()), DecisionInputs.from(entry.state, journal.historyTruncated(entry.jobId))
         );
         publishedJobSnapshots.put(entry.jobId, snap);
+        // Only the foreground transition changes the default decision. A later pickup,
+        // query, or cancellation of a queued job must not replace it.
+        if (snap.status().isSettled() && entry.jobId.equals(publishedActiveJobId)) {
+            lastSettledJobId = entry.jobId;
+        }
         if (snap.receipt().pendingUnknownCount() > 0) {
             pendingByJob.put(entry.jobId, snap.receipt().pendingUnknownCount());
         } else {
@@ -1207,6 +1230,7 @@ public final class ActionControl {
         synchronized (this) {
             this.stopGeneration = Math.max(0L, stopGeneration);
             this.activeJobId = null;
+            this.lastSettledJobId = null;
             this.queuedJobIds.clear();
             this.preemptedJobIds.clear();
             this.stoppedTodoJobIds.clear();
@@ -3032,6 +3056,13 @@ public final class ActionControl {
         if (snapshot == null) return null;
         var published = snapshot.positionSets().get(parts[2]);
         return published != null && ref.equals(published.ref()) ? published : null;
+    }
+
+    @Nullable
+    public synchronized JobQuerySnapshot decisionJob(@Nullable String jobId) {
+        String selected = jobId == null ? getActiveJobId() : jobId;
+        if (selected == null) selected = lastSettledJobId;
+        return selected == null ? null : publishedJobSnapshots.get(selected);
     }
 
     @Nullable
