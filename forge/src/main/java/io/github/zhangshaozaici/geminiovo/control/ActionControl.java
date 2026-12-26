@@ -296,6 +296,7 @@ public final class ActionControl {
     public static final class JobEntry {
         @Nullable private JobScope scope;
         @Nullable private BooleanSupplier ownerIntent;
+        private boolean fromScene;
         @Nullable private BooleanSupplier directionCurrent;
         private final BlockGoals goals = new BlockGoals();
         @Nullable private BlockInput blockInput;
@@ -1393,9 +1394,10 @@ public final class ActionControl {
         private final PlanBudgetDto budget;
         private final List<PlanStepDto> steps;
         private final Objective objective;
+        private final boolean fromScene;
 
         private PreparedPlan(String worldId, String requestId, String goal, PlanBudgetDto budget,
-                             List<PlanStepDto> steps, String priority, Objective objective) {
+                             List<PlanStepDto> steps, String priority, Objective objective, boolean fromScene) {
             this.worldId = worldId;
             this.requestId = requestId;
             this.goal = goal;
@@ -1403,6 +1405,7 @@ public final class ActionControl {
             this.steps = steps;
             this.priority = priority;
             this.objective = objective;
+            this.fromScene = fromScene;
             this.signature = RequestDedupIndex.computePayloadSignature(worldId, priority,
                 objective == null ? goal : goal + "\n" + objective, budget, steps);
         }
@@ -1410,10 +1413,15 @@ public final class ActionControl {
 
     public static PreparedPlan preparePlan(String worldId, String requestId, String goal, PlanBudgetDto budget,
         List<PlanStepDto> steps, @Nullable String priority, @Nullable Objective objective) {
+        return preparePlan(worldId, requestId, goal, budget, steps, priority, objective, false);
+    }
+
+    public static PreparedPlan preparePlan(String worldId, String requestId, String goal, PlanBudgetDto budget,
+        List<PlanStepDto> steps, @Nullable String priority, @Nullable Objective objective, boolean fromScene) {
         if (requestId == null || requestId.isBlank()) throw new IllegalArgumentException("request_id is required");
         if (steps == null) throw new IllegalArgumentException("Plan must contain at least one step");
         List<PlanStepDto> canonical = canonicalizeSteps(steps, 0);
-        String invalid = objective == null ? PlanEngine.validateSteps(canonical)
+        String invalid = objective == null ? validatePlanSteps(canonical, fromScene)
             : canonical.isEmpty() ? null : "Cannot combine steps and objective";
         if (invalid != null) throw new IllegalArgumentException(invalid);
         String normalized = RequestDedupIndex.normalizeAndValidatePriority(priority);
@@ -1421,7 +1429,13 @@ public final class ActionControl {
         String budgetErr = objective == null ? validateCompositeBudget(canonical, limits) : limits.validateForComposite(true);
         if (objective != null && limits.maxSteps() > 256) budgetErr = "Objective max_steps exceeds 256";
         if (budgetErr != null) throw new IllegalArgumentException(budgetErr);
-        return new PreparedPlan(worldId, requestId, goal == null ? "" : goal, limits, canonical, normalized, objective);
+        return new PreparedPlan(worldId, requestId, goal == null ? "" : goal, limits, canonical, normalized, objective, fromScene);
+    }
+
+    private static String validatePlanSteps(List<PlanStepDto> steps, boolean fromScene) {
+        if (fromScene && containsStepType(steps, "accept_team_invite", null))
+            return "Invitation acceptance requires a direct owner-authorized request";
+        return PlanEngine.validateSteps(steps);
     }
 
     public SubmitOutcome submitPrepared(PreparedPlan plan, boolean companionPresent, @Nullable CompanionPlayer companion) {
@@ -1533,6 +1547,7 @@ public final class ActionControl {
             }
             entry.batches = batches;
             entry.ownerIntent = ownerIntent;
+            entry.fromScene = plan.fromScene;
             entry.directionCurrent = directionCurrent;
             if (objective != null) entry.objectiveMemory = new ObjectiveController.Memory();
             jobsById.put(jobId, entry);
@@ -1713,7 +1728,7 @@ public final class ActionControl {
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());
             }
             List<PlanStepDto> canonicalTail = canonicalizeSteps(tailSteps, 0);
-            String validationErr = PlanEngine.validateSteps(canonicalTail);
+            String validationErr = validatePlanSteps(canonicalTail, entry.fromScene);
             if (validationErr != null) {
                 return new ModifyOutcome(false, "INVALID_PARAMS", validationErr,
                     jobId, entry.state.getPlanRev(), entry.state.getCompletedSteps());

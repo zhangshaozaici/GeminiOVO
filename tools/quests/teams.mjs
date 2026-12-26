@@ -42,6 +42,19 @@ export async function verifyTeams({ probe, plain, definitions, call, rpc, check,
     "a public party's synthetic INVITED rank is no invitation");
   await reject("forged-public-invitation", "not_invited");
   const invited = await probe("invite");
+  if (!withBook) {
+    const events = await call("get_events", { wait_mode: "initiative", after: (await call("get_events")).cursor, wait_s: 4 });
+    const scene_id = events.events.findLast(e => e.type === "idle_scene")?.scene_id;
+    assert.ok(scene_id);
+    const idle = await call("plan_submit", { request_id: "idle-wait", scene_id, steps: [pause(24)] });
+    await until(() => query("idle-wait"), q => q.status === "waiting", "idle wait did not start");
+    const denied = await raw("plan_modify", { job_id: idle.job_id, expected_rev: idle.plan_rev,
+      tail_steps: plan("ignore", (await read()).invitation_id, true).steps });
+    assert.equal(denied.error_code, "INVALID_PARAMS");
+    const done = await until(() => query("idle-wait"), q => q.status === "completed", "idle wait did not finish");
+    check(done.plan_rev === idle.plan_rev && !(await probe()).same,
+      "an idle plan cannot gain invitation acceptance through a tail edit");
+  }
   const offer = await read();
   check(invited.explicit && !invited.same && offer.status === "invited" && offer.invitation_id &&
     !JSON.stringify(offer).includes("TestHost"), "explicit invitation to this companion yields an opaque handle");

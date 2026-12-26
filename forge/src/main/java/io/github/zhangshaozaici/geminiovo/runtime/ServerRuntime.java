@@ -2851,9 +2851,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             var request = actionControl.prepareRequest(requestId, signature, () -> {
                 List<PlanStepDto> steps = input == null ? List.of() :
                     parseSteps(PositionBatch.expand(input, batches, actionControl::findPositionSet), 0);
-                if (scene != null && steps.stream().anyMatch(step -> "accept_team_invite".equals(step.type())))
-                    throw new IllegalArgumentException("Invitation acceptance requires a direct owner-authorized request");
-                return ActionControl.preparePlan(worldId, requestId, goal, budget, steps, priority, objective);
+                return ActionControl.preparePlan(worldId, requestId, goal, budget, steps, priority, objective, scene != null);
             });
             if (signature == null && questId != null) request = new ActionControl.PreparedRequest(requestId,
                 request.signature() + ":quest:" + questId, request.plan());
