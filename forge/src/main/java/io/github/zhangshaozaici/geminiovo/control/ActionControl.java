@@ -31,6 +31,7 @@ import io.github.zhangshaozaici.geminiovo.planning.PlanTickOutput;
 import io.github.zhangshaozaici.geminiovo.planning.StepExecutionStatus;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import io.github.zhangshaozaici.geminiovo.protection.OwnerRegistry;
+import io.github.zhangshaozaici.geminiovo.runtime.DiagnosticClock;
 import io.github.zhangshaozaici.geminiovo.storage.CompanionStore;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
@@ -728,6 +729,7 @@ public final class ActionControl {
     private int localWatchMaxEntitiesPerTick = DEFAULT_LOCAL_WATCH_MAX_ENTITIES_PER_TICK;
     @Nullable private volatile ActiveLocalWatch activeLocalWatch = null;
     private final LocalWatchStats localWatchStats = new LocalWatchStats();
+    private final DiagnosticClock diagnostics;
     @Nullable private java.util.function.ToLongBiFunction<String, JobReceiptView> receiptVersionSupplier = null;
     private final Map<String, LocalReceiptVersion> localReceiptVersions = new HashMap<>();
     @Nullable private Map<String, Integer> lastObservedInventoryCounts = null;
@@ -808,6 +810,19 @@ public final class ActionControl {
         EventPublisher eventPublisher,
         int maxDedupEntries
     ) {
+        this(ownerRegistry, accessPolicy, journal, executor, eventPublisher, maxDedupEntries, new DiagnosticClock());
+    }
+
+    public ActionControl(
+        OwnerRegistry ownerRegistry,
+        AccessPolicy accessPolicy,
+        OperationJournal journal,
+        ActionExecutor executor,
+        EventPublisher eventPublisher,
+        int maxDedupEntries,
+        DiagnosticClock diagnostics
+    ) {
+        this.diagnostics = diagnostics;
         this.ownerRegistry = ownerRegistry;
         this.accessPolicy = accessPolicy;
         this.journal = journal;
@@ -1766,7 +1781,7 @@ public final class ActionControl {
     }
 
     private StopOutcome cancelPlans(String reason, long currentTick, @Nullable CompanionPlayer companion) {
-        long startNs = System.nanoTime();
+        long startNs = diagnostics.start();
         String stopText = reason != null && !reason.isBlank() ? reason : "Stopped by owner";
         this.lastServerTick = Math.max(this.lastServerTick, currentTick);
         submissionEpoch++;
@@ -1810,15 +1825,15 @@ public final class ActionControl {
         } finally {
             cancelling = false;
         }
-        this.lastStopLatencyMs = Math.max(0.01, (System.nanoTime() - startNs) / 1_000_000.0);
+        this.lastStopLatencyMs = startNs == 0L ? 0.0 : Math.max(0.01, (System.nanoTime() - startNs) / 1_000_000.0);
 
         Map<String, Object> fields = new LinkedHashMap<>();
         fields.put("reason", reason == null ? "stop" : reason);
         fields.put("stop_generation", stopGeneration);
         fields.put("invalidated_job_id", invalidatedId);
         fields.put("in_flight_operations", List.of());
-        fields.put("stop_latency_ms", lastStopLatencyMs);
-        fields.put("stop_latency_ticks", lastStopLatencyTicks);
+        fields.put("stop_latency_ms", startNs == 0L ? null : lastStopLatencyMs);
+        fields.put("stop_latency_ticks", startNs == 0L ? null : lastStopLatencyTicks);
         eventPublisher.publish("plan_stopped", fields);
         evictTerminalJobsIfNeeded();
         return new StopOutcome(true, stopGeneration, currentTick, lastStopLatencyMs, invalidatedId, List.of());
@@ -2358,7 +2373,7 @@ public final class ActionControl {
         boolean alreadyStarted,
         WatchBudget budget
     ) {
-        long startNs = System.nanoTime();
+        long startNs = diagnostics.start();
         localWatchStats.totalChecks++;
         try {
             LocalWatchProbe probe = localWatchProbeForTest != null
@@ -2482,7 +2497,7 @@ public final class ActionControl {
             }
             return payload;
         } finally {
-            localWatchStats.recordDuration(System.nanoTime() - startNs);
+            if (startNs != 0L) localWatchStats.recordDuration(System.nanoTime() - startNs);
         }
     }
 

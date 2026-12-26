@@ -16,11 +16,11 @@ GeminiOVO 是一个 Minecraft Forge 模组，能让你常用的 AI 加入存档�
 
 **游戏环境**　Minecraft Java 版 1.20.1 · Forge 47.4.10 · Java 17
 
-在运行游戏的电脑上打开一款支持 MCP 工具的 AI 客户端。模组负责操作游戏，AI 由客户端提供。
+在运行游戏的电脑上打开支持本机 **Streamable HTTP MCP** 的 AI 客户端。游戏里只需安装一个发行 JAR。直连无需 Node.js、Python 或专用插件，也不用给模组提供模型密钥、用量记录或日志。让客户端保持在线，它负责调用模型、理解新消息和下达新指令。
 
 **1. 安装模组**
 
-先退出游戏。从启动器打开你要玩的游戏或整合包的目录，把 `geminiovo-1.20.1-2.2.0.jar` 放进里面的 `mods` 文件夹。升级时移出旧版 JAR。使用 stdio 的玩家请一并更新[桥接脚本](plugin/forge-mcp-bridge.mjs)。
+先退出游戏。从启动器打开你要玩的游戏或整合包的目录，把 `geminiovo-1.20.1-2.2.0.jar` 放进里面的 `mods` 文件夹。升级时移出旧版 JAR。
 
 **2. 进入单人世界**
 
@@ -28,8 +28,8 @@ GeminiOVO 是一个 Minecraft Forge 模组，能让你常用的 AI 加入存档�
 
 | 你的 AI 客户端 | 在聊天栏里点什么 |
 | --- | --- |
-| 能直接访问本机 HTTP 服务 | 点 **复制首次接入**，把整段文字粘贴到受信任的 AI 对话里发送。 |
 | 支持导入 MCP 配置 | 点 **复制配置JSON** 并导入客户端。启用工具后，点 **复制给Agent**，把文字发给 AI。 |
+| 能直接调用本机 Streamable HTTP MCP | 点 **复制首次接入**，把整段文字仅交给受信任的本机客户端。 |
 | 已经能调用 GeminiOVO 工具 | 点 **复制给Agent**，把文字发给 AI。 |
 
 > [!WARNING]
@@ -41,7 +41,7 @@ GeminiOVO 是一个 Minecraft Forge 模组，能让你常用的 AI 加入存档�
 
 > 跟我来，看看附近有什么。
 
-没看到伙伴？输入 `/geminiovo status`，如果显示 `CompanionPresent=true`，说明它已经进了这个世界。
+没看到伙伴？输入 `/geminiovo status`，如果显示 `CompanionPresent=true`，说明它已经进了这个世界。想知道它现在能做什么，可以让 AI 查看这个世界的工具列表和动作说明。换客户端或掉线后，让它先查看当前任务和原请求的结果，避免重复操作。
 
 ## 常用命令
 
@@ -103,8 +103,6 @@ MCP 只接受本机连接。把模组装到服务器的 `mods` 目录，AI 客�
 
 </details>
 
-## 开发
-
-在仓库根目录用 JDK 17 和 Node.js 24 运行 `node tools/check.mjs`。打开 `forge/build/libs/`。安装不带 `-slim` 的 JAR。
+## 更多资料
 
 [陪玩示例](plugin/skills/play-minecraft/SKILL.md) · [构建与测试](CONTRIBUTING.md) · [报告安全问题](SECURITY.md) · [MIT 许可](LICENSE)

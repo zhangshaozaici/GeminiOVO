@@ -16,6 +16,7 @@ import io.github.zhangshaozaici.geminiovo.companion.CompanionSkinCodec;
 import io.github.zhangshaozaici.geminiovo.control.ActionControl;
 import io.github.zhangshaozaici.geminiovo.control.PositionSets;
 import io.github.zhangshaozaici.geminiovo.control.BlockGoals;
+import io.github.zhangshaozaici.geminiovo.control.RequestDedupIndex;
 import io.github.zhangshaozaici.geminiovo.control.SelfRescueController;
 import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
@@ -218,6 +219,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private final MainThreadTimings timings = new MainThreadTimings();
+    private final DiagnosticClock diagnostics = new DiagnosticClock();
     private long tickStartNs = 0L;
     private final LazyMetricsCache lazyMetrics = new LazyMetricsCache();
     private volatile int cachedLoadedChunksCount = 0;
@@ -268,7 +270,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.environmentMemory.restoreRecords(this.companionStore.listEnvironmentMemories());
         this.selfRescueController = new SelfRescueController();
         this.worldObservation = new WorldObservation(accessPolicy, ownerRegistry, observationStore, environmentMemory);
-        this.companionLifecycle = new CompanionLifecycle(server, companionStore, evidenceBus, this);
+        this.companionLifecycle = new CompanionLifecycle(server, companionStore, evidenceBus, this, diagnostics);
         this.actionExecutor = new ActionExecutor(accessPolicy, operationJournal);
         this.idleDropPathFollower = actionExecutor.idleFollower();
         this.eventCursor = new EventCursor();
@@ -277,7 +279,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             accessPolicy,
             operationJournal,
             actionExecutor,
-            this::publishControlEvent
+            this::publishControlEvent,
+            RequestDedupIndex.DEFAULT_MAX_ENTRIES,
+            diagnostics
         );
         this.lastPersistedStopGen = companionStore.getStopGeneration();
         this.actionControl.restoreHistory(lastPersistedStopGen, companionStore.listStoppedTodos());
@@ -372,9 +376,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 persistSkippedNoOpCount++;
                 return;
             }
-            long t0 = System.nanoTime();
+            long t0 = diagnostics.start();
             companionStore.flushOwnData(server);
-            long elapsed = Math.max(0L, System.nanoTime() - t0);
+            long elapsed = t0 == 0L ? 0L : Math.max(0L, System.nanoTime() - t0);
             persistFlushCount++;
             persistLastFlushNanos = elapsed;
             if (elapsed > persistMaxFlushNanos) {
@@ -461,7 +465,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public void onTickStart() {
-        tickStartNs = System.nanoTime();
+        diagnostics.recorderPresent(mcpEndpoint.hasRecorder());
+        tickStartNs = diagnostics.start();
         observationStore.invalidateSameTickReads();
     }
 
@@ -492,7 +497,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     public void onTickEnd() {
         if (!running) return;
-        long endStart = System.nanoTime();
+        long endStart = diagnostics.start();
         serverTickCount++;
 
         ServerLevel overworld = server.overworld();
@@ -505,7 +510,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
         ServerLevel compLevel = companionPresent ? companion.serverLevel() : overworld;
         if (companionPresent) actionControl.invalidateChangedScope(worldId, compLevel, serverTickCount, companion);
-        long spatialStart = System.nanoTime();
+        long spatialStart = diagnostics.start();
         localFacts.activate(companionPresent && ownerRegistry.isBound() ? historyScope(AccessPolicy.dimensionIdOf(compLevel)) : null);
         localFacts.tick(serverTickCount, pos -> LocalBlockFacts.inspect(compLevel, accessPolicy, pos, null));
         timings.spatial.record(spatialStart, serverTickCount);
@@ -591,7 +596,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 return rRes.active();
             },
             () -> {
-                long start = System.nanoTime();
+                long start = diagnostics.start();
                 actionControl.onServerTick(server, compLevel, worldId, serverTickCount, companion, owner);
                 timings.plan.record(start, serverTickCount);
             }
@@ -613,7 +618,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
 
         if (companionPresent) {
-            long physicsStart = System.nanoTime();
+            long physicsStart = diagnostics.start();
             companion.tickCompanionPhysics();
             timings.physics.record(physicsStart, serverTickCount);
             physicsAdvanceCount.incrementAndGet();
@@ -622,9 +627,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             }
         }
         observationStore.invalidateSameTickReads();
-        cachedLoadedChunksCount = Math.max(0, overworld.getChunkSource().getLoadedChunksCount());
+        if (diagnostics.enabled()) cachedLoadedChunksCount = Math.max(0, overworld.getChunkSource().getLoadedChunksCount());
 
-        long publishStart = System.nanoTime();
+        long publishStart = diagnostics.start();
         publishStatusSnapshot();
         if (!initiativeWaiters.isEmpty() && idleScene.due(serverTickCount)
             && initiativeWaiters.stream().anyMatch(McpSessions.Call::current)) publishIdleScene();
@@ -824,13 +829,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public static String buildAttachedAgentPrompt() {
-        return "请用当前已挂载的 GeminiOVO 工具加入我的存档。直接调用 companion_join，再用 companion_status 确认。成功后用 say 打个招呼。"
+        return "请用当前已挂载的 GeminiOVO 工具加入我的存档。" + LocalMcpEndpoint.START_GUIDANCE + "首次加入后用 say 打个招呼。"
             + LocalMcpEndpoint.PLAY_GUIDANCE + "不要打开网页、搜索项目、安装依赖或再建写连接。失败时告诉我卡在哪一步。";
     }
 
     public static String buildFirstConnectAgentPrompt(String pairUrl) {
         return "这是本机 GeminiOVO 的 Streamable HTTP MCP 地址：" + pairUrl
-            + "\n用同一会话 POST JSON-RPC initialize，保存响应头 MCP-Session-Id，发送 notifications/initialized，再调用 companion_join 与 companion_status 确认。成功后用 say 打个招呼。"
+            + "\n用同一会话 POST JSON-RPC initialize，保存响应头 MCP-Session-Id，发送 notifications/initialized，再用 tools/list 查看能力。"
+            + LocalMcpEndpoint.START_GUIDANCE + "首次加入后用 say 打个招呼。"
             + LocalMcpEndpoint.PLAY_GUIDANCE + "按 initialize.instructions 连续操作。勿当网页打开，不要拆掉链接中的认证路径或再拼一层 /mcp。";
     }
 
@@ -872,7 +878,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 "[复制配置JSON]",
                 ChatFormatting.GOLD,
                 mcpConfigJson,
-                "点击复制通用 mcpServers 配置 JSON"
+                "点击复制含密钥的 Streamable HTTP 配置，仅导入受信任的本机客户端"
             ))
             .append(Component.literal(trailingNote).withStyle(ChatFormatting.GRAY));
         player.sendSystemMessage(msg);
@@ -1538,11 +1544,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private Map<String, Object> dispatchOnGameThread(String toolName, JsonObject args, @Nullable Submission submission,
                                                       @Nullable CompanionConnection.Pending pending, @Nullable McpSessions.Call call) {
-        long enqueued = System.nanoTime();
+        long enqueued = diagnostics.start();
         long modifyReceivedAt = "plan_modify".equals(toolName) ? eventCursor.currentCursor() : 0;
         java.util.function.Supplier<Map<String, Object>> action = () -> {
             timings.queue.record(enqueued, serverTickCount);
-            long started = System.nanoTime();
+            long started = diagnostics.start();
             boolean isProtectionWrite = "protection".equals(toolName)
                 && args != null
                 && args.has("action")
@@ -1591,7 +1597,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     case "stop" -> handleStop(args);
                     case "say" -> handleSay(args);
                     case "protection" -> handleProtection(args);
-                    default -> error("INVALID_PARAMS", "Unknown MCP tool: " + toolName);
+                    default -> error("INVALID_PARAMS", "Unknown MCP tool. Check tools/list.");
                 };
             } finally {
                 timings.tool(toolName).record(started, serverTickCount);
@@ -1807,7 +1813,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ? args.get("dimension").getAsString() : null;
         ServerLevel targetLevel = resolveLevel(requestedDim, comp);
         if (targetLevel == null) {
-            return error("INVALID_PARAMS", "Unknown dimension: " + requestedDim);
+            return error("INVALID_PARAMS", "Unknown dimension");
         }
         String targetDimId = targetLevel.dimension().location().toString();
         BlockPosDto center = blockPos != null
@@ -2971,7 +2977,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 return buildPlanQuerySummary(snap, receiptVersion, visible);
             }
             if (!"full".equals(mode)) {
-                return error("INVALID_PARAMS", "Invalid plan_query detail '" + detail + "'; expected 'summary' or 'full'");
+                return error("INVALID_PARAMS", "Invalid plan_query detail. Expected 'summary' or 'full'");
             }
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -3335,7 +3341,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("ok", true);
         out.put("stopped", res.stopped());
         out.put("stop_tick", res.stopTick());
-        out.put("stop_latency_ms", res.stopLatencyMs());
+        out.put("stop_latency_ms", res.stopLatencyMs() > 0 ? res.stopLatencyMs() : null);
         out.put("invalidated_job_id", res.invalidatedJobId());
         out.put("in_flight_operations", res.inFlightOperations());
         return out;
@@ -3672,7 +3678,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ? args.get("dimension").getAsString() : null;
         ServerLevel dimLevel = resolveLevel(requestedDim, comp);
         if (requestedDim != null && !requestedDim.isBlank() && dimLevel == null) {
-            return error("INVALID_PARAMS", "Unknown dimension: " + requestedDim);
+            return error("INVALID_PARAMS", "Unknown dimension");
         }
         String dimId = dimLevel != null
             ? dimLevel.dimension().location().toString()
@@ -3734,7 +3740,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 eventCursor.publish("protection_changed", serverTickCount, Map.of("action", action, "name", name));
             }
             default -> {
-                return error("INVALID_PARAMS", "Unknown protection action: " + action);
+                return error("INVALID_PARAMS", "Unknown protection action");
             }
         }
         if (mutated && !companionStore.isWriteBlockedByUnknownSchema()) {
@@ -3812,8 +3818,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         @Nullable Double maxMainThreadStallMs,
         double rawLastStopLatencyMs,
         long rawLastStopLatencyTicks,
-        double memUsedMb,
-        int loadedChunksCount,
+        @Nullable Double memUsedMb,
+        @Nullable Integer loadedChunksCount,
         long modelWakeups,
         long agentMcpRoundtrips,
         long recorderMcpCalls,
@@ -3830,7 +3836,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         m.put("max_main_thread_stall_ms", maxMainThreadStallMs == null ? null : round3(maxMainThreadStallMs));
         m.put("stop_latency_ms", hasStopLatency ? round3(rawLastStopLatencyMs) : null);
         m.put("stop_latency_ticks", hasStopLatency ? rawLastStopLatencyTicks : null);
-        m.put("memory_used_mb", round3(memUsedMb));
+        m.put("memory_used_mb", memUsedMb == null ? null : round3(memUsedMb));
         m.put("loaded_chunks_count", loadedChunksCount);
         m.put("model_wakeups", modelWakeups);
         m.put("mcp_roundtrips", agentMcpRoundtrips);
@@ -3864,8 +3870,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             }
             return ts;
         });
-        Runtime rt = Runtime.getRuntime();
-        double memUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0);
+        boolean sampling = diagnostics.enabled();
+        Double memUsedMb = null;
+        if (sampling) {
+            Runtime rt = Runtime.getRuntime();
+            memUsedMb = (rt.totalMemory() - rt.freeMemory()) / (1024.0 * 1024.0);
+        }
         Map<String, Object> result = buildMetricsMap(
             (Double) tickStats.get("tick_median_ms"),
             (Double) tickStats.get("tick_p95_ms"),
@@ -3873,7 +3883,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             actionControl.getLastStopLatencyMs(),
             actionControl.getLastStopLatencyTicks(),
             memUsedMb,
-            cachedLoadedChunksCount,
+            sampling ? cachedLoadedChunksCount : null,
             totalModelWakeups.get(),
             totalMcpRoundtrips.get(),
             totalRecorderMcpCalls.get(),

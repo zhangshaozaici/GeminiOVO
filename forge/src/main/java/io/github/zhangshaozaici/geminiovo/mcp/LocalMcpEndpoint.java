@@ -47,6 +47,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class LocalMcpEndpoint {
     public static final String MCP_PROTOCOL_VERSION = "2025-11-25";
     public static final int DEFAULT_MCP_PORT = 38472;
+    public static final String START_GUIDANCE = "先读 companion_status，未加入时才用 companion_join，再查状态确认。"
+        + "断线或交接后用 observe(scope=decision) 核对任务，回包丢失按原 request_id 调 plan_query。";
     public static final String PLAY_GUIDANCE = "陪玩时主动观察并决定下一件有用的事，直接执行，无需逐步请示。主人新消息优先，喊停立即 stop，等新意图，不重做旧任务。"
         + "先接续未完目标，空闲用 get_events(wait_mode=initiative,after=已读游标,wait_s=45,compact=true)，按 idle_scene 和现场选择目标。"
         + "自主提交带 scene_id，过期先看新消息。遵守保护和预算，不擅拆已有设施。";
@@ -176,6 +178,10 @@ public final class LocalMcpEndpoint {
         return sessions.isObserver(sessionId);
     }
 
+    public boolean hasRecorder() {
+        return sessions.hasRecorder();
+    }
+
     public long getObserverToolCalls() {
         return observerToolCalls.get();
     }
@@ -269,6 +275,8 @@ public final class LocalMcpEndpoint {
             }
 
             idEl = rpc.get("id");
+            if (idEl != null && (!idEl.isJsonPrimitive()
+                || (idEl.getAsJsonPrimitive().isString() && sensitive(idEl.getAsString())))) idEl = null;
             String rpcMethod = rpc.has("method") && !rpc.get("method").isJsonNull()
                 ? rpc.get("method").getAsString() : "";
             JsonObject params = rpc.has("params") && rpc.get("params").isJsonObject()
@@ -291,7 +299,7 @@ public final class LocalMcpEndpoint {
                 }
                 case "tools/call" -> handleToolCall(ex, idEl, params, authority);
                 case "ping" -> sendJson(ex, 200, jsonRpcResult(idEl, Map.of()));
-                default -> sendJson(ex, 200, jsonRpcError(idEl, -32601, "Method not found: " + rpcMethod, "INVALID_PARAMS"));
+                default -> sendJson(ex, 200, jsonRpcError(idEl, -32601, "Method not found", "INVALID_PARAMS"));
             }
         } catch (McpSessions.Rejected denied) {
             if (denied.status == 400 || denied.status == 404) {
@@ -300,8 +308,9 @@ public final class LocalMcpEndpoint {
                 sendJson(ex, denied.status, jsonRpcToolResult(idEl, Map.of(
                     "ok", false, "error_code", denied.code, "message", denied.getMessage()), true));
             }
-        } catch (Throwable t) {
-            sendJson(ex, 500, Map.of("ok", false, "error_code", "INTERNAL_ERROR", "message", String.valueOf(t.getMessage())));
+        } catch (Throwable unexpected) {
+            sendJson(ex, 500, Map.of("ok", false, "error_code", "INTERNAL_ERROR",
+                "message", "MCP call failed. Check companion_status and query any submitted request before retrying."));
         }
     }
 
@@ -315,15 +324,15 @@ public final class LocalMcpEndpoint {
             return;
         }
         var session = sessions.open(authority, ex.getRequestHeaders().getFirst("MCP-Session-Id"),
-            isObserverClientName(name) || (readOnly != null && readOnly.getAsBoolean()));
+            readOnly != null && readOnly.getAsBoolean(), isObserverClientName(name));
         ex.getResponseHeaders().set("MCP-Session-Id", session.id);
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("protocolVersion", MCP_PROTOCOL_VERSION);
         result.put("capabilities", Map.of("tools", Map.of("listChanged", false)));
         result.put("serverInfo", Map.of("name", "geminiovo-forge", "version", modVersion));
-        result.put("instructions", session.observer ? "只读会话，可查询状态、任务和事件。"
-            : "先读 companion_status，未加入时用 companion_join。断线或交接后先核对状态，回包丢失按原 request_id 调 plan_query。"
+        result.put("instructions", session.observer ? "只读会话。用 tools/list 查看能力，可查询状态、任务和事件。"
+            : "用 tools/list 查看本世界可用能力，按需用 observe(scope=actions,query=动作名) 查参数。" + START_GUIDANCE
             + "用 DELETE 和原 MCP-Session-Id 释放控制，闲置两分钟后重新初始化。" + PLAY_GUIDANCE
             + " plan_submit(request_id,budget,wait_s=30,after,compact=true,watch_items) 一次交目标 objective 或连续 steps。"
             + "用 branch/loop 就地判断，空手右键用 empty_hand=true。读 events、brief_state.job.delivery 和 inventory_counts。"
@@ -350,9 +359,21 @@ public final class LocalMcpEndpoint {
         }
         Map<String, Object> payload = call.finish(toolName, toolDispatcher.callTool(toolName, args, call));
         boolean isErr = Boolean.FALSE.equals(payload.get("ok"));
+        // A validator may quote an invalid value. Protect both MCP representations.
+        if (isErr && sensitive(GSON.toJson(payload))) {
+            payload = Map.of("ok", false, "error_code", payload.getOrDefault("error_code", "INVALID_PARAMS"),
+                "message", "Request rejected. Check the parameters in tools/list.");
+        }
         boolean compact = args.has("compact") && args.get("compact").isJsonPrimitive()
             && args.getAsJsonPrimitive("compact").isBoolean() && args.get("compact").getAsBoolean();
         sendJson(ex, 200, jsonRpcToolResult(idEl, payload, isErr, compact));
+    }
+
+    private boolean sensitive(String value) {
+        String lower = value.toLowerCase(Locale.ROOT);
+        return lower.contains(token.toLowerCase(Locale.ROOT)) || lower.contains("/mcp/") ||
+            lower.contains("authorization:") || lower.contains("bearer ") || lower.contains("mcpservers") ||
+            lower.contains("\\\"jsonrpc\\\"") || lower.contains("\"jsonrpc\"");
     }
 
     private boolean isWritableToolCall(String toolName, JsonObject args) {

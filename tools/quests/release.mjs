@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, copyFile, cp, mkdir, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { access, copyFile, cp, mkdir, readFile, readdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,6 +45,7 @@ export async function verifyReleaseServers(ctx) {
   if (!process.env.JAVA_HOME || !/^javac 17\./.test(execFileSync(jdk("javac"), ["-version"], { windowsHide: true })))
     throw Error("Set JAVA_HOME to a JDK 17 installation");
   const teams = ctx.mode === "teams";
+  const direct = ctx.mode === "direct" || ctx.mode === "diagnostics";
   const quests = ctx.mode === "quests" || teams;
   const env = quests ? "GEMINI_OVO_QUEST_SERVER" : "GEMINI_OVO_VERIFY_SERVER";
   const source = path.resolve(process.env[env]);
@@ -86,6 +87,7 @@ export async function verifyReleaseServers(ctx) {
     await symlink(path.join(source, "libraries"), libs, "junction");
     let last;
     const results = [];
+    let position;
     async function probe(op = "inspect") {
       consoleCmd(witness.toLowerCase() + " " + op);
       for (let i = 0; i < 200; i++) {
@@ -102,11 +104,19 @@ export async function verifyReleaseServers(ctx) {
       await rm(path.join(home, "runtime-endpoint.json"), { force: true });
       const now = await open(folder, () => {
         const child = spawn(jdk("java"), [
-          "-D" + witness.toLowerCase() + ".owner=" + owner, "-Xmx2G", "-Xms512m", "-Dfile.encoding=UTF-8",
+          ...(direct ? [] : ["-D" + witness.toLowerCase() + ".owner=" + owner, "-Xlog:class+load=info:file=classes.log",
+            "-Dgeminiovo.diagnostics=true"]),
+          "-Xmx2G", "-Xms512m", "-Dfile.encoding=UTF-8",
           "-Dgeminiovo.mcp.port=0", "-Dgeminiovo.home=" + home,
-          "-Xlog:class+load=info:file=classes.log", "@" + argsFile, "nogui"
-        ], { cwd: folder, windowsHide: true, detached: !win, env: { ...process.env, GEMINI_OVO_FORGE_HOME: home } });
+          "@" + argsFile, "nogui"
+        ], { cwd: folder, windowsHide: true, detached: !win, env: direct ?
+          { PATH: path.dirname(jdk("java")), SystemRoot: process.env.SystemRoot, TEMP: folder, TMP: folder } :
+          { ...process.env, GEMINI_OVO_FORGE_HOME: home } });
         createInterface({ input: child.stdout }).on("line", line => {
+          if (direct) {
+            const data = line.match(/entity data: \[([-.\d]+)d, ([-.\d]+)d, ([-.\d]+)d\]/);
+            if (data) position = data.slice(1).map(Number);
+          }
           if (line.includes(prefix)) results.push(line.split(prefix)[1].trim());
         });
         return child;
@@ -132,7 +142,7 @@ export async function verifyReleaseServers(ctx) {
             await copyFile(path.join(source, "mods", file), path.join(mods, file));
           if (!teamsOnly) await cp(path.join(fixture, "book"), path.join(folder, "config/ftbquests/quests"), { recursive: true });
           await compileWitness(folder, argsFile, version, teams ? path.join(fixture, "teams") : fixture, witness);
-        } else if (!quests) {
+        } else if (!quests && !direct) {
           if (name === "modded") {
             for (const file of required) await copyFile(path.join(source, "mods", file), path.join(mods, file));
           }
@@ -147,14 +157,63 @@ export async function verifyReleaseServers(ctx) {
       if (setup) await setup(folder);
       const flags = await launch();
       await journey(flags);
+      if (ctx.mode === "direct") {
+        const { x, y, z } = (await call("companion_status")).position;
+        consoleCmd("data get entity @a[limit=1] Pos");
+        for (let i = 0; !position && i < 100; i++) await sleep(50);
+        check(position?.every((v, i) => Math.floor(v) === [x, y, z][i]),
+          "vanilla player coordinates match the completed move");
+      }
     } finally {
       try { await close(); } finally { await unlink(libs); }
+    }
+    if (direct) {
+      check((await readdir(mods)).join() === jar && (await readdir(home)).sort().join() === "binding.json,mcp-token",
+        "only the release JAR and durable local pairing remain");
+      return;
     }
     const log = await readFile(path.join(folder, "classes.log"), "utf8");
     check(log.includes("geminiovo.quest.QuestBook ") && /dev\.ftb\.mods\.ftbquests\./.test(log) === (!plain && !teamsOnly),
       name + " FTB class loading matches the installation");
   }
 
+  if (ctx.mode === "diagnostics") return run("plain", async ({ switchSession }) => {
+    const count = async () => (await call("companion_status", { include_metrics: true })).metrics.timing.forge_tick?.count ?? 0;
+    check(await count() === 0, "ordinary controller has no timing samples");
+    await switchSession("readonly-client", true);
+    await sleep(300);
+    check((await call("companion_status")).read_only && await count() === 0, "read-only clients do not enable diagnostics");
+    await switchSession("geminiovo-telemetry-recorder");
+    for (let i = 0; i < 40 && await count() < 3; i++) await sleep(100);
+    check(await count() >= 3, "a connected development recorder can sample server ticks");
+    await switchSession("local-client");
+    await sleep(300);
+    const end = await count();
+    await sleep(500);
+    check(await count() === end, "releasing the recorder stops sampling");
+  });
+  if (direct) return run("plain", async flags => {
+    const status = () => call("companion_status", { include_metrics: true });
+    const before = await status();
+    const entries = (await call("observe", { scope: "actions", query: "move_to", detail: "full" })).actions.actions;
+    check(entries.length === 1 && entries[0].type === "move_to" && entries[0].required_params.includes("pos") &&
+      !/ftbteams|accept_team_invite|invitation_id/i.test(JSON.stringify(flags.definitions)),
+      "a direct controller can discover movement parameters without optional team dependencies");
+    await smoke(flags);
+    const wait = await call("plan_submit", { request_id: "direct-stop", steps: [{ id: "pause", type: "wait", ticks: 200 }] });
+    await call("stop");
+    const stopped = await call("plan_query", { job_id: wait.job_id, detail: "summary" });
+    const after = await status();
+    check(stopped.status === "stopped" && !after.active_job_id && !after.stopped, "direct stop cancels the original job");
+    check((await readdir(flags.home)).sort().join() === "binding.json,mcp-token,runtime-endpoint.json",
+      "active local pairing writes no diagnostic files");
+    check([before, after].every(({ metrics: m }) => Object.keys(m.timing).length === 0 && m.tick_median_ms === null &&
+      m.tick_p95_ms === null && m.max_main_thread_stall_ms === null && !Object.keys(m.last_join_us).length &&
+      m.stop_latency_ms === null && m.token_input === "unmeasured" && m.host_cost_usd === "unmeasured"),
+      "ordinary play and explicit status reads do not start diagnostic sampling");
+    check([before, after].every(({ metrics: m }) => m.memory_used_mb === null && m.loaded_chunks_count === null),
+      "ordinary status reads avoid heap and loaded chunk sampling");
+  });
   if (teams) {
     const { verifyTeams } = await import("./teams.mjs");
     await run("teams", verifyTeams);

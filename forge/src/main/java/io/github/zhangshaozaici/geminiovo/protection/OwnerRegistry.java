@@ -113,7 +113,7 @@ public final class OwnerRegistry {
             BoundOwner bound = bind(targetUuid, targetName == null || targetName.isBlank() ? "Owner" : targetName);
             return new BindOutcome(true, null, "bound", bound);
         } catch (IOException e) {
-            return new BindOutcome(false, "INTERNAL_ERROR", "Bind failed: " + e.getMessage(), current);
+            return new BindOutcome(false, "INTERNAL_ERROR", "Bind failed. Check local file permissions.", current);
         }
     }
 
