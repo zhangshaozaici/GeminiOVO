@@ -163,6 +163,16 @@ export async function verifyControls({ call, probe, check, consoleCmd }) {
       assert.equal(none.menu_list.total, 0);
       assert.deepEqual(none.menu_list.rows, []);
       assert.equal(none.menu_list.truncated, false);
+      if (block === "loom") {
+        const named = (await read({ query: "Red Chief" })).menu_list;
+        assert.equal(named.total, 4);
+        assert.deepEqual(Object.fromEntries(named.rows.map(r => [r.row_id, r.name])), {
+          "minecraft:square_top_left": "Red Chief Dexter Canton",
+          "minecraft:square_top_right": "Red Chief Sinister Canton",
+          "minecraft:stripe_top": "Red Chief",
+          "minecraft:triangles_top": "Red Chief Indented"
+        });
+      }
       const query = block === "stonecutter" ? { item_filter: "minecraft:stone_slab" } : { query: "Stripe Top" };
       const filtered = await read(query);
       const { menu_list: list } = filtered;

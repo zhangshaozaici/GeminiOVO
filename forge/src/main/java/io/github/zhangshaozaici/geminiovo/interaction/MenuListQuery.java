@@ -32,6 +32,7 @@ public record MenuListQuery(String source, String query, String itemFilter, int 
             return new Page(out, Map.of());
         }
         int matches = 0;
+        String idQuery = query.replace(' ', '_');
         var visible = new ArrayList<Row>();
         var indices = new HashMap<String, Integer>();
         for (int i = 0; i < rows.size(); i++) {
@@ -40,7 +41,7 @@ public record MenuListQuery(String source, String query, String itemFilter, int 
             indices.merge(row.id(), i, (a, b) -> -1);
             if (!itemFilter.isEmpty() && !itemFilter.equals(row.itemId())) continue;
             if (!query.isEmpty() && !row.name().toLowerCase(Locale.ROOT).contains(query)
-                && !row.id().toLowerCase(Locale.ROOT).contains(query)) continue;
+                && !row.id().toLowerCase(Locale.ROOT).contains(idQuery)) continue;
             if (matches++ >= offset && visible.size() < limit) visible.add(row);
         }
         var unique = new LinkedHashMap<String, Integer>();

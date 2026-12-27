@@ -5,6 +5,7 @@ import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus.SlotItemSna
 import io.github.zhangshaozaici.geminiovo.interaction.MenuListQuery.Row;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.inventory.LoomMenu;
 import net.minecraft.world.inventory.StonecutterMenu;
 import net.minecraft.world.item.BlockItem;
@@ -32,7 +33,7 @@ record MenuChoices(String kind, List<Row> rows, List<SlotItemSnapshot> inputs,
                 var stack = recipe.getResultItem(player.serverLevel().registryAccess());
                 var item = captureItemStack(0, stack);
                 results.add(item);
-                rows.add(new Row(recipe.getId().toString(), stack.getHoverName().getString(), item.itemId(), item.count()));
+                rows.add(new Row(recipe.getId().toString(), stack.copy().getHoverName().getString(), item.itemId(), item.count()));
             }
             return new MenuChoices("recipes", List.copyOf(rows),
                 List.of(captureItemStack(0, stone.getSlot(StonecutterMenu.INPUT_SLOT).getItem())),
@@ -42,9 +43,12 @@ record MenuChoices(String kind, List<Row> rows, List<SlotItemSnapshot> inputs,
         if (menu.getClass() == LoomMenu.class) {
             var loom = (LoomMenu) menu;
             var banner = captureItemStack(0, loom.getBannerSlot().getItem());
+            var color = loom.getDyeSlot().getItem().getItem() instanceof DyeItem dye ? dye.getDyeColor().getName() : "";
             for (var pattern : loom.getSelectablePatterns()) {
                 var key = pattern.unwrapKey().orElseThrow().location();
-                rows.add(new Row(key.toString(), key.getPath().replace('_', ' '), banner.itemId(), 1));
+                var label = "block." + key.getNamespace() + ".banner." + key.getPath() + "." + color;
+                var name = Component.translatableWithFallback(label, key.getPath().replace('_', ' ')).getString();
+                rows.add(new Row(key.toString(), name, banner.itemId(), 1));
             }
             return new MenuChoices("patterns", List.copyOf(rows), List.of(banner,
                 captureItemStack(1, loom.getDyeSlot().getItem()), captureItemStack(2, loom.getPatternSlot().getItem())),
