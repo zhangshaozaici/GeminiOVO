@@ -6,6 +6,7 @@ import io.github.zhangshaozaici.geminiovo.action.ActionExecutor.TickOutcome;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting;
+import io.github.zhangshaozaici.geminiovo.interaction.ExactTransfer;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuSession;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers;
 import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
@@ -222,6 +223,12 @@ final class MenuActionHandler {
                     "Menu generation mismatch before transfer_item (expected=" + expectedMenuGen + ", current=" + curGenBeforeOpen + ")"));
             }
         }
+        var transfer = exec.stepState.liveTransfer;
+        if (transfer != null && (companion.containerMenu == companion.inventoryMenu
+            || transfer.generation() != exec.openContainerMenuGen || !pos.equals(exec.openContainerPos))) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                "Menu closed or replaced during transfer. Inspect the menu and cursor."));
+        }
         if (companion.containerMenu == companion.inventoryMenu || !pos.equals(exec.openContainerPos)) {
             if ((previous != null && previous.entityMenu())
                 || (exec.openContainerIsEntity && (step.targetPos() == null || pos.equals(exec.openContainerPos)))) {
@@ -260,84 +267,59 @@ final class MenuActionHandler {
                 "Open container menu at " + pos.key() + " was closed or replaced; reacquire baseline before transfer"));
         }
 
-        TickOutcome blocked = checkTransferSlots(companion);
-        if (blocked != null) return blocked;
-        long currentMenuGen = exec.evidenceBus != null ? exec.evidenceBus.getCurrentMenuGeneration() : 0L;
-        boolean confirmAmbiguous = Boolean.TRUE.equals(step.confirmAmbiguous());
-        if (!MenuTransfers.isStructurallySafeStorageMenu(companion.containerMenu, companion)) {
-            if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                    "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")"));
-            }
-            if (!(confirmAmbiguous && expectedMenuGen > 0L && expectedMenuGen == currentMenuGen)) {
+        String label = ActionExecutor.supplyItem(step);
+        int moved = previous == null ? 0 : previous.moved();
+        int remaining = requestedCount - moved;
+        if (transfer == null) {
+            TickOutcome blocked = checkTransferSlots(companion);
+            if (blocked != null) return blocked;
+            if (!MenuTransfers.isStructurallySafeStorageMenu(companion.containerMenu, companion)
+                && !(Boolean.TRUE.equals(step.confirmAmbiguous()) && expectedMenuGen > 0L)) {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT,
                     "Ambiguous non-storage menu " + companion.containerMenu.getClass().getName()
                         + " blocked transfer_item (confirm_ambiguous=true with matching expected_menu_gen required)"));
             }
-        }
-
-        boolean isTake = "take".equals(dir);
-        String label = ActionExecutor.supplyItem(step);
-        int moved = previous == null ? 0 : previous.moved();
-        int remaining = requestedCount - moved;
-        BooleanSupplier revoked = menuRevoked(level, companion, pos, effectiveExpectedGen);
-        var room = MenuTransfers.transferRoom(companion, isTake, remaining,
-            stack -> ActionExecutor.matchesDropFilter(stack, step.itemId(), step.itemTag()));
-        String shortage = room.available() < remaining ? "source_short" : "capacity_short";
-        if (room.movable() == 0 || (!allowPartial && room.movable() < remaining)) {
-            exec.journal.recordSupply(exec.stepState.activeJobId,
-                new SupplyProgress(step.id(), dir, label, requestedCount, moved, shortage,
-                    previous == null ? "" : previous.concreteItem()));
-            exec.recordOp(dir, EffectsState.NONE, remaining, 0, shortage, currentTick, label);
-            return exec.finishStep(companion, new TickOutcome(allowPartial && moved > 0
-                ? StepExecutionStatus.SUCCEEDED : StepExecutionStatus.INSUFFICIENT_STOCK,
-                "Transferred " + moved + "/" + requestedCount + " " + label + " (" + shortage + ")",
-                previous == null ? null : previous.lastOp()));
-        }
-
-        // Keep a split stack and its cursor return atomic. Yield before touching the next source.
-        String item = room.firstItem();
-        int batch = room.firstCount();
-        BooleanSupplier canContinue = () -> !revoked.getAsBoolean();
-        var click = isTake
-            ? MenuTransfers.executeTake(companion, item, batch, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue)
-            : MenuTransfers.executePut(companion, item, batch, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue);
-        if (click.ambiguousSlot()) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT, click.detail()));
-        }
-        if (click.menuReplaced()) clearStaleExternalMenuTracking(companion, level);
-        if (click.abortedBeforeClick()) {
-            if (exec.accessPolicy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED) {
-                return exec.denyMenuAccess(companion, click.detail());
+            transfer = ExactTransfer.plan(companion, "take".equals(dir), remaining, allowPartial,
+                stack -> ActionExecutor.matchesDropFilter(stack, step.itemId(), step.itemTag()), -1, -1, effectiveExpectedGen);
+            if (transfer.movable() == 0) {
+                String shortage = transfer.reason();
+                exec.journal.recordSupply(exec.stepState.activeJobId,
+                    new SupplyProgress(step.id(), dir, label, requestedCount, moved, shortage,
+                        previous == null ? "" : previous.concreteItem()));
+                exec.recordOp(dir, EffectsState.NONE, remaining, 0, shortage, currentTick, label);
+                boolean stock = "source_short".equals(shortage) || "capacity_short".equals(shortage);
+                return exec.finishStep(companion, new TickOutcome(allowPartial && moved > 0
+                    ? StepExecutionStatus.SUCCEEDED : stock ? StepExecutionStatus.INSUFFICIENT_STOCK : StepExecutionStatus.FAILED,
+                    "Transferred " + moved + "/" + requestedCount + " " + label + " (" + shortage + ")",
+                    previous == null ? null : previous.lastOp()));
             }
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, click.detail()));
+            exec.stepState.liveTransfer = transfer;
         }
-        var diff = click.diff();
-        boolean verified = !click.menuReplaced() && diff != null && diff.reconciled() && !diff.hasCarriedGain()
-            && click.netMoved() > 0 && click.netMoved() <= batch;
-        if (!verified) {
-            String op = exec.recordOp(dir, click.clicked() ? EffectsState.UNKNOWN : EffectsState.NONE,
-                batch, 0, click.detail(), currentTick, item);
+        BooleanSupplier authorized = () -> companion.isAlive() && !companion.isRemoved()
+            && exec.isOpenMenuAuthorizedForClick(level, companion, pos, effectiveExpectedGen);
+        var click = transfer.next(companion, authorized, exec.isStoppedSupplier);
+        String item = click.item();
+        if (!click.failure().isEmpty()) {
+            if (!authorized.getAsBoolean()) clearStaleExternalMenuTracking(companion, level);
+            String op = exec.recordOp(dir, click.issued() ? EffectsState.UNKNOWN : EffectsState.NONE,
+                remaining, 0, click.failure(), currentTick, item);
             exec.journal.recordSupply(exec.stepState.activeJobId,
-                new SupplyProgress(step.id(), dir, label, requestedCount, moved, "unconfirmed"));
+                new SupplyProgress(step.id(), dir, label, requestedCount, moved, click.issued() ? "unconfirmed" : "interrupted"));
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                "Unconfirmed transfer. Inspect the menu before continuing (" + click.detail() + ")", op));
+                click.failure() + ". Inspect the menu and cursor before continuing.", op));
         }
 
-        int delta = click.netMoved();
-        moved += delta;
-        boolean done = moved >= requestedCount;
-        boolean partial = !done && room.movable() == delta;
-        String op = exec.recordOp(dir, EffectsState.CONFIRMED, partial ? remaining : delta, delta, click.detail(), currentTick, item);
-        String state = click.abortedMidTransfer() ? "interrupted" : done ? "satisfied" : partial ? shortage : "moving";
+        moved += click.delta();
+        boolean partial = click.finished() && moved < requestedCount;
+        String state = !click.finished() ? "moving" : partial ? transfer.reason() : "satisfied";
         String concrete = previous == null || item.equals(previous.concreteItem()) ? item : "";
+        String detail = "Transferred " + moved + "/" + requestedCount + " " + label + " (" + dir + ", " + state
+            + ", clicks=" + click.clicks() + ", cursor=" + click.cursor() + ")";
+        String op = exec.recordOp(dir, EffectsState.CONFIRMED, partial ? remaining : click.delta(), click.delta(),
+            detail, currentTick, item);
         exec.journal.recordSupply(exec.stepState.activeJobId,
             new SupplyProgress(step.id(), dir, label, requestedCount, moved, state, concrete));
-        String detail = "Transferred " + moved + "/" + requestedCount + " " + label + " (" + dir + ", " + state + ")";
-        if (click.abortedMidTransfer()) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, detail, op));
-        }
-        if (done || partial) {
+        if (click.finished()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, detail, op));
         }
         exec.stepState.transfer = new ActionExecutor.TransferProgress(pos, curDim, exec.openContainerIsEntity,

@@ -249,8 +249,10 @@ export async function verifyReleaseServers(ctx) {
   }
   if (ctx.mode === "slots") {
     const { verifySlots } = await import("../owner/slots.mjs");
+    const { verifyExact } = await import("../owner/exact.mjs");
     const { verifyCells } = await import("../owner/cells.mjs");
     return run("modded", async flags => {
+      await verifyExact(flags);
       await verifyCells(flags);
       await verifySlots(flags);
     });
