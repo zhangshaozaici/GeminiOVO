@@ -37,7 +37,7 @@ async function compileWitness(dir, argsFile, version, folder, witness, apiJar) {
   const settings = { cwd: dir, windowsHide: true, stdio: "inherit" };
   execFileSync(jdk("javac"), ["-cp", classes, "-proc:none", "-encoding", "UTF-8",
     "-d", "witness", path.join(folder, witness + ".java"),
-    ...(witness === "Probe106" ? ["Cells116", "Exact119", "Settle120", "Direct118"].map(id => path.join(folder, id + ".java")) : []),
+    ...(witness === "Probe106" ? ["Cells116", "Exact119", "Settle120", "Direct118", "ClickWitness"].map(id => path.join(folder, id + ".java")) : []),
     ...(witness === "Probe117" ? [path.join(folder, "Hands122.java")] : []),
     ...(["Probe88", "Probe107", "Probe112"].includes(witness) ? [path.join(fixture, "Local.java")] : [])], settings);
   execFileSync(jdk("jar"), ["cf", "mods/" + witness.toLowerCase() + ".jar", "-C", "witness", "."], settings);

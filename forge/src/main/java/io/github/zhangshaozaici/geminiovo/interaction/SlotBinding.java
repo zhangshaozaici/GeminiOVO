@@ -18,13 +18,21 @@ record SlotBinding(Container container, int index, boolean writable) {
 
     /** With opaque neighbours, neither a custom menu click nor an output callback is local by construction. */
     static boolean localPickup(AbstractContainerMenu menu, Slot slot) {
-        if (ROUTES.get(slot.getClass()) != Route.INHERITED) return false;
+        return ROUTES.get(slot.getClass()) == Route.INHERITED && nativeClick(menu);
+    }
+
+    static boolean nativeClick(AbstractContainerMenu menu) {
+        return nativeClick(menu, false);
+    }
+
+    static boolean nativeClick(AbstractContainerMenu menu, boolean collectAll) {
         try {
             for (Class<?> type = menu.getClass(); type != AbstractContainerMenu.class; type = type.getSuperclass()) {
                 for (var method : type.getDeclaredMethods()) {
                     switch (method.getName()) {
                         case "clicked", "m_150399_", "getSlot", "m_38853_", "getCarried", "m_142621_",
                              "setCarried", "m_142503_" -> { return false; }
+                        case "canTakeItemForPickAll", "m_5882_" -> { if (collectAll) return false; }
                     }
                 }
             }

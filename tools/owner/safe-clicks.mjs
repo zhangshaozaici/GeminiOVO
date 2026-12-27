@@ -39,5 +39,18 @@ export async function verifySafeClicks({ call, consoleCmd, probe, check }) {
     await call("stop");
   }
   check(true, "a known layout does not authorize a take callback that removes unrelated coal");
+  for (const [click_type, button] of [["QUICK_MOVE", 0], ["SWAP", 40]]) {
+    if (click_type === "QUICK_MOVE") await probe("redirect");
+    await open();
+    const current = await menu();
+    assert.ok(current.slots.every(slot => slot.owner_kind !== "unknown"));
+    const state = await probe("exact");
+    const pair = await probe("pair");
+    const result = await act({ ...click(current), click_type, button });
+    assert.deepEqual(await probe("exact"), state);
+    assert.deepEqual(await probe("pair"), pair);
+    assert.notEqual(result.status, "completed");
+    check(true, click_type + " cannot redirect an observed chest input or reach a hidden offhand");
+  }
   await clear();
 }

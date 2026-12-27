@@ -13,7 +13,10 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.BeaconMenu;
+import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.DispenserMenu;
+import net.minecraft.world.inventory.HopperMenu;
 import net.minecraft.world.inventory.LecternMenu;
 import net.minecraft.world.inventory.LoomMenu;
 import net.minecraft.world.inventory.Slot;
@@ -696,6 +699,7 @@ public final class MenuTransfers {
     @Nullable
     public static String directedIssue(CompanionPlayer player, int from, int to, boolean take) {
         var menu = player.containerMenu;
+        if (!SlotBinding.nativeClick(menu)) return "Cannot bound custom menu input to the selected slots";
         boolean restricted = ownershipIssue(menu, player) != null;
         for (int index : List.of(from, to)) {
             if (index < 0 || index >= menu.slots.size()) return "Stale menu index " + index;
@@ -1025,6 +1029,8 @@ public final class MenuTransfers {
         ClickType type = clickType == null ? ClickType.PICKUP : clickType;
         String blocker = clickBlocker(companion, menu, slotIndex, type);
         if (blocker != null) return MenuClickGateResult.ambiguous(blocker);
+        if (!SlotBinding.nativeClick(menu, type == ClickType.PICKUP_ALL))
+            return MenuClickGateResult.ambiguous("Cannot verify custom menu input routing");
         if (type == ClickType.PICKUP && ownershipIssue(menu, companion) != null
             && !SlotBinding.localPickup(menu, menu.slots.get(slotIndex))) {
             return MenuClickGateResult.ambiguous("Cannot bound pickup effects to slot " + slotIndex);
@@ -1035,6 +1041,13 @@ public final class MenuTransfers {
             }
             String issue = ownershipIssue(menu, companion);
             if (issue != null) return MenuClickGateResult.ambiguous(issue);
+            Slot clicked = menu.slots.get(slotIndex);
+            if (type == ClickType.QUICK_MOVE && !knownShiftRoute(companion, !isPlayerInventorySlot(clicked, companion)))
+                return MenuClickGateResult.ambiguous("Cannot verify quick move destination");
+            if (type == ClickType.SWAP && !visibleSwap(companion, clicked, button))
+                return MenuClickGateResult.ambiguous("SWAP requires two visible, writable slots with room for both stacks");
+            if (type == ClickType.PICKUP_ALL && menu.slots.stream().anyMatch(slot -> !SlotBinding.localPickup(menu, slot)))
+                return MenuClickGateResult.ambiguous("Cannot verify all matching pickup routes");
         }
         if (!scopedConfirm) {
             String reason = layoutIssue(companion, menu, slotIndex, type,
@@ -1052,6 +1065,47 @@ public final class MenuTransfers {
             }
         }
         return MenuClickGateResult.allow();
+    }
+
+    // Native SWAP writes to the player's inventory directly. Excess can spill to a third slot or drop.
+    private static boolean visibleSwap(CompanionPlayer player, Slot clicked, int button) {
+        if (button > 8 && button != 40) return false;
+        var menu = player.containerMenu;
+        Slot other = null;
+        for (Slot slot : menu.slots) {
+            if (slot.getContainerSlot() != button || !isPlayerInventorySlot(slot, player)) continue;
+            if (other != null || !SlotBinding.localPickup(menu, slot)) return false;
+            other = slot;
+        }
+        return other != null && SlotBinding.localPickup(menu, clicked)
+            && acceptsSwap(clicked, other.getItem()) && acceptsSwap(other, clicked.getItem())
+            && (other.getItem().isEmpty() || other.mayPickup(player));
+    }
+
+    private static boolean acceptsSwap(Slot slot, ItemStack incoming) {
+        return incoming.isEmpty() || slot.mayPlace(incoming) && slotLimit(slot, incoming) >= incoming.getCount();
+    }
+
+    // A native storage menu's shift-click only visits the opposite partition. Require its
+    // actual slots to preserve that split and its destinations to use ordinary stack limits.
+    static boolean knownShiftRoute(CompanionPlayer player, boolean take) {
+        var menu = player.containerMenu;
+        int external;
+        if (menu.getClass() == ChestMenu.class) external = ((ChestMenu) menu).getRowCount() * 9;
+        else if (menu.getClass() == HopperMenu.class || menu.getClass() == DispenserMenu.class)
+            external = menu.slots.size() - player.getInventory().items.size();
+        else return false;
+        if (external <= 0 || menu.slots.size() != external + player.getInventory().items.size()) return false;
+        var seen = new HashSet<Cell>();
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            Cell cell = cellOf(slot, player.getInventory());
+            if (cell == null || !slot.isActive() || !seen.add(cell)
+                || slotWriteIssue(slot, player.getInventory(), i) != null
+                || (cell.backing() == player.getInventory()) != (i >= external)
+                || (i >= external) == take && slot.getClass() != Slot.class) return false;
+        }
+        return true;
     }
 
     // Native multi-slot operations may visit inactive views even when the clicked view is active.

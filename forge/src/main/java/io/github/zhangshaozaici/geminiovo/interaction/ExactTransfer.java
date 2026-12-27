@@ -6,7 +6,6 @@ import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers.ClickDiff;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers.ItemVariantKey;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers.MenuSnapshot;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
@@ -96,7 +95,7 @@ public final class ExactTransfer {
             sources.sort(java.util.Comparator.<Integer>comparingLong(
                 i -> stockByVariant.get(ItemVariantKey.of(expected.slots().get(i)))).reversed());
         }
-        boolean quick = sourceSlot < 0 && destinationSlot < 0 && knownShiftRoute(player);
+        boolean quick = sourceSlot < 0 && destinationSlot < 0 && MenuTransfers.knownShiftRoute(player, take);
         if (take && quick) Collections.reverse(destinations);
         boolean splitBlocked = false;
         for (int source : sources) {
@@ -158,22 +157,6 @@ public final class ExactTransfer {
             route.clear();
             movable = 0;
         }
-    }
-
-    // Only a vanilla storage menu with its original partition has a known shift-click direction.
-    private boolean knownShiftRoute(CompanionPlayer player) {
-        if (menu.getClass() != ChestMenu.class) return false;
-        int external = ((ChestMenu) menu).getRowCount() * 9;
-        if (slots.size() != external + player.getInventory().items.size()) return false;
-        var seen = new HashSet<Cell>();
-        for (int i = 0; i < slots.size(); i++) {
-            Cell cell = expected.cells().get(i);
-            if (cell == null || !slots.get(i).isActive() || !seen.add(cell)
-                || MenuTransfers.slotWriteIssue(slots.get(i), player.getInventory(), i) != null
-                || expected.playerSlots().get(i) != (i >= external)
-                || (i >= external) == take && slots.get(i).getClass() != Slot.class) return false;
-        }
-        return true;
     }
 
     private record Target(int index, int free) {}
@@ -300,7 +283,8 @@ public final class ExactTransfer {
         Slot source = slots.get(press.source);
         if (!source.isActive() || MenuTransfers.slotWriteIssue(source, player.getInventory(), press.source) != null
             || MenuTransfers.clickBlocker(player, menu, press.slot, press.type) != null) return false;
-        if (press.type == ClickType.QUICK_MOVE && !knownShiftRoute(player)) return false;
+        if (!SlotBinding.nativeClick(menu)
+            || press.type == ClickType.QUICK_MOVE && !MenuTransfers.knownShiftRoute(player, take)) return false;
         if (press.sourceDelta < 0) return verifyPlacements(player, clicks, null);
         return fits(player, press.slot, menu.getCarried(), slots.get(press.slot).getItem(),
             press.sourceDelta + press.destDelta, press.button);
