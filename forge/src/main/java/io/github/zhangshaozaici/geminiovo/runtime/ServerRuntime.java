@@ -1197,7 +1197,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("block_positions", Map.of("type", "array", "minItems", 1, "maxItems", MAX_CONTAINER_POSITIONS,
             "items", Map.of("type", "object"), "description", "container only, returns containers in request order instead of container."));
         observeProps.put("source", Map.of("type", "string", "description",
-            "menu_list: menu (default). spatial: place_block, break_block, left_click_block, use_block, path_clear, path_scaffold, path_door or rescue_clear"));
+            "menu_list: menu (default) or remote (read-only inventory, never menu slots). "
+                + "spatial: place_block, break_block, left_click_block, use_block, path_clear, path_scaffold, path_door or rescue_clear"));
         observeProps.put("list_version", Map.of("type", "string", "description",
             "menu_list: filter the current menu by query (name or row ID) and/or item_filter (exact item ID). "
                 + "Use next_offset with the same filters, limit (default 8, max 64) and list_version for continuation."));
@@ -1905,10 +1906,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             fullPayload = observationHeader(targetDimId);
             fullPayload.put("space", spaceRead);
         } else if ("menu_list".equals(scope)) {
-            var list = observeMenuList(comp, targetLevel, MenuListQuery.parse(args));
+            var query = MenuListQuery.parse(args);
+            var list = observeMenuList(comp, targetLevel, query);
             fullPayload = observationHeader(targetDimId);
             fullPayload.put("menu_list", list);
             normalizedQuery += "|list=" + list.get("list_version");
+            // Two failed reads cannot establish that the remote inventory stayed the same.
+            if ("remote".equals(query.source()) && !list.containsKey("list_version")) baseId = null;
         } else if ("decision".equals(scope)) {
             ownerRegistry.reload();
             if (comp != null && comp.serverLevel() != targetLevel)

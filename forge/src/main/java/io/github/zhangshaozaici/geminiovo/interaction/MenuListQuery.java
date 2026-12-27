@@ -68,7 +68,8 @@ public record MenuListQuery(String source, String query, String itemFilter, int 
     public static MenuListQuery parse(@Nullable JsonObject args) {
         if (args == null) args = new JsonObject();
         var source = text(args, "source", "menu");
-        if (!source.equals("menu")) throw new IllegalArgumentException("Unknown menu_list source");
+        if (!source.equals("menu") && !source.equals("remote"))
+            throw new IllegalArgumentException("Unknown menu_list source");
         int offset = integer(args, "offset", 0);
         int limit = integer(args, "limit", 8);
         if (offset < 0 || limit < 1 || limit > 64)

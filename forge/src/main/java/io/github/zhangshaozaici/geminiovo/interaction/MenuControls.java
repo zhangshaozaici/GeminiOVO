@@ -42,6 +42,7 @@ public final class MenuControls {
 
     public Map<String, Object> list(CompanionPlayer player, MenuSession.Snapshot window, MenuListQuery query) {
         if (!window.isExternalContainer()) return Map.of("source", query.source(), "state", "unreadable");
+        if ("remote".equals(query.source())) return Map.of("source", query.source(), "state", "unsupported");
         MenuChoices choices;
         try {
             choices = MenuChoices.read(player);
