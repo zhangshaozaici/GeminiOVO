@@ -611,21 +611,7 @@ public final class CraftingAndSmelting {
         // A matching window is already open. Check its actual slot permissions before
         // inferring a workstation layout; reopening cannot establish ownership.
         if (!isMatchingOpenWorkstation(companion.containerMenu != companion.inventoryMenu, openContainerPos, wsPos)) {
-            if (companion.containerMenu != companion.inventoryMenu) {
-                if (!companion.containerMenu.getCarried().isEmpty()) {
-                    return new CraftPrepareResult(
-                        ResultStatus.FAILED,
-                        "Cursor is non-empty; cannot switch open workstation menu to " + wsPos.key(),
-                        lookup, recipe, openContainerPos, false, companion.containerMenu.containerId,
-                        MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion),
-                        evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L, null
-                    );
-                }
-                companion.closeContainer();
-                if (evidenceBus != null) {
-                    evidenceBus.onMenuClosed();
-                }
-            }
+            // Leave the old window attached until openContainer checks the cursor and captures its identity.
             MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, wsPos, evidenceBus);
             if (!openRes.ok()) {
                 return new CraftPrepareResult(
@@ -1193,21 +1179,7 @@ public final class CraftingAndSmelting {
         // A matching window is already open. Check its actual slot permissions before
         // inferring a workstation layout; reopening cannot establish ownership.
         if (!isMatchingOpenWorkstation(companion.containerMenu != companion.inventoryMenu, openContainerPos, wsPos)) {
-            if (companion.containerMenu != companion.inventoryMenu) {
-                if (!companion.containerMenu.getCarried().isEmpty()) {
-                    return new CraftPrepareResult(
-                        ResultStatus.FAILED,
-                        "Cursor is non-empty; cannot switch open workstation menu to " + wsPos.key(),
-                        lookup, recipe, openContainerPos, false, companion.containerMenu.containerId,
-                        MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion),
-                        evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L, null
-                    );
-                }
-                companion.closeContainer();
-                if (evidenceBus != null) {
-                    evidenceBus.onMenuClosed();
-                }
-            }
+            // Leave the old window attached until openContainer checks the cursor and captures its identity.
             MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, wsPos, evidenceBus);
             if (!openRes.ok()) {
                 return new CraftPrepareResult(

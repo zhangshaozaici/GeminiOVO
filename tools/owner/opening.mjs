@@ -174,4 +174,18 @@ export async function verifyOpening({ call, consoleCmd, probe, check }) {
   assert.match(smelt.detail, /menu_not_opened/);
   assert.deepEqual(smelt.receipt.operations.map(o => [o.kind, o.effects]), [["use_block", "confirmed"]]);
   check(true, "an implicit workstation open also settles the observed change without loading a slot");
+
+  await prepare(tool, air, chest);
+  assert.equal((await act(open)).status, "completed");
+  const prior = await hands();
+  consoleCmd("setblock 0 -60 3 minecraft:furnace");
+  await probe("reuse");
+  const wrongStation = await act({ type: "smelt", pos: { ...pos, z: 3 },
+    recipe_id: "minecraft:iron_ingot_from_smelting_raw_iron", count: 1 });
+  const unchanged = await hands();
+  assert.equal(unchanged.clicks, prior.clicks + 1);
+  assert.equal(unchanged.window, prior.window);
+  assert.match(wrongStation.detail, /menu_unreadable/);
+  assert.equal((await menu()).blocked_reason, "source_unreadable");
+  check(true, "a workstation switch cannot relabel a restored chest window as the new furnace");
 }
