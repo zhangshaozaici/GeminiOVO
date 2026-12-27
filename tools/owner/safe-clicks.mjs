@@ -52,5 +52,19 @@ export async function verifySafeClicks({ call, consoleCmd, probe, check }) {
     assert.notEqual(result.status, "completed");
     check(true, click_type + " cannot redirect an observed chest input or reach a hidden offhand");
   }
+  await open();
+  consoleCmd("item replace entity @a hotbar.2 with coal 2");
+  assert.equal((await probe("exact")).other, 2);
+  const observed = await menu();
+  const swapped = await act({ ...click(observed), click_type: "SWAP", button: 2 });
+  assert.equal(swapped.status, "completed", swapped.detail);
+  const swappedState = await probe("exact");
+  assert.equal(swappedState.bag, 3);
+  assert.equal(swappedState.input, 2);
+  const oldIndex = await act({ type: "menu_click", click_type: "PICKUP", slot_index: 0,
+    expected_menu_gen: observed.menu_generation });
+  assert.deepEqual(await probe("exact"), swappedState);
+  assert.notEqual(oldIndex.status, "completed");
+  check(true, "an authorized number-key swap cannot retarget an old pickup from iron to coal");
   await clear();
 }
