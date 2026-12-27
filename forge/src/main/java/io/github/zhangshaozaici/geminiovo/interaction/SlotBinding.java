@@ -48,7 +48,8 @@ record SlotBinding(Container container, int index, boolean writable) {
         @Override protected Route computeValue(Class<?> type) {
             if (type == Slot.class || type == SlotItemHandler.class
                 || type == InvWrapper.class || type == PlayerMainInvWrapper.class) return Route.INHERITED;
-            if (type == FurnaceResultSlot.class || type == ResultSlot.class) return Route.NATIVE_TAKE;
+            if (type == FurnaceResultSlot.class) return Route.NATIVE_TAKE;
+            if (type == ResultSlot.class) return Route.READ_ONLY;
             Route route = get(type.getSuperclass());
             if (route == Route.UNKNOWN) return route;
             try {

@@ -42,6 +42,30 @@ export async function verifySafeClicks({ call, consoleCmd, probe, check }) {
   assert.deepEqual(await probe("measurePickup"), outputState);
   assert.notEqual(sideCall.status, "completed");
   check(true, "a smelt event cannot authorize a callback that drains another inventory cell");
+  await clear();
+  consoleCmd("setblock 0 -60 2 crafting_table");
+  consoleCmd("item replace entity @a inventory.1 with oak_log");
+  assert.equal((await act({ type: "open_container", pos })).status, "completed");
+  const table = await menu();
+  const log = table.slots.find(s => s.owner_kind === "player" && s.item?.count === 1);
+  assert.equal((await act({ ...click(table), slot_index: log.index })).status, "completed");
+  await act({ ...click(await menu()), slot_index: 1 });
+  const grid = await probe("grid");
+  assert.deepEqual(grid, { ingredient: 1, preview: 4, bag: 0, cursor: 0 });
+  const preview = await menu();
+  for (const step of [click(preview), { type: "transfer_item", item_id: "minecraft:oak_planks", count: 4,
+    direction: "take", expected_menu_gen: preview.menu_generation, confirm_ambiguous: true }]) {
+    const blocked = await act(step);
+    assert.deepEqual(await probe("grid"), grid);
+    assert.notEqual(blocked.status, "completed");
+  }
+  await clear();
+  consoleCmd("setblock 0 -60 2 crafting_table");
+  consoleCmd("item replace entity @a inventory.1 with oak_planks 8");
+  const crafted = await act({ type: "craft", pos, recipe_id: "minecraft:chest", count: 1 });
+  assert.equal(crafted.status, "completed", crafted.detail);
+  assert.equal((await probe("grid")).bag, 1);
+  check(true, "only an explicit craft can turn the grid preview into inventory");
   await open();
   const before = await probe("spill");
   const view = await menu();

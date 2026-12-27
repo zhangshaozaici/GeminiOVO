@@ -363,7 +363,7 @@ public final class CraftingAndSmelting {
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
             if (MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
-            if (slot instanceof FurnaceResultSlot || slot instanceof ResultSlot) {
+            if (slot instanceof FurnaceResultSlot) {
                 outputSlot = i;
                 break;
             }
@@ -372,6 +372,7 @@ public final class CraftingAndSmelting {
             for (int i = 0; i < menu.slots.size(); i++) {
                 Slot slot = menu.slots.get(i);
                 if (MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
+                if (slot instanceof ResultSlot) continue;
                 if (!slot.mayPlace(inputSample) && !slot.mayPlace(fuelSample)
                     && !slot.mayPlace(nonFuelProbe) && slot.mayPickup(companion)) {
                     if (!slot.getItem().isEmpty()) {

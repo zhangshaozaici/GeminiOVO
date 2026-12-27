@@ -87,6 +87,17 @@ public final class ClickWitness {
                 return 1;
             }));
         }
+        root.then(LiteralArgumentBuilder.<CommandSourceStack>literal("grid").executes(c -> {
+            var player = c.getSource().m_81377_().m_6846_().m_11314_().get(0);
+            var menu = player.f_36096_;
+            var bag = player.m_150109_();
+            int total = 0;
+            for (int i = 0; i < bag.m_6643_(); i++) total += bag.m_8020_(i).m_41613_();
+            System.out.println("PROBE106={\"preview\":" + menu.f_38839_.get(0).m_7993_().m_41613_()
+                + ",\"ingredient\":" + menu.f_38839_.get(1).m_7993_().m_41613_()
+                + ",\"bag\":" + total + ",\"cursor\":" + menu.m_142621_().m_41613_() + "}");
+            return 1;
+        }));
         event.getDispatcher().register(root);
         event.getDispatcher().register(LiteralArgumentBuilder.<CommandSourceStack>literal("probe106")
             .requires(c -> c.m_81373_() == null && c.m_6761_(4))

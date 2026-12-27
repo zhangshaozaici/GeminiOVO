@@ -19,6 +19,7 @@ import net.minecraft.world.inventory.DispenserMenu;
 import net.minecraft.world.inventory.HopperMenu;
 import net.minecraft.world.inventory.LecternMenu;
 import net.minecraft.world.inventory.LoomMenu;
+import net.minecraft.world.inventory.ResultSlot;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.inventory.StonecutterMenu;
 import net.minecraft.world.item.ItemStack;
@@ -683,6 +684,7 @@ public final class MenuTransfers {
     public static String slotWriteIssue(Slot slot, Container inventory, int menuIndex) {
         SlotBinding binding = SlotBinding.resolve(slot, inventory);
         if (binding == null) return unknownOwner(menuIndex);
+        if (slot instanceof ResultSlot) return "Crafting preview in slot " + menuIndex + " requires a craft action.";
         if (!binding.writable()) return "Cannot verify the write path of slot " + menuIndex + ".";
         return null;
     }
@@ -740,6 +742,9 @@ public final class MenuTransfers {
             // Inactive, identified views are never candidates for exact transfers. Their
             // callbacks cannot grant write access, nor block the visible workstation.
             if (!slot.isActive() && cellOf(slot, inventory) != null) continue;
+            // The vanilla preview identifies a crafting grid, never stored stock. Its
+            // presence is valid, while slotWriteIssue still blocks direct inputs to it.
+            if (slot.getClass() == ResultSlot.class && ownerOf(slot, inventory) == SlotOwner.CONTAINER) continue;
             String issue = slotWriteIssue(slot, inventory, i);
             if (issue != null) return issue;
             if (ownerOf(slot, inventory) == SlotOwner.PLAYER && slot.isActive()) visible.set(slot.getContainerSlot());
