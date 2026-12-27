@@ -245,7 +245,11 @@ export async function verifyReleaseServers(ctx) {
   }
   if (remote) {
     const { verifyRemote } = await import("../owner/remote.mjs");
-    return run("modded", verifyRemote);
+    const { verifyUnboundReader } = await import("../owner/unbound-reader.mjs");
+    return run("modded", async flags => {
+      await verifyRemote(flags);
+      await verifyUnboundReader(flags);
+    });
   }
   if (wrappers) {
     const { verifyWrappers } = await import("../owner/wrappers.mjs");
