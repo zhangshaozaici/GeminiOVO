@@ -1165,16 +1165,20 @@ public final class MenuTransfers {
             return new ClickExecutionResult(false, false, containerSlots,
                 "Stale menu target or cursor. Observe the menu before clicking.", true, false, false);
         }
-        companion.forgetCursorReturn();
+        var cursor = menu.getCarried();
         menu.clicked(slotIndex, button, effectiveType, companion);
         // Stop forbids another input, but it must not discard evidence from this one.
         if (isSameLiveExternalMenu(companion, menu, initialContainerId)) menu.broadcastChanges();
         if (!authorized.getAsBoolean()) {
+            companion.forgetCursorReturn();
             targets.invalidate();
             var unknown = unconfirmedClick();
             return new ClickExecutionResult(true, false, containerSlots, unknown.detail(), false, false, false, unknown);
         }
         MenuSnapshot after = captureAllMenuSlotCounts(companion, currentMenuGen);
+        // A full stack can reject placement without touching the original cursor. A
+        // replacement, even if it looks identical, must not inherit that return claim.
+        if (cursor != menu.getCarried() || before.carriedDiffersFrom(after)) companion.forgetCursorReturn();
         ClickDiff diff = diffClick(before, after, alreadySatisfied);
         if (!authorized.getAsBoolean()
             || !targets.acceptsClick(companion, before, viewId, slotIndex, effectiveType == ClickType.PICKUP)

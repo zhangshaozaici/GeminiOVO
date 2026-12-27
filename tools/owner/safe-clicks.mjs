@@ -103,4 +103,25 @@ export async function verifySafeClicks({ call, consoleCmd, probe, check }) {
   assert.equal((await call("plan_query", { job_id: changed.job_id, detail: "brief" })).next_action, "inspect_menu");
   check(true, "a same-window remap during pickup leaves an unconfirmed click to inspect");
   await clear();
+  consoleCmd("setblock 0 -60 2 furnace");
+  consoleCmd("item replace block 0 -60 2 container.2 with iron_ingot 33");
+  consoleCmd("item replace entity @a inventory.1 with iron_ingot 64");
+  assert.equal((await act({ type: "open_container", pos })).status, "completed");
+  await probe("count");
+  await probe("residue");
+  const original = await act({ type: "transfer_item", pos, direction: "take", item_id, count: 32,
+    allow_partial: false, confirm_ambiguous: true, expected_menu_gen: (await menu()).menu_generation });
+  assert.equal(original.supply.cursor_count, 1);
+  const holding = await menu();
+  const full = holding.slots.find(s => s.owner_kind === "player" && s.item?.count === 64);
+  const noOp = await act({ ...click(holding), slot_index: full.index });
+  assert.equal(noOp.receipt.operations.at(-1).effects, "none");
+  assert.equal((await probe("exact")).cursor, 1);
+  await act({ type: "close_container" });
+  const returned = await call("plan_query", { job_id: original.job_id });
+  assert.equal((await probe("exact")).bag, 97);
+  assert.equal(returned.supply.confirmed, 32);
+  assert.equal(returned.supply.returned_to_inventory, 1);
+  check(true, "an ineffective deposit on a full stack preserves the original cursor return on close");
+  await clear();
 }
