@@ -23,7 +23,7 @@ import java.util.function.UnaryOperator;
 public final class ActionRegistry {
 
     public static final int MAX_NESTING_DEPTH = 6;
-    public static final String DEFINITION_VERSION = "1.4.0";
+    public static final String DEFINITION_VERSION = "1.5.0";
     public static final List<String> BLOCK_BUTTONS = List.of("right", "left");
 
     /** Input shorthand only. Both spellings are normalized before validation and request deduplication. */
@@ -243,6 +243,13 @@ public final class ActionRegistry {
             "Issue a guarded external container click (menu_generation + sync BEFORE/AFTER verification) or safe self-inventory SWAP (menu_origin='self', self_view_id, slot_index 9..35, button 0..8)."
         ));
         register(m, new ActionSpec(
+            "menu_button", "container", true, false, false, true, false, false,
+            ActionRegistry::validateMenuButton,
+            UnaryOperator.identity(),
+            "Use a named control from observe(scope=menu).menu.controls. set_page requests a 1-based page once. "
+                + "Include control_view_id and expected_menu_gen from that observation. For slot mouse buttons use menu_click."
+        ));
+        register(m, new ActionSpec(
             "break_block", "world", false, false, true, true, true, false,
             ActionRegistry::validateRequirePos,
             UnaryOperator.identity(),
@@ -405,6 +412,9 @@ public final class ActionRegistry {
             List.of("menu_origin", "self_view_id", "button", "click_type", "expected_menu_gen", "confirm_ambiguous"),
             Map.of("click_type", "PICKUP"), List.of(),
             Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
+        md.put("menu_button", new ActionMetadata(List.of("control", "expected_menu_gen", "control_view_id", "page"),
+            Map.of(), List.of(), Map.of("id", "mb1", "type", "menu_button", "control", "set_page",
+                "expected_menu_gen", 1, "control_view_id", "<observed>", "page", 2)));
         md.put("break_block", new ActionMetadata(List.of("pos"),
             List.of("face", "aim", "ensure", "item_id", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_clear", "allow_place"),
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
@@ -666,6 +676,16 @@ public final class ActionRegistry {
             return "Loop step '" + s.id() + "' max_iterations must be in 1..50";
         }
         return validateLocalCondition(s);
+    }
+
+    private static String validateMenuButton(PlanStepDto s) {
+        if (!"set_page".equals(s.rawExtras().get("control"))
+            || !(s.rawExtras().get("page") instanceof Integer page) || page < 1)
+            return "menu_button requires control=set_page and a positive page";
+        if (s.expectedMenuGen() == null || s.expectedMenuGen() < 1
+            || !(s.rawExtras().get("control_view_id") instanceof String id) || id.isBlank())
+            return "menu_button requires observed expected_menu_gen and control_view_id";
+        return null;
     }
 
     private static String validateMenuClick(PlanStepDto s) {

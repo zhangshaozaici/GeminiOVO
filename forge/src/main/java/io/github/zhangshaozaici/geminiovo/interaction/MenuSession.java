@@ -109,6 +109,12 @@ public final class MenuSession {
         }
     }
 
+    private final MenuControls controls = new MenuControls();
+
+    public MenuControls controls() {
+        return controls;
+    }
+
     private String lastConnectionSessionId = "";
     private String lastCompanionUuid = "";
     private Kind lastKind = Kind.TRANSITIONAL_UNKNOWN;
@@ -457,6 +463,7 @@ public final class MenuSession {
     }
 
     private void clearExternalTracking() {
+        controls.invalidate();
         lastContainerId = -1;
         lastOpenPos = null;
         lastDimensionId = null;

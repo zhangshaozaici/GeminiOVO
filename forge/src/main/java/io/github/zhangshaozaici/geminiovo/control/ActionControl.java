@@ -3103,7 +3103,7 @@ public final class ActionControl {
                 if (confirmedCount > 0) {
                     out.putIfAbsent("count", Integer.toString(confirmedCount));
                 }
-                if ("take".equals(op.kind()) || "put".equals(op.kind()) || "menu_click".equals(op.kind())
+                if ("take".equals(op.kind()) || "put".equals(op.kind()) || "menu_click".equals(op.kind()) || "menu_button".equals(op.kind())
                     || "smelt_load".equals(op.kind()) || "smelt_collect".equals(op.kind())) {
                     long menuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
                     out.putIfAbsent("menu_gen", Long.toString(menuGen));

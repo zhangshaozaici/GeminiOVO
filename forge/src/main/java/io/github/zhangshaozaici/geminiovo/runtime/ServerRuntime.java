@@ -1259,6 +1259,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ));
         props.put("button", Map.of("oneOf", List.of(integer, Map.of("type", "string", "enum", ActionRegistry.BLOCK_BUTTONS)),
             "description", "use_block defaults to right. left taps once with main hand and needs break_budget for instant mining. menu_click uses an integer."));
+        props.put("control", Map.of("type", "string", "enum", List.of("set_page"),
+            "description", "menu_button uses a named operation from menu.controls, never a numeric button ID."));
+        props.put("control_view_id", Map.of("type", "string", "description", "Copy menu.controls.control_view_id."));
+        props.put("expected_menu_gen", Map.of("type", "integer", "description", "Copy menu.menu_generation."));
+        props.put("page", Map.of("type", "integer", "minimum", 1, "description", "Target page for set_page (1-based)."));
         props.put("allow_clear", Map.of("type", "boolean", "description",
             "Allow route clearing within break_budget on movement or auto-approach. Default false."));
         props.put("allow_place", Map.of("type", "boolean", "description",
@@ -2479,6 +2484,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map<String, Object> sm = new LinkedHashMap<>();
                 sm.put("index", sl.index());
                 sm.put("owner_kind", sl.ownerKind());
+                sm.put("active", sl.active());
+                if (sl.aliasOf() != null) sm.put("alias_of", sl.aliasOf());
                 sm.put("item", sl.item() == null ? null : itemToMap(sl.item()));
                 sm.put("max_stack_size", sl.maxStackSize());
                 sm.put("max_stack", sl.maxStack());
@@ -2514,6 +2521,13 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             mMap.put("data_slots", dataSlotMap);
             mMap.put("progress_known", menuObs.progressKnown());
             mMap.put("container_class", menuObs.containerClass());
+            var controls = actionExecutor.getMenuSession().controls();
+            if (!menuObs.menuOpen() || menuObs.openPos() == null) {
+                controls.invalidate();
+                mMap.put("controls", Map.of("state", comp == null || menuObs.menuOpen() ? "unreadable" : "unavailable"));
+            } else {
+                mMap.put("controls", controls.observe(comp, actionExecutor.syncMenuSession(comp, compLevel), menuObs.dataSlots()));
+            }
             out.put("menu", mMap);
         }
 
@@ -2665,13 +2679,17 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     private static long eventOffset(JsonElement el) {
+        return nonNegativeLong(el, "after must be a non-negative integer cursor");
+    }
+
+    private static long nonNegativeLong(JsonElement el, String error) {
         if (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber()) {
             try {
                 long n = el.getAsBigDecimal().longValueExact();
                 if (n >= 0) return n;
             } catch (ArithmeticException | NumberFormatException ignored) { }
         }
-        throw new IllegalArgumentException("after must be a non-negative integer cursor");
+        throw new IllegalArgumentException(error);
     }
 
     private static Set<String> watchItems(@Nullable JsonObject args) {
@@ -3190,9 +3208,16 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("blocking_ops", blockingOps);
         out.put("more_blocking", unresolved.size() > MAX_SUMMARY_BLOCKING_OPS);
         out.put("recent_op", recentOp);
-        out.put("next_action", deriveSummaryNextAction(snap, r.hasUnresolvedEffects() || !unresolved.isEmpty(),
+        if (keyOp != null && "menu_button".equals(keyOp.kind()) && visible.operation(keyOp.opId()))
+            out.put("menu_control", keyOp.detail());
+        String next = deriveSummaryNextAction(snap, r.hasUnresolvedEffects() || !unresolved.isEmpty(),
             noEffect > 0 || r.deficitCount() > 0 || r.deliveredCount() < snap.deliveryTarget()
-                || r.supply() != null && r.supply().remaining() > 0));
+                || r.supply() != null && r.supply().remaining() > 0);
+        // No subsequent packet or callback settles a synchronous button press.
+        if ("wait_for_evidence".equals(next) && snap.status().isSettled() && r.pendingUnknownCount() == 0
+            && !unresolved.isEmpty() && unresolved.stream().allMatch(op -> "menu_button".equals(op.kind())))
+            next = "inspect_menu";
+        out.put("next_action", next);
         return out;
     }
 
@@ -4055,6 +4080,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             String id = o.has("id") && !o.get("id").isJsonNull() ? o.get("id").getAsString() : ("step_" + idx);
             String inputType = o.get("type").getAsString();
             String type = ActionRegistry.canonicalInputType(inputType);
+            if ("menu_button".equals(type)) {
+                if (!Set.of("id", "type", "expected_menu_gen", "control", "control_view_id", "page").containsAll(o.keySet()))
+                    throw new IllegalArgumentException("menu_button accepts named controls only, not slot clicks or raw button numbers");
+            } else if ("menu_click".equals(type) && (o.has("control") || o.has("control_view_id") || o.has("page"))) {
+                throw new IllegalArgumentException("Named menu controls require menu_button");
+            }
             BlockPosDto targetPos = null;
             for (String field : List.of("pos", "target", "origin")) {
                 if (!o.has(field) || o.get(field).isJsonNull()) continue;
@@ -4083,7 +4114,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 ? o.get("max_iterations").getAsInt() : null;
             Integer slotIndex = o.has("slot_index") && !o.get("slot_index").isJsonNull()
                 ? o.get("slot_index").getAsInt() : null;
-            // Menu buttons remain numeric. A block click carries only the non-default button in its value.
+            // Slot mouse buttons remain numeric. Named controls have their own parameters.
             Map<String, Object> rawExtras = new LinkedHashMap<>();
             Integer button = null;
             if ("use_block".equals(type)) {
@@ -4098,8 +4129,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             } else if (o.has("button") && !o.get("button").isJsonNull()) button = o.get("button").getAsInt();
             String clickType = o.has("click_type") && !o.get("click_type").isJsonNull()
                 ? o.get("click_type").getAsString() : null;
-            Long expectedMenuGen = o.has("expected_menu_gen") && !o.get("expected_menu_gen").isJsonNull()
-                ? o.get("expected_menu_gen").getAsLong() : null;
+            Long expectedMenuGen = null;
+            if ("menu_button".equals(type)) {
+                expectedMenuGen = nonNegativeLong(o.get("expected_menu_gen"), "menu_button requires integer expected_menu_gen");
+            } else if (o.has("expected_menu_gen") && !o.get("expected_menu_gen").isJsonNull()) {
+                expectedMenuGen = o.get("expected_menu_gen").getAsLong();
+            }
             String face = o.has("face") && !o.get("face").isJsonNull()
                 ? o.get("face").getAsString() : null;
             Integer hotbarSlot = o.has("hotbar_slot") && !o.get("hotbar_slot").isJsonNull()
@@ -4137,6 +4172,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Boolean skipIfAir = optBoolPair(o, "skip_if_air", "skipIfAir");
             String onFail = optStringPair(o, "on_fail", "onFail");
             Boolean allowPlace = optBoolPair(o, "allow_place", "allowPlace");
+            if ("menu_button".equals(type)) {
+                for (String key : List.of("control", "control_view_id")) {
+                    JsonElement value = o.get(key);
+                    if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString())
+                        rawExtras.put(key, value.getAsString());
+                }
+                rawExtras.put("page", PositionBatch.integer(o, "page"));
+            }
             if ("accept_team_invite".equals(type)) {
                 if (depth > 0) throw new IllegalArgumentException("Invitation acceptance requires a top-level step");
                 JsonElement idArg = o.get("invitation_id");
