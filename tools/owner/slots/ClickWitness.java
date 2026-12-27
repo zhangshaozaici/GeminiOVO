@@ -3,14 +3,18 @@ package test.slots;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Container;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.SimpleMenuProvider;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.MenuType;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.entity.BaseContainerBlockEntity;
+import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraftforge.event.ForgeEventFactory;
 import net.minecraftforge.event.ItemStackedOnOtherEvent;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.entity.player.PlayerInteractEvent;
@@ -34,6 +38,52 @@ public final class ClickWitness {
                 var pos = new net.minecraft.core.BlockPos(0, -60, 2);
                 var chest = (BaseContainerBlockEntity) c.getSource().m_81377_().m_129783_().m_7702_(pos);
                 System.out.println("PROBE106={\"renamed\":" + (chest.m_7770_() != null) + "}");
+                return 1;
+            }));
+        }
+        for (String op : java.util.List.of("doublePickup", "sideCall", "measurePickup")) {
+            root.then(LiteralArgumentBuilder.<CommandSourceStack>literal(op).executes(c -> {
+                var server = c.getSource().m_81377_();
+                var player = server.m_6846_().m_11314_().get(0);
+                var menu = player.f_36096_;
+                if (!op.equals("measurePickup")) {
+                    var pos = new net.minecraft.core.BlockPos(0, -60, 2);
+                    var target = new ChestBlockEntity(pos, server.m_129783_().m_8055_(pos)) {};
+                    target.m_6836_(0, menu.f_38839_.get(0).m_7993_().m_41777_());
+                    menu.f_38839_.set(0, op.equals("doublePickup") ? new Slot(target, 0, 0, 0) {
+                        private final Player actor = player;
+                        private int count;
+                        @Override public boolean m_5857_(ItemStack stack) { return false; }
+                        @Override public ItemStack m_6201_(int n) { return super.m_6201_(n + n); }
+                        @Override public void m_142406_(Player player, ItemStack stack) {
+                            m_5845_(stack);
+                            super.m_142406_(player, stack);
+                        }
+                        @Override protected void m_5845_(ItemStack stack) {
+                            stack.m_41678_(actor.m_9236_(), actor, count);
+                            count = 0;
+                            ForgeEventFactory.firePlayerSmeltedEvent(actor, stack);
+                        }
+                    } : new Slot(target, 0, 0, 0) {
+                        private final Player actor = player;
+                        private int count;
+                        @Override public boolean m_5857_(ItemStack stack) { return false; }
+                        @Override public ItemStack m_6201_(int n) { return super.m_6201_(n); }
+                        @Override public void m_142406_(Player player, ItemStack stack) {
+                            m_5845_(stack);
+                            super.m_142406_(player, stack);
+                        }
+                        @Override protected void m_5845_(ItemStack stack) {
+                            stack.m_41678_(actor.m_9236_(), actor, count);
+                            count = 0;
+                            drain(player);
+                            ForgeEventFactory.firePlayerSmeltedEvent(actor, stack);
+                        }
+                        void drain(ServerPlayer other) { other.m_150109_().m_7407_(10, 1); }
+                    });
+                }
+                int source = menu.f_38839_.get(0).f_40218_.m_8020_(0).m_41613_();
+                System.out.println("PROBE106={\"source\":" + source + ",\"cursor\":" + menu.m_142621_().m_41613_() + "}");
                 return 1;
             }));
         }
