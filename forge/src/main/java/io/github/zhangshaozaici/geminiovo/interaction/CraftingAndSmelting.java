@@ -420,6 +420,23 @@ public final class CraftingAndSmelting {
         return menu instanceof AbstractFurnaceMenu;
     }
 
+    @Nullable
+    private static CraftPrepareResult workstationBlocker(
+        CompanionPlayer companion, @Nullable PacketEvidenceBus tracker, long expected, long generation,
+        RecipeLookup.LookupResult lookup, Recipe<?> recipe, BlockPosDto pos
+    ) {
+        var menu = companion.containerMenu;
+        if (tracker == null || !tracker.matchesOpenMenu(menu, menu.containerId, generation)
+            || (expected > 0L && expected != generation)) {
+            return new CraftPrepareResult(ResultStatus.FAILED, "Workstation window or generation changed",
+                lookup, recipe, pos, false, menu.containerId, 0, generation, null);
+        }
+        String issue = MenuTransfers.ownershipIssue(menu, companion);
+        if (issue == null) return null;
+        return new CraftPrepareResult(ResultStatus.AMBIGUOUS_SLOT, issue, lookup, recipe, pos, false,
+            menu.containerId, MenuTransfers.computeContainerSlotCount(menu, companion), generation, null);
+    }
+
     public static boolean isMatchingOpenWorkstation(
         boolean expectedMenuType,
         @Nullable BlockPosDto openContainerPos,
@@ -533,7 +550,6 @@ public final class CraftingAndSmelting {
         Recipe<?> recipe = found.get();
         boolean is2x2 = RecipeLookup.WS_INVENTORY_2X2.equals(lookup.workstationRequired());
         long expectedMenuGen = step.expectedMenuGen() != null ? step.expectedMenuGen() : 0L;
-        boolean confirmAmbiguous = Boolean.TRUE.equals(step.confirmAmbiguous());
 
         if (is2x2) {
             if (expectedMenuGen > 0L) {
@@ -583,9 +599,9 @@ public final class CraftingAndSmelting {
                 lookup, recipe, wsPos, false, -1, 0, 0L, null
             );
         }
-        boolean openHasCraftingLayout = companion.containerMenu != companion.inventoryMenu
-            && findCraftingLayout(companion.containerMenu, companion) != null;
-        if (!isMatchingOpenWorkstation(openHasCraftingLayout, openContainerPos, wsPos)) {
+        // A matching window is already open. Check its actual slot permissions before
+        // inferring a workstation layout; reopening cannot establish ownership.
+        if (!isMatchingOpenWorkstation(companion.containerMenu != companion.inventoryMenu, openContainerPos, wsPos)) {
             if (companion.containerMenu != companion.inventoryMenu) {
                 if (!companion.containerMenu.getCarried().isEmpty()) {
                     return new CraftPrepareResult(
@@ -610,30 +626,13 @@ public final class CraftingAndSmelting {
                 );
             }
         }
-        CraftingLayout openedLayout = (companion.containerMenu != companion.inventoryMenu)
-            ? findCraftingLayout(companion.containerMenu, companion)
-            : null;
-        if (openedLayout == null) {
-            if (!confirmAmbiguous) {
-                return new CraftPrepareResult(
-                    ResultStatus.AMBIGUOUS_SLOT,
-                    "Opened menu " + companion.containerMenu.getClass().getName() + " has no discoverable crafting grid/result layout (confirm_ambiguous=true required)",
-                    lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                    MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion),
-                    evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L, null
-                );
-            }
-            return new CraftPrepareResult(
-                ResultStatus.FAILED,
-                "Cannot execute recipe grid placement on menu without crafting layout: " + companion.containerMenu.getClass().getName(),
-                lookup, recipe, wsPos, false, -1, 0, 0L, null
-            );
-        }
         long currentMenuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
-        if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
+        CraftPrepareResult denied = workstationBlocker(
+            companion, evidenceBus, expectedMenuGen, currentMenuGen, lookup, recipe, wsPos);
+        if (denied != null) return denied;
+        if (findCraftingLayout(companion.containerMenu, companion) == null) {
             return new CraftPrepareResult(
-                ResultStatus.FAILED,
-                "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")",
+                ResultStatus.AMBIGUOUS_SLOT, "Cannot verify a crafting grid/result layout in this menu.",
                 lookup, recipe, wsPos, false, companion.containerMenu.containerId,
                 MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
             );
@@ -1182,9 +1181,9 @@ public final class CraftingAndSmelting {
                 lookup, recipe, wsPos, false, -1, 0, 0L, null
             );
         }
-        boolean openHasSmeltLayout = companion.containerMenu != companion.inventoryMenu
-            && findSmeltingLayout(companion.containerMenu, companion, recipe) != null;
-        if (!isMatchingOpenWorkstation(openHasSmeltLayout, openContainerPos, wsPos)) {
+        // A matching window is already open. Check its actual slot permissions before
+        // inferring a workstation layout; reopening cannot establish ownership.
+        if (!isMatchingOpenWorkstation(companion.containerMenu != companion.inventoryMenu, openContainerPos, wsPos)) {
             if (companion.containerMenu != companion.inventoryMenu) {
                 if (!companion.containerMenu.getCarried().isEmpty()) {
                     return new CraftPrepareResult(
@@ -1211,29 +1210,12 @@ public final class CraftingAndSmelting {
         }
         long expectedMenuGen = step.expectedMenuGen() != null ? step.expectedMenuGen() : 0L;
         long currentMenuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
-        boolean confirmAmbiguous = Boolean.TRUE.equals(step.confirmAmbiguous());
-        SmeltingLayout smeltLayout = (companion.containerMenu != companion.inventoryMenu)
-            ? findSmeltingLayout(companion.containerMenu, companion, recipe)
-            : null;
-        if (smeltLayout == null) {
-            if (!confirmAmbiguous) {
-                return new CraftPrepareResult(
-                    ResultStatus.AMBIGUOUS_SLOT,
-                    "Opened menu " + companion.containerMenu.getClass().getName() + " has no discoverable smelting layout (confirm_ambiguous=true required)",
-                    lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                    MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
-                );
-            }
+        CraftPrepareResult denied = workstationBlocker(
+            companion, evidenceBus, expectedMenuGen, currentMenuGen, lookup, recipe, wsPos);
+        if (denied != null) return denied;
+        if (findSmeltingLayout(companion.containerMenu, companion, recipe) == null) {
             return new CraftPrepareResult(
-                ResultStatus.FAILED,
-                "Cannot smelt using menu without smelting layout: " + companion.containerMenu.getClass().getName(),
-                lookup, recipe, wsPos, false, -1, 0, 0L, null
-            );
-        }
-        if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
-            return new CraftPrepareResult(
-                ResultStatus.FAILED,
-                "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")",
+                ResultStatus.AMBIGUOUS_SLOT, "Cannot verify a smelting layout in this menu.",
                 lookup, recipe, wsPos, false, companion.containerMenu.containerId,
                 MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
             );
