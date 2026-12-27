@@ -487,11 +487,9 @@ public final class OperationJournal {
     public synchronized void interruptTransfer(String jobId) {
         var state = jobs.get(jobId);
         var progress = state == null ? null : state.supply;
-        if (progress == null || !"moving".equals(progress.state())) return;
+        if (progress == null || !SupplyProgress.MOVING.equals(progress.state())) return;
         state.deficitCount += progress.remaining();
-        recordSupply(jobId, new SupplyProgress(progress.stepId(), progress.kind(), progress.item(),
-            progress.target(), progress.confirmed(), progress.cursorCount() > 0 ? "cursor_pending" : "interrupted",
-            progress.concreteItem(), progress.cursorCount()));
+        recordSupply(jobId, progress.interrupted());
     }
 
     /** Returning a cursor on close is separate from the transfer and from an owner's pickup. */
@@ -501,8 +499,7 @@ public final class OperationJournal {
             var supply = state == null ? null : state.supply;
             if (supply == null || !stepId.equals(supply.stepId()) || count <= 0 || count != supply.cursorCount()) return;
             interruptTransfer(jobId);
-            recordSupply(jobId, new SupplyProgress(stepId, supply.kind(), supply.item(), supply.target(),
-                supply.confirmed(), "interrupted", supply.concreteItem(), 0, count));
+            recordSupply(jobId, supply.cursorReturned(count));
         }
         cursorChanged.accept(jobId);
     }

@@ -3295,7 +3295,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         var receipt = snap.receipt();
         if (!snap.status().isSettled() || receipt == null) return null;
         var supply = receipt.supply();
-        boolean inspect = supply != null && ("cursor_pending".equals(supply.state()) || "interrupted".equals(supply.state()));
+        boolean inspect = supply != null && supply.needsMenuInspection();
         boolean pending = receipt.pendingUnknownCount() > 0;
         for (var op : receipt.operations()) {
             if (op.effects() != EffectsState.UNKNOWN) continue;

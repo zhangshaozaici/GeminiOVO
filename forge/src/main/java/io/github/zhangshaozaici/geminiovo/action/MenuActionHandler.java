@@ -363,8 +363,7 @@ final class MenuActionHandler {
         }
         if (!click.failure().isEmpty()) {
             if (!authorized.getAsBoolean()) clearStaleExternalMenuTracking(companion, level);
-            String state = (click.delta() > 0 || !click.issued()) && click.cursor() > 0 ? "cursor_pending"
-                : click.issued() ? "unconfirmed" : "interrupted";
+            String state = SupplyProgress.interruptionState(click.issued(), click.delta(), click.cursor());
             String op = exec.recordOp(dir, click.issued() ? EffectsState.UNKNOWN : EffectsState.NONE,
                 remaining, click.delta(), click.failure(), currentTick, item);
             exec.journal.recordSupply(exec.stepState.activeJobId,
@@ -374,7 +373,7 @@ final class MenuActionHandler {
         }
 
         boolean partial = click.finished() && moved < requestedCount;
-        String state = !click.finished() ? "moving" : partial ? transfer.reason() : "satisfied";
+        String state = !click.finished() ? SupplyProgress.MOVING : partial ? transfer.reason() : "satisfied";
         String detail = "Transferred " + moved + "/" + requestedCount + " " + label + " (" + dir + ", " + state
             + ", clicks=" + click.clicks() + ", cursor=" + click.cursor() + ")";
         String op = exec.recordOp(dir, EffectsState.CONFIRMED, partial ? remaining : click.delta(), click.delta(),
