@@ -17,7 +17,7 @@ const dependencies = [
   "ftb-quests-forge-2001.4.21", "item-filters-forge-2001.1.0-build.59", "ftb-xmod-compat-forge-2.1.3"
 ].map(name => name + ".jar");
 
-async function compileWitness(dir, argsFile, version, folder, witness) {
+async function compileWitness(dir, argsFile, version, folder, witness, apiJar) {
   const options = await readFile(path.join(dir, argsFile), "utf8");
   const legacy = options.match(/^-DlegacyClassPath=(.+)$/m)?.[1].trim();
   const mappings = options.match(/^--fml.mcpVersion (.+)$/m)?.[1].trim();
@@ -25,6 +25,7 @@ async function compileWitness(dir, argsFile, version, folder, witness) {
   const server = version("minecraft_version") + "-" + mappings;
   const build = version("minecraft_version") + "-" + version("forge_version");
   const classes = [
+    ...(apiJar ? [apiJar] : []),
     legacy, "mods/*", "libraries/net/minecraft/server/" + server + "/server-" + server + "-srg.jar",
     ...["forge", "fmlcore", "javafmllanguage", "fmlloader"].map(name =>
       "libraries/net/minecraftforge/" + name + "/" + build + "/*")
@@ -156,7 +157,8 @@ export async function verifyReleaseServers(ctx) {
             for (const file of required) await copyFile(path.join(source, "mods", file), path.join(mods, file));
           }
           const probes = remote ? "../owner/remote/" : wrappers ? "../owner/wrappers/" : ctx.mode === "controls" ? "../owner/controls/" : ctx.mode === "supply" ? "../owner/supply/" : ctx.mode === "slots" ? "../owner/slots/" : "../owner/";
-          await compileWitness(folder, argsFile, version, fileURLToPath(new URL(probes, import.meta.url)), witness);
+          await compileWitness(folder, argsFile, version, fileURLToPath(new URL(probes, import.meta.url)), witness,
+            remote ? path.join(root, "build", "libs", jar) : undefined);
         }
         await writeFile(path.join(mods, jar), release);
       } else {

@@ -2,8 +2,10 @@ package io.github.zhangshaozaici.geminiovo.interaction;
 
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
+import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
+import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.world.inventory.LecternMenu;
 import net.minecraft.world.inventory.LoomMenu;
 import net.minecraft.world.inventory.StonecutterMenu;
@@ -34,15 +36,20 @@ public final class MenuControls {
     private record ListView(String version, MenuSession.Snapshot window, MenuChoices choices,
                             MenuListQuery query, String id) {}
     @Nullable private ListView listed;
+    private record RemoteView(String version, MenuSession.Snapshot window, String source,
+                              List<BlockPosDto> origins, RemoteMenuSource.Snapshot snapshot) {}
+    @Nullable private RemoteView remote;
 
     public void invalidate() {
         observed = null;
         listed = null;
+        remote = null;
     }
 
-    public Map<String, Object> list(CompanionPlayer player, MenuSession.Snapshot window, MenuListQuery query) {
+    public Map<String, Object> list(CompanionPlayer player, MenuSession.Snapshot window, MenuListQuery query,
+                                    AccessPolicy policy) {
         if (!window.isExternalContainer()) return Map.of("source", query.source(), "state", "unreadable");
-        if ("remote".equals(query.source())) return Map.of("source", query.source(), "state", "unsupported");
+        if ("remote".equals(query.source())) return readRemote(player, window, query, policy);
         MenuChoices choices;
         try {
             choices = MenuChoices.read(player);
@@ -68,6 +75,45 @@ public final class MenuControls {
         out.put("operations", selectable ? List.of("select_row") : List.of());
         if (selectable) out.put("control_view_id", listed.id());
         return out;
+    }
+
+    /** Remote rows are never put in the selectable view. Re-read the source even on a same-tick query. */
+    private Map<String, Object> readRemote(CompanionPlayer player, MenuSession.Snapshot window,
+                                           MenuListQuery query, AccessPolicy policy) {
+        var previous = remote;
+        remote = null;
+        if (!(player.containerMenu instanceof RemoteMenuSource source))
+            return Map.of("source", "remote", "state", "unsupported");
+        try {
+            var scope = source.remoteInventory(player.getUUID());
+            if (scope == null || scope.id().isBlank() || scope.origins().isEmpty())
+                return Map.of("source", "remote", "state", "unreadable");
+            for (var pos : scope.origins()) {
+                if (policy.checkContainerAccess(player.serverLevel(), pos) != AccessPolicy.ContainerAccess.ALLOWED)
+                    return Map.of("source", "remote", "state", "unreadable");
+            }
+            var snapshot = scope.read().get();
+            if (snapshot == null)
+                return Map.of("source", "remote", "state", "unavailable");
+            boolean same = previous != null && previous.window().sameMenuWindow(window)
+                && previous.source().equals(scope.id()) && previous.origins().equals(scope.origins())
+                && previous.snapshot().equals(snapshot);
+            remote = same ? previous : new RemoteView(UUID.randomUUID().toString(), window,
+                scope.id(), scope.origins(), snapshot);
+            var out = query.page(snapshot.rows(), remote.version());
+            if (!snapshot.complete() && "ready".equals(out.get("state"))) {
+                out.put("state", "partial");
+                out.remove("total");
+                out.put("truncated", true);
+            }
+            out.put("menu_generation", window.menuGeneration());
+            out.put("container_id", window.containerId());
+            out.put("operations", List.of());
+            return out;
+        } catch (RuntimeException unavailable) {
+            remote = null;
+            return Map.of("source", "remote", "state", "unavailable");
+        }
     }
 
     public record Result(boolean succeeded, boolean issued, EffectsState effects, String detail) {
