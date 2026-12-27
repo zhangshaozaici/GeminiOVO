@@ -1275,7 +1275,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         props.put("end_mode", Map.of("type", "string", "enum", List.of("release", "cancel", "hold"),
             "description", "Native use ends by release (default) or cancel. Only use_item can hold across steps."));
         props.put("empty_hand", Map.of("type", "boolean", "description",
-            "use_block. Keep the main hand empty across pickups. Cannot combine with item_id or off_hand."));
+            "use_block or open_container. Free the main hand without dropping the held item. Cannot combine with item_id, item_tag or off_hand."));
         if (stepTypes.contains("accept_team_invite")) {
             props.put("invitation_id", Map.of("type", "string", "description",
                 "accept_team_invite only. Use observe(scope=teams) for the current invitation to the bound owner's party."));
@@ -3208,6 +3208,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("blocking_ops", blockingOps);
         out.put("more_blocking", unresolved.size() > MAX_SUMMARY_BLOCKING_OPS);
         out.put("recent_op", recentOp);
+        if (keyOp != null && "open_container".equals(keyOp.kind()) && visible.operation(keyOp.opId()))
+            out.put("menu_opening", keyOp.detail());
         if (keyOp != null && "menu_button".equals(keyOp.kind()) && visible.operation(keyOp.opId()))
             out.put("menu_control", keyOp.detail());
         String next = deriveSummaryNextAction(snap, r.hasUnresolvedEffects() || !unresolved.isEmpty(),

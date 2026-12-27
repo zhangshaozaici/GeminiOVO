@@ -160,8 +160,17 @@ public final class CraftingAndSmelting {
         int menuContainerId,
         int containerSlotCount,
         long menuGeneration,
-        @Nullable MenuTransfers.MenuSnapshot beforeSnapshot
+        @Nullable MenuTransfers.MenuSnapshot beforeSnapshot,
+        @Nullable MenuTransfers.OpenResult failedOpen
     ) {
+        public CraftPrepareResult(ResultStatus status, String detail, @Nullable RecipeLookup.LookupResult lookup,
+                                  @Nullable Recipe<?> recipe, @Nullable BlockPosDto workstationPos,
+                                  boolean usesInventory2x2, int menuContainerId, int containerSlotCount,
+                                  long menuGeneration, @Nullable MenuTransfers.MenuSnapshot beforeSnapshot) {
+            this(status, detail, lookup, recipe, workstationPos, usesInventory2x2, menuContainerId, containerSlotCount,
+                menuGeneration, beforeSnapshot, null);
+        }
+
         public boolean ready() {
             return status == ResultStatus.ISSUED;
         }
@@ -622,7 +631,7 @@ public final class CraftingAndSmelting {
                 return new CraftPrepareResult(
                     openRes.status() == MenuTransfers.OpenStatus.NEEDS_ALIGNMENT
                         ? ResultStatus.NEEDS_ALIGNMENT : ResultStatus.FAILED,
-                    openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null
+                    openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null, openRes
                 );
             }
         }
@@ -1204,7 +1213,7 @@ public final class CraftingAndSmelting {
                 return new CraftPrepareResult(
                     openRes.status() == MenuTransfers.OpenStatus.NEEDS_ALIGNMENT
                         ? ResultStatus.NEEDS_ALIGNMENT : ResultStatus.FAILED,
-                    openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null
+                    openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null, openRes
                 );
             }
         }

@@ -9,6 +9,7 @@ import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuSession;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers;
 import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
+import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
@@ -136,13 +137,26 @@ final class MenuActionHandler {
         };
     }
 
-    private TickOutcome handleWorkstationFailure(CompanionPlayer companion, CraftingAndSmelting.CraftPrepareResult prepared) {
+    private TickOutcome handleWorkstationFailure(CompanionPlayer companion, CraftingAndSmelting.CraftPrepareResult prepared,
+                                                 long currentTick) {
         if (prepared.status() == CraftingAndSmelting.ResultStatus.NEEDS_ALIGNMENT && prepared.workstationPos() != null) {
             // Resolve an implicit workstation once, then move and aim without repeating the recipe lookup every tick.
             exec.stepState.workstationToAlign = prepared.workstationPos();
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, prepared.detail());
         }
+        if (prepared.failedOpen() != null) return failedOpen(companion, prepared.failedOpen(), currentTick);
         return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapCraftStatus(prepared.status()), prepared.detail()));
+    }
+
+    private TickOutcome failedOpen(CompanionPlayer companion, MenuTransfers.OpenResult open, long tick) {
+        String op = null;
+        if (open.input() != null) {
+            exec.markWorldWrite(tick);
+            exec.clearOpenContainerTracking();
+            op = exec.recordBlockOp("use_block", "target", WorldInteractions.classifyActionEffect(open.input()),
+                open.detail(), tick, open.input().change());
+        }
+        return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, open.detail(), op));
     }
 
     TickOutcome executeOpenContainer(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {
@@ -167,13 +181,19 @@ final class MenuActionHandler {
         );
         if (approach != null) return approach;
         clearSmeltLayoutCache();
+        if (exec.isStoppedSupplier.getAsBoolean() || companion.isUsingItem()) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Cannot open a menu now"));
+        }
+        if (ActionRegistry.requiresEmptyHand(step) && !companion.getMainHandItem().isEmpty()) {
+            return exec.worldHandler.prepareEmptyHand(level, companion, step, currentTick);
+        }
         MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, pos, exec.evidenceBus);
         if (!openRes.ok()) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, openRes.detail()));
+            return failedOpen(companion, openRes, currentTick);
         }
-        if (!exec.recordOpenContainer(pos, level, companion)) {
-            exec.closeOpenContainer(companion);
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Container menu tracking mismatch"));
+        if (!exec.recordOpenContainer(pos, level, companion)
+            || !exec.isOpenMenuAuthorizedForClick(level, companion, pos, openRes.generation())) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "menu_unreadable after opening"));
         }
         String opId = exec.recordOp("open_container", EffectsState.CONFIRMED, 1, 1, openRes.detail(), currentTick);
         return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, "Opened container at " + pos.key(), opId));
@@ -242,7 +262,7 @@ final class MenuActionHandler {
             }
             MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, pos, exec.evidenceBus);
             if (!openRes.ok()) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, openRes.detail()));
+                return failedOpen(companion, openRes, currentTick);
             }
             if (!exec.recordOpenContainer(pos, level, companion)) {
                 return exec.denyMenuAccess(companion, "Opened container identity changed");
@@ -586,7 +606,7 @@ final class MenuActionHandler {
                 return exec.denyMenuAccess(companion, "Workstation identity changed");
             }
         }
-        if (!prepared.ready()) return handleWorkstationFailure(companion, prepared);
+        if (!prepared.ready()) return handleWorkstationFailure(companion, prepared, currentTick);
         companion.releaseAutonomousMovement();
         long expectedGen = (step.expectedMenuGen() != null && step.expectedMenuGen() > 0L)
             ? step.expectedMenuGen() : prepared.menuGeneration();
@@ -672,7 +692,7 @@ final class MenuActionHandler {
                 }
                 st.activeSmeltPos = prepared.workstationPos();
             }
-            if (!prepared.ready()) return handleWorkstationFailure(companion, prepared);
+            if (!prepared.ready()) return handleWorkstationFailure(companion, prepared, currentTick);
             companion.releaseAutonomousMovement();
             long expectedGen = (step.expectedMenuGen() != null && step.expectedMenuGen() > 0L)
                 ? step.expectedMenuGen() : prepared.menuGeneration();
@@ -772,8 +792,7 @@ final class MenuActionHandler {
             clearSmeltLayoutCache();
             MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, st.activeSmeltPos, exec.evidenceBus);
             if (!openRes.ok()) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                    "Failed to reopen furnace at " + st.activeSmeltPos.key() + " after preemption: " + openRes.detail()));
+                return failedOpen(companion, openRes, currentTick);
             }
             if (!exec.recordOpenContainer(st.activeSmeltPos, level, companion)) {
                 exec.closeOpenContainer(companion);

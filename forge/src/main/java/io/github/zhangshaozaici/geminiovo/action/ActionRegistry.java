@@ -170,7 +170,8 @@ public final class ActionRegistry {
             "open_container", "container", true, false, false, false, false, false,
             ActionRegistry::validateRequirePos,
             UnaryOperator.identity(),
-            "Open an allowed container menu at target coordinates."
+            "Right-click once to open an allowed menu. A handled click does not prove opening. "
+                + "Only empty_hand=true frees the main hand first, preserving the held item."
         ));
         register(m, new ActionSpec(
             "close_container", "container", true, false, false, false, false, false,
@@ -376,7 +377,7 @@ public final class ActionRegistry {
         md.put("follow", new ActionMetadata(List.of(),
             List.of("allow_clear", "allow_place", "max_wait_ticks", "ticks", "sprint"), Map.of("range", 2.5), List.of(),
             Map.of("id", "f1", "type", "follow", "range", 2.5)));
-        md.put("open_container", new ActionMetadata(List.of("pos"), List.of("auto_approach", "allow_clear", "allow_place", "from_step_ref"),
+        md.put("open_container", new ActionMetadata(List.of("pos"), List.of("auto_approach", "allow_clear", "allow_place", "from_step_ref", "empty_hand"),
             Map.of("auto_approach", true), List.of(), Map.of("id", "o1", "type", "open_container", "pos", pos)));
         md.put("close_container", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "c1", "type", "close_container")));
@@ -760,10 +761,6 @@ public final class ActionRegistry {
         if (s.hand() != null && !VALID_HANDS.contains(s.hand().trim().toLowerCase(Locale.ROOT))) {
             return "Invalid " + s.type() + " hand '" + s.hand() + "'";
         }
-        if (requiresEmptyHand(s) && ((s.hand() != null && !"main_hand".equalsIgnoreCase(s.hand().trim()))
-            || s.itemId() != null || s.itemTag() != null)) {
-            return s.type() + " empty_hand=true requires main_hand without item_id or item_tag";
-        }
         if (s.itemTag() != null || (s.itemId() != null && !isExactResourceId(s.itemId()))) {
             return s.type() + " requires an exact held item_id or empty_hand=true";
         }
@@ -1087,8 +1084,12 @@ public final class ActionRegistry {
             return "require_space needs a boolean on place_block with face=up";
         }
         if (s.rawExtras().containsKey("empty_hand")
-            && (!"use_block".equals(type) || !(s.rawExtras().get("empty_hand") instanceof Boolean))) {
-            return "empty_hand must be a boolean on use_block step '" + s.id() + "'";
+            && (!("use_block".equals(type) || "open_container".equals(type)) || !(s.rawExtras().get("empty_hand") instanceof Boolean))) {
+            return "empty_hand must be a boolean on use_block or open_container step '" + s.id() + "'";
+        }
+        if (requiresEmptyHand(s) && ((s.hand() != null && !"main_hand".equalsIgnoreCase(s.hand().trim()))
+            || s.itemId() != null || s.itemTag() != null)) {
+            return s.type() + " empty_hand=true requires main_hand without item_id or item_tag";
         }
         if (s.rawExtras().containsKey("sneak")) {
             Object rawSneak = s.rawExtras().get("sneak");

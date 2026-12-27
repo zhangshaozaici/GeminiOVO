@@ -2,6 +2,7 @@ package io.github.zhangshaozaici.geminiovo.interaction;
 
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
+import io.github.zhangshaozaici.geminiovo.model.BlockChange;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
@@ -46,7 +47,11 @@ public final class MenuTransfers {
 
     public enum OpenStatus { OPENED, NEEDS_ALIGNMENT, FAILED }
 
-    public record OpenResult(OpenStatus status, int containerId, int containerSlotCount, String detail) {
+    public record OpenResult(OpenStatus status, int containerId, long generation, String detail,
+                             @Nullable WorldInteractions.ActionResult input) {
+        private OpenResult(OpenStatus status, int containerId, long generation, String detail) {
+            this(status, containerId, generation, detail, null);
+        }
         public boolean ok() { return status == OpenStatus.OPENED; }
     }
 
@@ -555,7 +560,7 @@ public final class MenuTransfers {
         @Nullable BlockPosDto pos,
         @Nullable PacketEvidenceBus menuTracker
     ) {
-        if (level == null || companion == null || pos == null) {
+        if (level == null || companion == null || pos == null || menuTracker == null) {
             return new OpenResult(OpenStatus.FAILED, -1, 0, "Invalid container open arguments");
         }
         BlockPos mcPos = pos.toBlockPos();
@@ -578,14 +583,19 @@ public final class MenuTransfers {
         if (shouldRejectBothHandsOpen(hasMenuProvider, WorldInteractions.mayPlaceOrModifyAdjacent(companion.getItemInHand(openHand)))) {
             return new OpenResult(OpenStatus.FAILED, -1, 0, "Both hands could modify the container or an adjacent block");
         }
-        // Close any stale menu cleanly first
-        if (companion.containerMenu != companion.inventoryMenu) {
+        var previous = companion.containerMenu;
+        var held = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(openHand));
+        if (previous != companion.inventoryMenu) {
             companion.closeContainer();
-            if (menuTracker != null) {
-                menuTracker.onMenuClosed();
+            menuTracker.onMenuClosed();
+            if (companion.containerMenu != companion.inventoryMenu || !companion.inventoryMenu.getCarried().isEmpty()
+                || !held.equals(PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(openHand)))
+                || !level.hasChunkAt(mcPos) || !targetState.equals(level.getBlockState(mcPos))) {
+                return new OpenResult(OpenStatus.FAILED, -1, 0, "Menu, hand or target changed before opening");
             }
         }
 
+        String hand = openHand.name() + "/" + hit.getDirection().name() + "/" + held.itemId();
         boolean prevShift = companion.isShiftKeyDown();
         InteractionResult interactRes;
         try {
@@ -601,22 +611,36 @@ public final class MenuTransfers {
             }
         }
         WorldInteractions.swingAfterUse(companion, openHand, interactRes);
-        if (companion.containerMenu == companion.inventoryMenu) {
-            return new OpenResult(OpenStatus.FAILED, -1, 0,
-                "Block at " + pos.key() + " did not open a container menu (" + interactRes + ")");
+        var opened = companion.containerMenu;
+        boolean self = opened == companion.inventoryMenu;
+        if (self || opened == previous || opened.containerId <= 0 || companion.serverLevel() != level
+            || !level.hasChunkAt(mcPos) || !opened.stillValid(companion) || companion.containerMenu != opened) {
+            menuTracker.onMenuClosed();
+            boolean loaded = level.hasChunkAt(mcPos);
+            BlockChange change = loaded && !targetState.equals(level.getBlockState(mcPos))
+                ? BlockChange.capture(AccessPolicy.dimensionIdOf(level), pos, targetState, level.getBlockState(mcPos)) : null;
+            var after = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(openHand));
+            boolean handChanged = !held.equals(after);
+            String detail = (self ? "menu_not_opened " : "menu_unreadable ")
+                + (interactRes.consumesAction() ? "accepted " : "") + interactRes
+                + " " + hand + (change == null ? "" : " block_changed")
+                + (handChanged ? " hand_changed " + held.count() + "->" + after.itemId() + " x" + after.count()
+                    + " damage=" + held.damage() + "->" + after.damage() : "")
+                + (!self || held.count() == 0 ? "" : ". Inspect before retrying with empty_hand=true");
+            var status = !loaded ? WorldInteractions.Status.UNKNOWN_EFFECT : change != null || handChanged
+                ? WorldInteractions.Status.COMPLETED_ACTION : interactRes.consumesAction()
+                    ? WorldInteractions.Status.OK : WorldInteractions.Status.FAILED;
+            return new OpenResult(OpenStatus.FAILED, -1, 0, detail,
+                new WorldInteractions.ActionResult(status, detail, null, null, false, change));
         }
-        if (menuTracker != null) {
-            var opened = companion.containerMenu;
-            long generation = menuTracker.onMenuOpened(opened.containerId, pos, AccessPolicy.dimensionIdOf(level));
-            if (!menuTracker.matchesOpenMenu(opened, opened.containerId, generation)) {
-                if (opened.getCarried().isEmpty()) companion.closeContainer();
-                menuTracker.onMenuClosed();
-                return new OpenResult(OpenStatus.FAILED, -1, 0, "Failed to bind the newly opened menu");
-            }
+        long generation = menuTracker.onMenuOpened(opened.containerId, pos, AccessPolicy.dimensionIdOf(level));
+        if (!menuTracker.matchesOpenMenu(opened, opened.containerId, generation)) {
+            menuTracker.onMenuClosed();
+            return new OpenResult(OpenStatus.FAILED, -1, 0, "menu_unreadable after " + hand);
         }
-        companion.containerMenu.broadcastFullState();
-        int containerSlots = computeContainerSlotCount(companion.containerMenu, companion);
-        return new OpenResult(OpenStatus.OPENED, companion.containerMenu.containerId, containerSlots, "opened");
+        // Callers recheck authorization before inspecting slots or writing to the new window.
+        return new OpenResult(OpenStatus.OPENED, opened.containerId, generation,
+            "menu_opened id=" + opened.containerId + " generation=" + generation + " " + hand);
     }
 
     static boolean shouldRejectBothHandsOpen(boolean hasMenuProvider, boolean openHandMayModify) {
