@@ -638,7 +638,7 @@ public final class MenuTransfers {
 
     /** The backing container proves ownership. Matching stack contents, indices or class names never do. */
     public static SlotOwner ownerOf(Slot slot, Container inventory) {
-        SlotBinding binding = SlotBinding.resolve(slot);
+        SlotBinding binding = SlotBinding.resolve(slot, inventory);
         if (binding == null) return SlotOwner.UNKNOWN;
         return binding.container() == inventory ? SlotOwner.PLAYER : SlotOwner.CONTAINER;
     }
@@ -646,7 +646,7 @@ public final class MenuTransfers {
     /** Neither a layout confirmation nor a known read owner proves a writable route. */
     @Nullable
     public static String slotWriteIssue(Slot slot, Container inventory, int menuIndex) {
-        SlotBinding binding = SlotBinding.resolve(slot);
+        SlotBinding binding = SlotBinding.resolve(slot, inventory);
         if (binding == null) return unknownOwner(menuIndex);
         if (!binding.writable()) return "Cannot verify the write path of slot " + menuIndex + ".";
         return null;
@@ -659,7 +659,7 @@ public final class MenuTransfers {
 
     @Nullable
     public static Cell cellOf(Slot slot, Container inventory) {
-        SlotBinding binding = SlotBinding.resolve(slot);
+        SlotBinding binding = SlotBinding.resolve(slot, inventory);
         return binding == null ? null : new Cell(binding.container(), binding.index());
     }
 
@@ -706,7 +706,7 @@ public final class MenuTransfers {
         // Require uniform, reversible storage slots. A result, filter or fuel slot makes the layout ambiguous.
         Slot first = null;
         for (Slot slot : menu.slots) {
-            SlotBinding binding = SlotBinding.resolve(slot);
+            SlotBinding binding = SlotBinding.resolve(slot, companion.getInventory());
             if (binding == null || !binding.writable()) return false;
             if (binding.container() == companion.getInventory()) continue;
             if (!slot.isActive() || !slot.mayPickup(companion) || slot.getMaxStackSize() <= 0) return false;

@@ -4,6 +4,7 @@ import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers.SlotOwner
 import net.minecraft.world.Container
 import net.minecraft.world.inventory.Slot
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Test
 import net.minecraft.world.entity.player.Player
 import net.minecraft.world.item.ItemStack
@@ -33,5 +34,15 @@ class ForgeSlotOwnershipTest {
         )
         assertEquals(listOf(SlotOwner.PLAYER, SlotOwner.CONTAINER, SlotOwner.PLAYER),
             views.map { MenuTransfers.ownerOf(it, bag) })
+    }
+
+    @Test
+    fun `a player view with custom extraction cannot acquire write permission from its reader`() {
+        val bag = inventory()
+        val redirect = object : Slot(bag, 1, 0, 0) {
+            override fun remove(count: Int): ItemStack = error("redirected outside this inventory")
+        }
+        assertEquals(SlotOwner.PLAYER, MenuTransfers.ownerOf(redirect, bag))
+        assertNotNull(MenuTransfers.slotWriteIssue(redirect, bag, 0))
     }
 }
