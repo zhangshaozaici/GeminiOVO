@@ -348,7 +348,9 @@ final class MenuActionHandler {
         String item = click.item();
         moved += click.delta();
         String concrete = previous == null || item.equals(previous.concreteItem()) ? item : "";
-        if (click.cursor() > 0 && (click.failure().isEmpty() || click.delta() > 0)) {
+        boolean verifiedInput = click.failure().isEmpty() || click.delta() > 0;
+        if (verifiedInput) exec.menuSession.targets().advance(companion, before, transfer.snapshot());
+        if (click.cursor() > 0 && verifiedInput) {
             String jobId = exec.stepState.activeJobId;
             var window = companion.containerMenu;
             var slots = List.copyOf(window.slots);
@@ -371,7 +373,6 @@ final class MenuActionHandler {
                 click.failure() + ". Inspect the menu and cursor before continuing.", op));
         }
 
-        exec.menuSession.targets().advance(companion, before, transfer.snapshot());
         boolean partial = click.finished() && moved < requestedCount;
         String state = !click.finished() ? "moving" : partial ? transfer.reason() : "satisfied";
         String detail = "Transferred " + moved + "/" + requestedCount + " " + label + " (" + dir + ", " + state
