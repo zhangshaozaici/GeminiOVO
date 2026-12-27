@@ -51,10 +51,15 @@ export async function verifyReleaseServers(ctx) {
   const env = quests ? "GEMINI_OVO_QUEST_SERVER" : "GEMINI_OVO_VERIFY_SERVER";
   const source = path.resolve(process.env[env]);
   const held = ctx.mode === "held";
-  const required = quests ? dependencies : ctx.mode === "tap" ?
+  const wrappers = ctx.mode === "wrappers";
+  const required = wrappers ? [
+    "mcjtylib-1.20-8.0.7.jar", "pipez-forge-1.20.1-1.2.26.jar", "rftoolsbase-1.20-5.0.6.jar",
+    "rftoolspower-1.20-6.0.2.jar", "rftoolsstorage-1.20-5.0.3.jar",
+    "sophisticatedcore-1.20.1-1.3.21.1676.jar", "sophisticatedstorage-1.20.1-1.4.37.1645.jar"
+  ] : quests ? dependencies : ctx.mode === "tap" ?
     ["functionalstorage-1.20.1-1.2.13.jar", "titanium-1.20.1-3.8.34.jar"] : ctx.mode === "slots" ? ["ironfurnaces-1.20.1-4.1.8.jar"] : held ?
     ["Cucumber-1.20.1-7.0.16.jar", "MysticalAgriculture-1.20.1-7.0.23.jar"] : [];
-  const witness = ctx.mode === "controls" ? "Probe123" : ctx.mode === "supply" ? "Probe107" : teams ? "Probe112" : quests ? "Probe88" : ctx.mode === "slots" ? "Probe106" : "Probe103";
+  const witness = wrappers ? "Probe117" : ctx.mode === "controls" ? "Probe123" : ctx.mode === "supply" ? "Probe107" : teams ? "Probe112" : quests ? "Probe88" : ctx.mode === "slots" ? "Probe106" : "Probe103";
   const prefix = witness.toUpperCase() + "=";
   const build = version("minecraft_version") + "-" + version("forge_version");
   const argsFile = "libraries/net/minecraftforge/forge/" + build + "/" + (win ? "win" : "unix") + "_args.txt";
@@ -148,7 +153,7 @@ export async function verifyReleaseServers(ctx) {
           if (name === "modded") {
             for (const file of required) await copyFile(path.join(source, "mods", file), path.join(mods, file));
           }
-          const probes = ctx.mode === "controls" ? "../owner/controls/" : ctx.mode === "supply" ? "../owner/supply/" : ctx.mode === "slots" ? "../owner/slots/" : "../owner/";
+          const probes = wrappers ? "../owner/wrappers/" : ctx.mode === "controls" ? "../owner/controls/" : ctx.mode === "supply" ? "../owner/supply/" : ctx.mode === "slots" ? "../owner/slots/" : "../owner/";
           await compileWitness(folder, argsFile, version, fileURLToPath(new URL(probes, import.meta.url)), witness);
         }
         await writeFile(path.join(mods, jar), release);
@@ -233,6 +238,10 @@ export async function verifyReleaseServers(ctx) {
       await verifySupply(flags);
       await verifyBriefFeedback(flags);
     });
+  }
+  if (wrappers) {
+    const { verifyWrappers } = await import("../owner/wrappers.mjs");
+    return run("modded", verifyWrappers);
   }
   if (ctx.mode === "controls") {
     const { verifyControls } = await import("../owner/controls.mjs");
