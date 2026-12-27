@@ -2555,9 +2555,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             var controls = actionExecutor.getMenuSession().controls();
             if (!menuObs.menuOpen() || menuObs.openPos() == null) {
                 controls.invalidate();
+                actionExecutor.getMenuSession().targets().invalidate();
                 mMap.put("controls", Map.of("state", comp == null || menuObs.menuOpen() ? "unreadable" : "unavailable"));
             } else {
                 mMap.put("controls", controls.observe(comp, actionExecutor.syncMenuSession(comp, compLevel), menuObs.dataSlots()));
+                actionExecutor.getMenuSession().targets().observe(comp, menuObs.menuGeneration());
             }
             out.put("menu", mMap);
         }

@@ -110,6 +110,11 @@ public final class MenuSession {
     }
 
     private final MenuControls controls = new MenuControls();
+    private final MenuTargets targets = new MenuTargets();
+
+    public MenuTargets targets() {
+        return targets;
+    }
 
     public MenuControls controls() {
         return controls;
@@ -464,6 +469,7 @@ public final class MenuSession {
 
     private void clearExternalTracking() {
         controls.invalidate();
+        targets.clear();
         lastContainerId = -1;
         lastOpenPos = null;
         lastDimensionId = null;

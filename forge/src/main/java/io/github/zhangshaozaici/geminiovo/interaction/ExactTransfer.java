@@ -51,6 +51,7 @@ public final class ExactTransfer {
     public int movable() { return movable; }
     public String reason() { return reason; }
     public long generation() { return expected.menuGeneration(); }
+    public MenuSnapshot snapshot() { return expected; }
 
     /** Negative indices leave the corresponding side unconstrained. Call after authorizing the open menu. */
     public static ExactTransfer plan(CompanionPlayer player, boolean take, int requested, boolean allowPartial,

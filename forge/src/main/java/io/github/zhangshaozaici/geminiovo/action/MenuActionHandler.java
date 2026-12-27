@@ -317,6 +317,7 @@ final class MenuActionHandler {
         }
         BooleanSupplier authorized = () -> companion.isAlive() && !companion.isRemoved()
             && exec.isOpenMenuAuthorizedForClick(level, companion, pos, effectiveExpectedGen);
+        var before = transfer.snapshot();
         var click = transfer.next(companion, authorized, exec.isStoppedSupplier);
         String item = click.item();
         if (!click.failure().isEmpty()) {
@@ -329,6 +330,7 @@ final class MenuActionHandler {
                 click.failure() + ". Inspect the menu and cursor before continuing.", op));
         }
 
+        exec.menuSession.targets().advance(companion, before, transfer.snapshot());
         moved += click.delta();
         boolean partial = click.finished() && moved < requestedCount;
         String state = !click.finished() ? "moving" : partial ? transfer.reason() : "satisfied";
@@ -448,6 +450,8 @@ final class MenuActionHandler {
                 "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")"));
         }
         long effectiveExpectedGen = expectedMenuGen > 0L ? expectedMenuGen : exec.openContainerMenuGen;
+        if (step.targetPos() != null && !step.targetPos().equals(exec.openContainerPos))
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Menu origin changed before click"));
         if (!exec.isOpenMenuAuthorizedForClick(level, companion, exec.openContainerPos, effectiveExpectedGen)) {
             if (exec.openContainerPos != null
                 && exec.accessPolicy.checkContainerAccess(level, exec.openContainerPos) == AccessPolicy.ContainerAccess.ALLOWED) {
@@ -471,7 +475,8 @@ final class MenuActionHandler {
         BooleanSupplier revoked = menuRevoked(level, companion, exec.openContainerPos, effectiveExpectedGen);
         BooleanSupplier canContinue = () -> !revoked.getAsBoolean();
         MenuTransfers.ClickExecutionResult clickRes = MenuTransfers.executeMenuClick(
-            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue
+            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue,
+            exec.menuSession.targets()
         );
         if (clickRes.ambiguousSlot()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT, clickRes.detail()));
