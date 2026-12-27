@@ -10,6 +10,9 @@ import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
+import net.minecraftforge.items.SlotItemHandler;
+import net.minecraftforge.items.wrapper.InvWrapper;
+import net.minecraftforge.items.wrapper.PlayerMainInvWrapper;
 
 import javax.annotation.Nullable;
 import java.util.ArrayList;
@@ -113,7 +116,7 @@ public final class ExactTransfer {
                     ItemStack stored = contents.get(cell);
                     if (stored.isEmpty() != (pass == 1) || reserved.contains(cell)) continue;
                     Slot to = slots.get(dest);
-                    if (!stored.isEmpty() && (!ItemStack.isSameItemSameTags(stored, sample) || !to.mayPickup(player))) continue;
+                    if (!canMerge(player, to, stored, sample)) continue;
                     if (!to.mayPlace(sample)) continue;
                     int free = capacity(to, sample) - stored.getCount();
                     if (free <= 0) continue;
@@ -294,8 +297,20 @@ public final class ExactTransfer {
         Slot target = slots.get(index);
         return target.isActive() && !sample.isEmpty() && MenuTransfers.slotWriteIssue(target, player.getInventory(), index) == null
             && target.mayPlace(sample)
-            && (stored.isEmpty() || target.mayPickup(player) && ItemStack.isSameItemSameTags(stored, sample))
+            && canMerge(player, target, stored, sample)
             && Math.min(capacity(target, sample) - stored.getCount(), button == 1 ? 1 : sample.getCount()) == count;
+    }
+
+    private static boolean canMerge(CompanionPlayer player, Slot target, ItemStack stored, ItemStack sample) {
+        if (stored.isEmpty()) return true;
+        if (!ItemStack.isSameItemSameTags(stored, sample)) return false;
+        if (target.mayPickup(player)) return true;
+        // During preflight an earlier deposit may exist only in the simulation. These Forge
+        // wrappers implement mayPickup by simulating extraction, which fails on the live empty cell.
+        // At execution the first deposit must already be visible and pass the native check above.
+        if (target.getClass() != SlotItemHandler.class || !target.getItem().isEmpty()) return false;
+        var handler = ((SlotItemHandler) target).getItemHandler();
+        return handler.getClass() == InvWrapper.class || handler.getClass() == PlayerMainInvWrapper.class;
     }
 
     private static boolean asPlanned(Press press, MenuSnapshot before, MenuSnapshot after, ClickDiff diff) {
