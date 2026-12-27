@@ -19,6 +19,20 @@ export async function verifySmelt({ call, probe, check, consoleCmd, sleep }) {
   };
   consoleCmd("tp @a 0.5 -60 0.5");
   consoleCmd("clear @a");
+  for (const allow_partial of [false, true]) {
+    consoleCmd("setblock 0 -60 2 minecraft:furnace");
+    consoleCmd("item replace block 0 -60 2 container.2 with minecraft:iron_ingot 4");
+    const before = { output: 4, input: 0, fuel: 0, cursor: 0, ingots: 0, raw: 0, coal: 0 };
+    assert.deepEqual(await probe(), before);
+    const result = await act(request({ ...fire, count: 5, allow_partial }));
+    const moved = allow_partial ? 4 : 0;
+    assert.deepEqual(await probe(), { ...before, output: 4 - moved, ingots: moved });
+    assert.equal(result.status === "completed", allow_partial, result.detail);
+    assert.equal(result.receipt.taken_count, moved);
+    assert.equal(result.receipt.deficit_count, 5 - moved);
+    check(true, "existing output below target without ore, allow_partial=" + allow_partial);
+    await close();
+  }
   for (const block of ["minecraft:furnace", "ironfurnaces:iron_furnace"]) {
     consoleCmd("setblock 0 -60 2 " + block);
     consoleCmd("item replace block 0 -60 2 container.2 with minecraft:iron_ingot 33");

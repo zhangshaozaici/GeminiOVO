@@ -664,7 +664,6 @@ final class MenuActionHandler {
         }
         StepExecutionState st = exec.stepState;
         int requestedCount = step.count() != null ? step.count() : 1;
-        boolean allowPartial = PlanEngine.shouldAllowPartial(step);
 
         if ("load".equals(st.smeltPhase)) {
             if (exec.isStoppedSupplier.getAsBoolean()) {
@@ -716,14 +715,7 @@ final class MenuActionHandler {
                 : Math.min(12000L, (long) batches * cookTime + 120L);
 
             if (existingOut > 0 && inputTargetCount == 0) {
-                st.smeltPhase = "cooking";
-                st.smeltBaselineOutputCount = existingOut;
-                st.smeltWaitStartTick = currentTick;
-                st.actionIssued = true;
-                if (smeltLayout != null && preSnap != null) {
-                    return issueSmeltCollect(level, companion, step, smeltLayout, prepared.menuGeneration(), currentTick);
-                }
-                return new TickOutcome(StepExecutionStatus.WAITING_FURNACE, "Furnace output already ready; collecting");
+                return issueSmeltCollect(level, companion, step, smeltLayout, prepared.menuGeneration(), currentTick);
             }
 
             CraftingAndSmelting.MenuDeltaExecutionResult load = CraftingAndSmelting.executeSmeltLoadClicks(
@@ -742,6 +734,9 @@ final class MenuActionHandler {
                 String opId = exec.recordOp("smelt_load", changed ? EffectsState.UNKNOWN : EffectsState.NONE,
                     inputTargetCount, 0, load.detail(), currentTick);
                 return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapCraftStatus(load.status()), load.detail(), opId));
+            }
+            if (!changed && existingOut > 0 && load.status() == CraftingAndSmelting.ResultStatus.INSUFFICIENT_STOCK) {
+                return issueSmeltCollect(level, companion, step, smeltLayout, prepared.menuGeneration(), currentTick);
             }
             if (load.status() != CraftingAndSmelting.ResultStatus.ISSUED && load.status() != CraftingAndSmelting.ResultStatus.NO_OP
                 && !changed) {
@@ -923,6 +918,9 @@ final class MenuActionHandler {
                 ? StepExecutionStatus.INSUFFICIENT_STOCK : StepExecutionStatus.FAILED, "Cannot collect furnace output: " + reason, op));
         }
         st.liveTransfer = transfer;
+        st.smeltPhase = "cooking";
+        st.actionIssued = true;
+        st.smeltWaitStartTick = tick;
         st.smeltBaselineOutputCount = companion.containerMenu.slots.get(layout.outputSlot()).getItem().getCount();
         return advanceTransfer(level, companion, step, st.activeSmeltPos, transfer, "smelt_collect", item,
             st.smeltCollectedTotal, tick);
