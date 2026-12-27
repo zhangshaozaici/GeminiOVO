@@ -134,6 +134,116 @@ export async function verifyControls({ call, probe, check, consoleCmd }) {
       assert.equal(delta.deltas.menu.patch.controls.selected_index, selected.selected);
       assert.equal(delta.deltas.menu.patch.data_slots[0], selected.selected);
       assert.equal(selected.cursor, 0);
+      const beforeQuery = await probe("first");
+      assert.equal(beforeQuery.selected, 0);
+      const read = fields => call("observe", { scope: "menu_list", compact: true, ...fields });
+      const choose = page => ({ type: "menu_click", control: "select_row", row_id: page.rows[0].row_id,
+        page: page.page, expected_menu_gen: page.menu_generation, control_view_id: page.control_view_id });
+      const full = await read({ limit: 64 });
+      assert.equal(full.menu_list.rows.length, beforeQuery.rows);
+      assert.equal(full.menu_list.truncated, false);
+      const first = await read({ limit: 1, want_delta: true });
+      assert.equal(first.menu_list.truncated, true);
+      assert.equal(first.menu_list.next_offset, 1);
+      const second = await read({ limit: 1, offset: first.menu_list.next_offset,
+        list_version: first.menu_list.list_version, base_id: first.snapshot_id });
+      assert.equal(second.mode, "full");
+      assert.equal(second.menu_list.page, 2);
+      assert.deepEqual(second.menu_list.rows, [full.menu_list.rows[1]]);
+      assert.notEqual(second.menu_list.control_view_id, first.menu_list.control_view_id);
+      await rejected(block + "-old-page", choose(first.menu_list), beforeQuery);
+      await rejected(block + "-outside", { ...choose(second.menu_list), row_id: beforeQuery.row }, beforeQuery);
+      const end = await read({ offset: beforeQuery.rows, limit: 1 });
+      assert.deepEqual(end.menu_list.rows, []);
+      assert.equal(end.menu_list.total, beforeQuery.rows);
+      assert.equal(end.menu_list.truncated, false);
+      assert.ok(!end.menu_list.next_offset && !end.menu_list.control_view_id);
+      const none = await read({ query: "no-such-row", limit: 1, base_id: first.snapshot_id });
+      assert.equal(none.mode, "full");
+      assert.equal(none.menu_list.total, 0);
+      assert.deepEqual(none.menu_list.rows, []);
+      assert.equal(none.menu_list.truncated, false);
+      const query = block === "stonecutter" ? { item_filter: "minecraft:stone_slab" } : { query: "Stripe Top" };
+      const filtered = await read(query);
+      const { menu_list: list } = filtered;
+      const bytes = body => Buffer.byteLength(JSON.stringify(body));
+      check(bytes(filtered) < bytes(full), block + " list response bytes at the same selection", {
+        full: { calls: 1, bytes: bytes(full), rows: full.menu_list.rows.length },
+        filtered: { calls: 1, bytes: bytes(filtered), rows: list.rows.length }
+      });
+      assert.equal(list?.state, "ready", "filtered candidates available without a slot dump");
+      assert.equal(list.source, "menu");
+      assert.equal(list.kind, block === "stonecutter" ? "recipes" : "patterns");
+      assert.equal(list.truncated, false);
+      assert.equal(list.rows.length, 1);
+      assert.ok(list.list_version && list.rows[0].row_id);
+      if (block === "stonecutter") assert.equal(list.rows[0].item_id, "minecraft:stone_slab");
+      else assert.equal(list.rows[0].row_id, "minecraft:stripe_top");
+      assert.deepEqual(await probe(), beforeQuery);
+      assert.ok(list.control_view_id, "only an observed filtered page grants selection");
+      const picked = await act(block + "-pick", choose(list));
+      assert.equal(picked.status, "completed", picked.detail);
+      assert.deepEqual(picked.receipt.operations.map(o => o.effects), ["confirmed"]);
+      const after = await probe();
+      assert.ok(after.selected > 0);
+      assert.equal(after.row, list.rows[0].row_id);
+      assert.equal(after.bag, beforeQuery.bag);
+      assert.equal(after.cursor, 0);
+      if (block === "stonecutter") assert.equal(after.slabs, 2);
+      else {
+        assert.equal(after.banner, true);
+        assert.equal(after.pattern, "ts");
+      }
+      check(true, block + ": filtered first result selects the original nonzero row and previews without taking");
+      const again = (await read(query)).menu_list;
+      assert.equal(again.selected_row_id, after.row);
+      const same = await act(block + "-same", choose(again));
+      assert.equal(same.status, "completed");
+      assert.deepEqual(same.receipt.operations, []);
+      assert.deepEqual(await probe(), after);
+
+      const previous = await read({ limit: 1, want_delta: true });
+      const changed = await probe(block === "stonecutter" ? "reorder" : "material");
+      if (block === "stonecutter") assert.notEqual(previous.menu_list.rows[0].row_id, changed.first);
+      await rejected(block + "-stale-index", choose(previous.menu_list), changed);
+      const stale = (await read({ limit: 1, offset: 1, list_version: previous.menu_list.list_version })).menu_list;
+      assert.equal(stale.state, "stale");
+      assert.ok(!stale.rows && !stale.control_view_id);
+      const updated = await read({ limit: 1, base_id: previous.snapshot_id });
+      assert.equal(updated.mode, "full");
+      assert.equal(updated.menu_list.menu_generation, previous.menu_list.menu_generation);
+      assert.notEqual(updated.menu_list.list_version, previous.menu_list.list_version);
+      const freshPick = await act(block + "-fresh", choose(updated.menu_list));
+      assert.equal(freshPick.status, "completed", freshPick.detail);
+      assert.equal((await probe()).row, updated.menu_list.rows[0].row_id);
+      if (block === "stonecutter") {
+        const duplicated = await probe("duplicate");
+        const duplicate = (await read({ limit: 1 })).menu_list;
+        assert.deepEqual(duplicate.ambiguous_row_ids, [duplicated.first]);
+        assert.deepEqual(duplicate.operations, []);
+        const old = (await read({ limit: 2 })).menu_list;
+        await rejected(block + "-ambiguous", choose(old), duplicated);
+        const replaced = await probe("material");
+        await rejected(block + "-changed-input", { ...choose(old), row_id: old.rows[1].row_id }, replaced);
+      }
+      check(true, block + ": page boundaries, old views, changed inputs and already-selected rows are safe");
+
+      const shown = (await read({ limit: 2 })).menu_list;
+      if (block === "stonecutter") {
+        const closed = await probe("close");
+        const unavailable = (await read()).menu_list;
+        assert.equal(unavailable.state, "unavailable");
+        assert.ok(!unavailable.rows);
+        await rejected(block + "-closed", choose(shown), closed);
+      } else {
+        await call("protection", { action: "set_private_chest", pos });
+        assert.deepEqual((await read()).menu_list, { state: "unreadable", source: "menu" });
+        const denied = await act(block + "-denied", choose(shown));
+        assert.notEqual(denied.status, "completed");
+        assert.deepEqual(denied.receipt.operations, []);
+        await call("protection", { action: "remove_private_chest", pos });
+        await call("stop");
+      }
     }
     assert.equal(actual.cursor, 0);
   }

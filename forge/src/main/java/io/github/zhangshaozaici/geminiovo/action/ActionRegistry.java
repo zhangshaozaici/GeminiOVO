@@ -32,9 +32,9 @@ public final class ActionRegistry {
         return "left_click_block".equals(type) ? "use_block" : type;
     }
 
-    private static final String MENU_CONTROLS = "For a named control (alias menu_button), use control, control_view_id "
-        + "and expected_menu_gen from observe(scope=menu).menu.controls with page (1-based target for set_page). "
-        + "Do not combine with slot fields.";
+    private static final String MENU_CONTROLS = "For a named control (alias menu_button), copy control_view_id "
+        + "and expected_menu_gen (menu_generation). set_page uses menu.controls with a 1-based target page. "
+        + "select_row uses observe(scope=menu_list) with its page and row_id to select a preview only. Omit slot fields.";
 
     private record ActionMetadata(
         List<String> requiredParams,
@@ -409,11 +409,11 @@ public final class ActionRegistry {
             Map.of("id", "lp1", "type", "loop", "max_iterations", 2, "body_steps", waitBody)));
         md.put("menu_click", new ActionMetadata(List.of("slot_index|control"),
             List.of("menu_origin", "self_view_id", "button", "click_type", "expected_menu_gen", "confirm_ambiguous",
-                "control_view_id", "page"),
+                "control_view_id", "page", "row_id"),
             Map.of("click_type", "PICKUP"), List.of(List.of("slot_index", "control"), List.of("button", "control")),
             Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
         md.put("menu_button", new ActionMetadata(List.of("control", "expected_menu_gen", "control_view_id", "page"),
-            Map.of(), List.of(), Map.of("id", "mb1", "type", "menu_button", "control", "set_page",
+            List.of("row_id"), Map.of(), List.of(), Map.of("id", "mb1", "type", "menu_button", "control", "set_page",
                 "expected_menu_gen", 1, "control_view_id", "<observed>", "page", 2)));
         md.put("break_block", new ActionMetadata(List.of("pos"),
             List.of("face", "aim", "ensure", "item_id", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_clear", "allow_place"),
@@ -680,9 +680,13 @@ public final class ActionRegistry {
     }
 
     private static String validateMenuButton(PlanStepDto s) {
-        if (!"set_page".equals(s.rawExtras().get("control"))
-            || !(s.rawExtras().get("page") instanceof Integer page) || page < 1)
-            return "menu_button requires control=set_page and a positive page";
+        if (!(s.rawExtras().get("page") instanceof Integer page) || page < 1)
+            return "menu_button requires a positive page";
+        if ("select_row".equals(s.rawExtras().get("control"))) {
+            if (!(s.rawExtras().get("row_id") instanceof String row) || row.isBlank())
+                return "select_row requires an observed row_id";
+        } else if (!"set_page".equals(s.rawExtras().get("control")) || s.rawExtras().containsKey("row_id"))
+            return "Expected set_page or select_row with row_id";
         if (s.expectedMenuGen() == null || s.expectedMenuGen() < 1
             || !(s.rawExtras().get("control_view_id") instanceof String id) || id.isBlank())
             return "menu_button requires observed expected_menu_gen and control_view_id";

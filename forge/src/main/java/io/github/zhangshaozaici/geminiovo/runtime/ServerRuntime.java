@@ -22,6 +22,7 @@ import io.github.zhangshaozaici.geminiovo.evidence.OperationJournal;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuSession;
+import io.github.zhangshaozaici.geminiovo.interaction.MenuListQuery;
 import io.github.zhangshaozaici.geminiovo.mcp.EventCursor;
 import io.github.zhangshaozaici.geminiovo.mcp.LocalMcpEndpoint;
 import io.github.zhangshaozaici.geminiovo.mcp.McpSessions;
@@ -1178,7 +1179,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             "break_budget", integer, "place_budget", integer));
         Map<String, Object> observeProps = new LinkedHashMap<>();
         var scopes = new ArrayList<>(List.of(
-            "world", "inventory", "container", "recipes", "menu", "catalog", "memory", "spatial",
+            "world", "inventory", "container", "recipes", "menu", "menu_list", "catalog", "memory", "spatial",
             "blocks", "schematic", "actions", "decision", "space", "all"
         ));
         if (quests) scopes.add("quests");
@@ -1196,7 +1197,10 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         observeProps.put("block_positions", Map.of("type", "array", "minItems", 1, "maxItems", MAX_CONTAINER_POSITIONS,
             "items", Map.of("type", "object"), "description", "container only, returns containers in request order instead of container."));
         observeProps.put("source", Map.of("type", "string", "description",
-            "spatial only: place_block, break_block, left_click_block, use_block, path_clear, path_scaffold, path_door or rescue_clear"));
+            "menu_list: menu (default). spatial: place_block, break_block, left_click_block, use_block, path_clear, path_scaffold, path_door or rescue_clear"));
+        observeProps.put("list_version", Map.of("type", "string", "description",
+            "menu_list: filter the current menu by query (name or row ID) and/or item_filter (exact item ID). "
+                + "Use next_offset with the same filters, limit (default 8, max 64) and list_version for continuation."));
         observeProps.put("job_id", Map.of("type", "string", "description", "spatial or decision: original job"));
         observeProps.put("item_filter", Map.of("type", "string"));
         observeProps.put("recipe_id", Map.of("type", "string"));
@@ -1259,11 +1263,14 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             ));
         props.put("button", Map.of("oneOf", List.of(integer, Map.of("type", "string", "enum", ActionRegistry.BLOCK_BUTTONS)),
             "description", "use_block defaults to right. left taps once with main hand and needs break_budget for instant mining. menu_click uses an integer."));
-        props.put("control", Map.of("type", "string", "enum", List.of("set_page"),
-            "description", "menu_click named control (alias menu_button) from menu.controls. Omit slot and button fields."));
-        props.put("control_view_id", Map.of("type", "string", "description", "Copy menu.controls.control_view_id."));
-        props.put("expected_menu_gen", Map.of("type", "integer", "description", "Copy menu.menu_generation."));
-        props.put("page", Map.of("type", "integer", "minimum", 1, "description", "Target page for set_page (1-based)."));
+        props.put("control", Map.of("type", "string", "enum", List.of("set_page", "select_row"),
+            "description", "menu_click named control (alias menu_button). Omit slot and button fields."));
+        props.put("control_view_id", Map.of("type", "string", "description", "Copy from menu.controls or menu_list."));
+        props.put("expected_menu_gen", Map.of("type", "integer", "description", "Copy menu_generation from menu or menu_list."));
+        props.put("page", Map.of("type", "integer", "minimum", 1, "description",
+            "set_page: target page (1-based). select_row: copy menu_list.page for the observed filtered page."));
+        props.put("row_id", Map.of("type", "string", "description",
+            "select_row only: copy row_id from the latest menu_list page. Selection previews an output without taking it."));
         props.put("allow_clear", Map.of("type", "boolean", "description",
             "Allow route clearing within break_budget on movement or auto-approach. Default false."));
         props.put("allow_place", Map.of("type", "boolean", "description",
@@ -1897,6 +1904,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         if (spaceRead != null) {
             fullPayload = observationHeader(targetDimId);
             fullPayload.put("space", spaceRead);
+        } else if ("menu_list".equals(scope)) {
+            var list = observeMenuList(comp, targetLevel, MenuListQuery.parse(args));
+            fullPayload = observationHeader(targetDimId);
+            fullPayload.put("menu_list", list);
+            normalizedQuery += "|list=" + list.get("list_version");
         } else if ("decision".equals(scope)) {
             ownerRegistry.reload();
             if (comp != null && comp.serverLevel() != targetLevel)
@@ -1961,7 +1973,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
 
     private String buildDeltaExtraEpoch(String scope, @Nullable JsonObject args, @Nullable CompanionPlayer comp) {
         StringBuilder sb = new StringBuilder(64);
-        boolean menuSensitive = "decision".equals(scope) || "menu".equals(scope) || "schematic".equals(scope) || "all".equals(scope)
+        boolean menuSensitive = "decision".equals(scope) || "menu".equals(scope) || "menu_list".equals(scope)
+            || "schematic".equals(scope) || "all".equals(scope)
             || ("inventory".equals(scope) && includeInventoryMenu(args));
         if (menuSensitive) {
             var menu = (comp != null && !comp.isRemoved()) ? comp.containerMenu : null;
@@ -1980,7 +1993,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
     }
 
     public static boolean shouldCacheSameTickObserveScope(@Nullable String scope) {
-        return !"container".equals(scope) && !"menu".equals(scope) && !"spatial".equals(scope) && !"space".equals(scope)
+        return !"container".equals(scope) && !"menu".equals(scope) && !"menu_list".equals(scope)
+            && !"spatial".equals(scope) && !"space".equals(scope)
             && !"quests".equals(scope) && !"teams".equals(scope) && !"decision".equals(scope);
     }
 
@@ -2048,6 +2062,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 yield "r=" + schemRadius + "|t=" + incTerrain + "|m=" + incMenu;
             }
             case "menu" -> "";
+            case "menu_list" -> PRETTY_GSON.toJson(MenuListQuery.parse(args));
             case "catalog" -> {
                 String rawKind = optString(args, "kind");
                 String kind = (rawKind == null || rawKind.isBlank()) ? "items" : rawKind.trim().toLowerCase(Locale.ROOT);
@@ -2288,6 +2303,22 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         return Map.of("menu_open", external, "state", external ? "known" : "empty",
             "container_id", menu.containerId, "menu_generation", generation,
             "carried", decisionStack(menu.getCarried()));
+    }
+
+    private Map<String, Object> observeMenuList(@Nullable CompanionPlayer comp, ServerLevel target, MenuListQuery query) {
+        var controls = actionExecutor.getMenuSession().controls();
+        if (comp == null || comp.isRemoved() || comp.serverLevel() != target
+            || comp.containerMenu == null || comp.containerMenu == comp.inventoryMenu) {
+            controls.invalidate();
+            return Map.of("source", query.source(), "state", "unavailable");
+        }
+        if (!MenuSession.canInspectExternalMenu(comp.containerMenu, accessPolicy, target, actionExecutor.getOpenContainerPos(),
+                actionExecutor.getOpenContainerDimension(), actionExecutor.getOpenContainerMenuGen(), evidenceBus)
+            || !comp.containerMenu.stillValid(comp)) {
+            controls.invalidate();
+            return Map.of("source", query.source(), "state", "unreadable");
+        }
+        return controls.list(comp, actionExecutor.syncMenuSession(comp, target), query);
     }
 
     private Map<String, Object> computeObserve(
@@ -4073,9 +4104,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             String inputType = o.get("type").getAsString();
             String type = ActionRegistry.canonicalInputType(inputType);
             boolean namedControl = "menu_click".equals(type) && ("menu_button".equals(inputType)
-                || o.has("control") || o.has("control_view_id") || o.has("page"));
+                || o.has("control") || o.has("control_view_id") || o.has("page") || o.has("row_id"));
             if (namedControl) {
-                if (!Set.of("id", "type", "expected_menu_gen", "control", "control_view_id", "page").containsAll(o.keySet()))
+                if (!Set.of("id", "type", "expected_menu_gen", "control", "control_view_id", "page", "row_id").containsAll(o.keySet()))
                     throw new IllegalArgumentException("menu_button accepts named controls only, not slot clicks or raw button numbers");
             }
             BlockPosDto targetPos = null;
@@ -4165,10 +4196,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             String onFail = optStringPair(o, "on_fail", "onFail");
             Boolean allowPlace = optBoolPair(o, "allow_place", "allowPlace");
             if (namedControl) {
-                for (String key : List.of("control", "control_view_id")) {
+                for (String key : List.of("control", "control_view_id", "row_id")) {
                     JsonElement value = o.get(key);
-                    if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString())
-                        rawExtras.put(key, value.getAsString());
+                    if (value == null) continue;
+                    if (!value.isJsonPrimitive() || !value.getAsJsonPrimitive().isString())
+                        throw new IllegalArgumentException("Expected string " + key);
+                    rawExtras.put(key, value.getAsString());
                 }
                 rawExtras.put("page", PositionBatch.integer(o, "page"));
             }
