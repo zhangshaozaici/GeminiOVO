@@ -66,5 +66,18 @@ export async function verifySafeClicks({ call, consoleCmd, probe, check }) {
   assert.deepEqual(await probe("exact"), swappedState);
   assert.notEqual(oldIndex.status, "completed");
   check(true, "an authorized number-key swap cannot retarget an old pickup from iron to coal");
+  await open();
+  consoleCmd("item replace block 0 -60 2 container.0 with iron_ingot{sample:1} 64");
+  consoleCmd("item replace block 0 -60 2 container.1 with iron_ingot{sample:2} 50");
+  for (let i = 0; i < 34; i++) consoleCmd("item replace entity @a " +
+    (i < 9 ? "hotbar." + i : "inventory." + (i - 9)) + " with dirt 64");
+  consoleCmd("item replace entity @a inventory.25 with iron_ingot{sample:1} 34");
+  assert.deepEqual(await probe("cells"), { chest: 114, first: 64, second: 50, bag: 34, cursor: 0 });
+  const mixed = await act({ type: "transfer_item", pos, direction: "take", item_id, count: 80, allow_partial: false,
+    expected_menu_gen: (await menu()).menu_generation });
+  assert.deepEqual(await probe("cells"), { chest: 34, first: 34, second: 0, bag: 114, cursor: 0 });
+  assert.equal(mixed.supply.confirmed, 80);
+  assert.equal(mixed.status, "completed", mixed.detail);
+  check(true, "strict transfer reserves 30 merge spaces and the only empty cell for the other 50 tagged items");
   await clear();
 }
