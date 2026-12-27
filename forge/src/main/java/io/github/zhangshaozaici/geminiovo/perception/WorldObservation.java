@@ -28,7 +28,6 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
@@ -52,6 +51,7 @@ import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.phys.AABB;
 import net.minecraftforge.common.capabilities.ForgeCapabilities;
 import net.minecraftforge.items.IItemHandler;
+import net.minecraftforge.items.SlotItemHandler;
 import net.minecraftforge.registries.ForgeRegistries;
 import net.minecraftforge.registries.IForgeRegistry;
 import net.minecraftforge.registries.tags.ITag;
@@ -237,7 +237,11 @@ public final class WorldObservation {
         String slotClass,
         @Nullable String confirmReason,
         Map<String, String> confirmReasonByClickType,
-        boolean mayPlaceHeld
+        boolean mayPlaceHeld,
+        boolean active,
+        @Nullable Integer aliasOf,
+        @Nullable String blockedReason,
+        @Nullable Integer sourceSlot
     ) {
         public MenuSlotObservation {
             confirmReasonByClickType = confirmReasonByClickType == null ? Map.of() : Map.copyOf(confirmReasonByClickType);
@@ -254,7 +258,7 @@ public final class WorldObservation {
             @Nullable String confirmReason,
             Map<String, String> confirmReasonByClickType
         ) {
-            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, confirmReason, confirmReasonByClickType, false);
+            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, confirmReason, confirmReasonByClickType, false, true, null, null, null);
         }
 
         public MenuSlotObservation(
@@ -266,7 +270,7 @@ public final class WorldObservation {
             boolean mayPlaceCarried,
             String slotClass
         ) {
-            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, null, Map.of(), false);
+            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, null, Map.of(), false, true, null, null, null);
         }
 
         public int maxStack() {
@@ -316,10 +320,21 @@ public final class WorldObservation {
         List<MenuSlotObservation> slots,
         Map<Integer, Integer> dataSlots,
         String progressKnown,
-        String containerClass
+        String containerClass,
+        @Nullable String blockedReason,
+        @Nullable String transferBlockedReason
     ) {
         public MenuObservation {
             containerClass = containerClass == null ? "" : containerClass;
+        }
+
+        public MenuObservation(
+            boolean menuOpen, int containerId, long menuGeneration, @Nullable BlockPosDto openPos,
+            @Nullable ItemView carried, List<MenuSlotObservation> slots, Map<Integer, Integer> dataSlots,
+            String progressKnown, String containerClass
+        ) {
+            this(menuOpen, containerId, menuGeneration, openPos, carried, slots, dataSlots, progressKnown,
+                containerClass, null, null);
         }
 
         public MenuObservation(
@@ -951,36 +966,38 @@ public final class WorldObservation {
         }
         AbstractContainerMenu menu = companion.containerMenu;
         boolean menuOpen = menu != companion.inventoryMenu;
-        ItemStack carried = menu.getCarried();
-        ItemView carriedView = carried.isEmpty() ? null : StorageViews.item(-1, carried);
         if (!menuOpen) {
+            ItemStack carried = menu.getCarried();
+            ItemView carriedView = carried.isEmpty() ? null : StorageViews.item(-1, carried);
             return new MenuObservation(false, menu.containerId, 0L, null, carriedView, List.of(), Map.of(), "unknown", "");
         }
 
         int containerId = menu.containerId;
         long menuGeneration = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
-        if (!MenuSession.canInspectExternalMenu(menu, accessPolicy, companionLevel, openPos, openDim, expectedMenuGen, evidenceBus)) {
-            return new MenuObservation(true, containerId, menuGeneration, null, null, List.of(), Map.of(), "unknown", "");
+        String blocker = MenuSession.externalViewBlocker(
+            menu, accessPolicy, companionLevel, openPos, openDim, expectedMenuGen, evidenceBus);
+        if (blocker != null) {
+            return new MenuObservation(true, containerId, menuGeneration, null, null, List.of(), Map.of(), "unknown", "",
+                blocker, null);
         }
-        ItemStack held = companion.getMainHandItem();
-        List<MenuSlotObservation> slots = snapshotMenuSlots(menu, companion.getInventory(), companion, carried, held);
-        Map<Integer, Integer> dataSlots = readKnownMenuData(menu);
+        ItemStack carried = menu.getCarried();
+        ItemView carriedView = carried.isEmpty() ? null : StorageViews.item(-1, carried);
+        String transferBlocker = MenuTransfers.ownershipIssue(menu, companion);
+        // Only the unsided block view can be associated with an exact menu reader. The
+        // container summary may select a sided fallback and never grants menu access.
+        IItemHandler blockView = null;
+        if (transferBlocker != null && menu.slots.stream().anyMatch(SlotItemHandler.class::isInstance)) {
+            BlockEntity source = companionLevel.getBlockEntity(openPos.toBlockPos());
+            if (source != null) blockView = source.getCapability(ForgeCapabilities.ITEM_HANDLER, null).resolve().orElse(null);
+        }
+        List<MenuSlotObservation> slots = snapshotMenuSlots(menu, companion.getInventory(), companion, carried,
+            companion.getMainHandItem(), transferBlocker, blockView);
+        Map<Integer, Integer> dataSlots = MenuTransfers.captureKnownMenuData(menu);
         String progressKnown = progressKnownOf(dataSlots);
         return new MenuObservation(
             true, containerId, menuGeneration, openPos, carriedView, slots, dataSlots, progressKnown,
-            menu.getClass().getName()
+            menu.getClass().getName(), null, transferBlocker
         );
-    }
-
-    private static Map<Integer, Integer> readKnownMenuData(AbstractContainerMenu menu) {
-        if (menu instanceof AbstractFurnaceMenu fm) {
-            Map<Integer, Integer> data = new LinkedHashMap<>(3);
-            data.put(0, fm.isLit() ? 1 : 0);
-            data.put(1, fm.getLitProgress());
-            data.put(2, fm.getBurnProgress());
-            return Map.copyOf(data);
-        }
-        return Map.of();
     }
 
     static String progressKnownOf(Map<Integer, Integer> dataSlots) {
@@ -988,8 +1005,7 @@ public final class WorldObservation {
     }
 
     private static final ClickType[] EXTERNAL_CONFIRM_CLICK_TYPES = {
-        ClickType.PICKUP, ClickType.QUICK_MOVE, ClickType.SWAP,
-        ClickType.THROW, ClickType.PICKUP_ALL, ClickType.QUICK_CRAFT
+        ClickType.QUICK_MOVE, ClickType.SWAP, ClickType.THROW, ClickType.PICKUP_ALL
     };
 
     /**
@@ -1149,32 +1165,44 @@ public final class WorldObservation {
         ItemStack carried,
         @Nullable ItemStack held
     ) {
+        String issue = companion instanceof CompanionPlayer cp ? MenuTransfers.ownershipIssue(menu, cp) : null;
+        return snapshotMenuSlots(menu, companionInventory, companion, carried, held, issue, null);
+    }
+
+    private static List<MenuSlotObservation> snapshotMenuSlots(
+        AbstractContainerMenu menu, Container companionInventory, @Nullable Player companion,
+        ItemStack carried, @Nullable ItemStack held, @Nullable String transferBlocker, @Nullable IItemHandler blockView
+    ) {
         List<MenuSlotObservation> slots = new ArrayList<>(menu.slots.size());
+        var firstView = new HashMap<MenuTransfers.Cell, Integer>();
         CompanionPlayer cp = (companion instanceof CompanionPlayer c) ? c : null;
         boolean safeStorage = cp != null && MenuTransfers.isStructurallySafeStorageMenu(menu, cp);
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
             String ownerKind = MenuTransfers.ownerOf(slot, companionInventory).name().toLowerCase(Locale.ROOT);
+            var cell = MenuTransfers.cellOf(slot, companionInventory);
+            Integer aliasOf = cell == null ? null : firstView.putIfAbsent(cell, i);
             ItemStack stack = slot.getItem();
             ItemView itemView = stack.isEmpty() ? null : StorageViews.item(i, stack);
             int maxStackSize = MenuTransfers.slotLimit(slot, stack);
-            boolean mayPickup = companion != null && slot.mayPickup(companion);
+            boolean active = slot.isActive();
+            String blocker = cp == null ? null : MenuTransfers.clickBlocker(cp, menu, i, ClickType.PICKUP);
+            boolean writable = MenuTransfers.slotWriteIssue(slot, companionInventory, i) == null && active;
+            boolean mayPickup = writable && companion != null && slot.mayPickup(companion);
             // may_place_carried / may_place_held apply strictly to the live carried / main-hand stack.
-            boolean mayPlaceCarried = carried != null && !carried.isEmpty() && slot.mayPlace(carried);
-            boolean mayPlaceHeld = held != null && !held.isEmpty() && slot.mayPlace(held);
+            boolean mayPlaceCarried = writable && carried != null && !carried.isEmpty() && slot.mayPlace(carried);
+            boolean mayPlaceHeld = writable && held != null && !held.isEmpty() && slot.mayPlace(held);
             Map<String, String> reasonsByType = new LinkedHashMap<>();
-            if (cp != null) {
+            if (cp != null && blocker == null && mayPickup && !safeStorage) {
                 for (ClickType ct : EXTERNAL_CONFIRM_CLICK_TYPES) {
-                    String reason = MenuTransfers.classifyExternalSlotGateReason(cp, menu, i, ct, safeStorage);
+                    if (transferBlocker != null && ct != ClickType.THROW) continue;
+                    String reason = MenuTransfers.layoutIssue(cp, menu, i, ct, safeStorage);
                     if (reason != null) {
                         reasonsByType.put(ct.name(), reason);
                     }
                 }
             }
-            String confirmReason = reasonsByType.get("PICKUP");
-            if (confirmReason == null && !reasonsByType.isEmpty()) {
-                confirmReason = reasonsByType.values().iterator().next();
-            }
+            String confirmReason = reasonsByType.isEmpty() ? null : reasonsByType.values().iterator().next();
             slots.add(new MenuSlotObservation(
                 i,
                 ownerKind,
@@ -1185,7 +1213,11 @@ public final class WorldObservation {
                 slot.getClass().getSimpleName(),
                 confirmReason,
                 reasonsByType,
-                mayPlaceHeld
+                mayPlaceHeld,
+                active,
+                aliasOf,
+                blocker,
+                "unknown".equals(ownerKind) ? MenuTransfers.readSourceIndex(slot, blockView) : null
             ));
         }
         return List.copyOf(slots);

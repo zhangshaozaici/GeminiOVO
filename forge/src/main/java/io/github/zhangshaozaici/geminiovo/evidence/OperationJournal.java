@@ -109,6 +109,11 @@ public final class OperationJournal {
     }
 
     private volatile java.util.function.ObjLongConsumer<String> deliveryChanged = (jobId, tick) -> {};
+    private volatile java.util.function.Consumer<String> cursorChanged = ignored -> {};
+
+    public void setCursorReturnListener(java.util.function.Consumer<String> listener) {
+        cursorChanged = java.util.Objects.requireNonNull(listener);
+    }
 
     public void setDeliveryListener(java.util.function.ObjLongConsumer<String> listener) {
         deliveryChanged = java.util.Objects.requireNonNull(listener);
@@ -157,7 +162,7 @@ public final class OperationJournal {
         int delivered = 0;
         int deficit = 0;
         switch (normKind) {
-            case "take" -> {
+            case "take", "smelt_collect" -> {
                 taken = safeConf;
                 deficit = Math.max(0, safeReq - safeConf);
             }
@@ -477,6 +482,28 @@ public final class OperationJournal {
         state.cachedReceipt = null;
     }
 
+    /** Until the last click, operation quantities contain only settled increments. If the
+     * job ends between inputs, account for the unissued remainder once, without another op. */
+    public synchronized void interruptTransfer(String jobId) {
+        var state = jobs.get(jobId);
+        var progress = state == null ? null : state.supply;
+        if (progress == null || !SupplyProgress.MOVING.equals(progress.state())) return;
+        state.deficitCount += progress.remaining();
+        recordSupply(jobId, progress.interrupted());
+    }
+
+    /** Returning a cursor on close is separate from the transfer and from an owner's pickup. */
+    public void onCursorReturned(String jobId, String stepId, int count) {
+        synchronized (this) {
+            var state = jobs.get(jobId);
+            var supply = state == null ? null : state.supply;
+            if (supply == null || !stepId.equals(supply.stepId()) || count <= 0 || count != supply.cursorCount()) return;
+            interruptTransfer(jobId);
+            recordSupply(jobId, supply.cursorReturned(count));
+        }
+        cursorChanged.accept(jobId);
+    }
+
     public synchronized JobReceiptView buildJobReceipt(String jobId) {
         if (jobId == null || jobId.isBlank()) {
             return EMPTY_RECEIPT;
@@ -490,7 +517,8 @@ public final class OperationJournal {
         }
         EffectsState overallEffects = state.hasUnknownOp ? EffectsState.UNKNOWN
             : state.hasConfirmedOp ? EffectsState.CONFIRMED : EffectsState.NONE;
-        EvidenceSource overallSource = state.hasConfirmedOp ? EvidenceSource.SERVER_DIRECT : EvidenceSource.NONE;
+        EvidenceSource overallSource = state.hasConfirmedOp || state.takenCount > 0 || state.putCount > 0
+            ? EvidenceSource.SERVER_DIRECT : EvidenceSource.NONE;
         JobReceiptView built = new JobReceiptView(
             overallEffects,
             overallSource,

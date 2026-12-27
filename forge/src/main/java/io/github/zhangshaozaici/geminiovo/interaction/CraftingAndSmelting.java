@@ -160,8 +160,17 @@ public final class CraftingAndSmelting {
         int menuContainerId,
         int containerSlotCount,
         long menuGeneration,
-        @Nullable MenuTransfers.MenuSnapshot beforeSnapshot
+        @Nullable MenuTransfers.MenuSnapshot beforeSnapshot,
+        @Nullable MenuTransfers.OpenResult failedOpen
     ) {
+        public CraftPrepareResult(ResultStatus status, String detail, @Nullable RecipeLookup.LookupResult lookup,
+                                  @Nullable Recipe<?> recipe, @Nullable BlockPosDto workstationPos,
+                                  boolean usesInventory2x2, int menuContainerId, int containerSlotCount,
+                                  long menuGeneration, @Nullable MenuTransfers.MenuSnapshot beforeSnapshot) {
+            this(status, detail, lookup, recipe, workstationPos, usesInventory2x2, menuContainerId, containerSlotCount,
+                menuGeneration, beforeSnapshot, null);
+        }
+
         public boolean ready() {
             return status == ResultStatus.ISSUED;
         }
@@ -354,7 +363,7 @@ public final class CraftingAndSmelting {
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
             if (MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
-            if (slot instanceof FurnaceResultSlot || slot instanceof ResultSlot) {
+            if (slot instanceof FurnaceResultSlot) {
                 outputSlot = i;
                 break;
             }
@@ -363,6 +372,7 @@ public final class CraftingAndSmelting {
             for (int i = 0; i < menu.slots.size(); i++) {
                 Slot slot = menu.slots.get(i);
                 if (MenuTransfers.isPlayerInventorySlot(slot, companion)) continue;
+                if (slot instanceof ResultSlot) continue;
                 if (!slot.mayPlace(inputSample) && !slot.mayPlace(fuelSample)
                     && !slot.mayPlace(nonFuelProbe) && slot.mayPickup(companion)) {
                     if (!slot.getItem().isEmpty()) {
@@ -418,6 +428,23 @@ public final class CraftingAndSmelting {
 
     public static boolean isKnownFurnaceMenu(@Nullable AbstractContainerMenu menu) {
         return menu instanceof AbstractFurnaceMenu;
+    }
+
+    @Nullable
+    private static CraftPrepareResult workstationBlocker(
+        CompanionPlayer companion, @Nullable PacketEvidenceBus tracker, long expected, long generation,
+        RecipeLookup.LookupResult lookup, Recipe<?> recipe, BlockPosDto pos
+    ) {
+        var menu = companion.containerMenu;
+        if (tracker == null || !tracker.matchesOpenMenu(menu, menu.containerId, generation)
+            || (expected > 0L && expected != generation)) {
+            return new CraftPrepareResult(ResultStatus.FAILED, "Workstation window or generation changed",
+                lookup, recipe, pos, false, menu.containerId, 0, generation, null);
+        }
+        String issue = MenuTransfers.ownershipIssue(menu, companion);
+        if (issue == null) return null;
+        return new CraftPrepareResult(ResultStatus.AMBIGUOUS_SLOT, issue, lookup, recipe, pos, false,
+            menu.containerId, MenuTransfers.computeContainerSlotCount(menu, companion), generation, null);
     }
 
     public static boolean isMatchingOpenWorkstation(
@@ -532,10 +559,8 @@ public final class CraftingAndSmelting {
         }
         Recipe<?> recipe = found.get();
         boolean is2x2 = RecipeLookup.WS_INVENTORY_2X2.equals(lookup.workstationRequired());
-        long expectedMenuGen = step.expectedMenuGen() != null ? step.expectedMenuGen() : 0L;
-        boolean confirmAmbiguous = Boolean.TRUE.equals(step.confirmAmbiguous());
-
         if (is2x2) {
+            long expectedMenuGen = step.expectedMenuGen() != null ? step.expectedMenuGen() : 0L;
             if (expectedMenuGen > 0L) {
                 return new CraftPrepareResult(
                     ResultStatus.FAILED,
@@ -567,91 +592,7 @@ public final class CraftingAndSmelting {
             );
         }
 
-        BlockPosDto wsPos = step.targetPos() != null ? step.targetPos() : lookup.nearbyWorkstationPos();
-        if (wsPos == null) {
-            return new CraftPrepareResult(
-                ResultStatus.RECIPE_UNAVAILABLE,
-                "recipe_unavailable: crafting_table required for " + lookup.recipeId() + " but none accessible nearby",
-                lookup, recipe, null, false, -1, 0, 0L, null
-            );
-        }
-        AccessPolicy.ContainerAccess access = accessPolicy.checkContainerAccess(level, wsPos);
-        if (access != AccessPolicy.ContainerAccess.ALLOWED) {
-            return new CraftPrepareResult(
-                ResultStatus.PROTECTION_DENIED,
-                "Crafting table at " + wsPos.key() + " denied by protection (" + access.wire() + ")",
-                lookup, recipe, wsPos, false, -1, 0, 0L, null
-            );
-        }
-        boolean openHasCraftingLayout = companion.containerMenu != companion.inventoryMenu
-            && findCraftingLayout(companion.containerMenu, companion) != null;
-        if (!isMatchingOpenWorkstation(openHasCraftingLayout, openContainerPos, wsPos)) {
-            if (companion.containerMenu != companion.inventoryMenu) {
-                if (!companion.containerMenu.getCarried().isEmpty()) {
-                    return new CraftPrepareResult(
-                        ResultStatus.FAILED,
-                        "Cursor is non-empty; cannot switch open workstation menu to " + wsPos.key(),
-                        lookup, recipe, openContainerPos, false, companion.containerMenu.containerId,
-                        MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion),
-                        evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L, null
-                    );
-                }
-                companion.closeContainer();
-                if (evidenceBus != null) {
-                    evidenceBus.onMenuClosed();
-                }
-            }
-            MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, wsPos, evidenceBus);
-            if (!openRes.ok()) {
-                return new CraftPrepareResult(
-                    openRes.status() == MenuTransfers.OpenStatus.NEEDS_ALIGNMENT
-                        ? ResultStatus.NEEDS_ALIGNMENT : ResultStatus.FAILED,
-                    openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null
-                );
-            }
-        }
-        CraftingLayout openedLayout = (companion.containerMenu != companion.inventoryMenu)
-            ? findCraftingLayout(companion.containerMenu, companion)
-            : null;
-        if (openedLayout == null) {
-            if (!confirmAmbiguous) {
-                return new CraftPrepareResult(
-                    ResultStatus.AMBIGUOUS_SLOT,
-                    "Opened menu " + companion.containerMenu.getClass().getName() + " has no discoverable crafting grid/result layout (confirm_ambiguous=true required)",
-                    lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                    MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion),
-                    evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L, null
-                );
-            }
-            return new CraftPrepareResult(
-                ResultStatus.FAILED,
-                "Cannot execute recipe grid placement on menu without crafting layout: " + companion.containerMenu.getClass().getName(),
-                lookup, recipe, wsPos, false, -1, 0, 0L, null
-            );
-        }
-        long currentMenuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
-        if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
-            return new CraftPrepareResult(
-                ResultStatus.FAILED,
-                "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")",
-                lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
-            );
-        }
-        if (!companion.containerMenu.getCarried().isEmpty()) {
-            return new CraftPrepareResult(
-                ResultStatus.FAILED,
-                "Companion cursor is non-empty; cannot craft",
-                lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
-            );
-        }
-        companion.containerMenu.broadcastChanges();
-        MenuTransfers.MenuSnapshot before = MenuTransfers.captureAllMenuSlotCounts(companion, currentMenuGen);
-        return new CraftPrepareResult(
-            ResultStatus.ISSUED, "", lookup, recipe, wsPos, false,
-            before.containerId(), before.containerSlotCount(), currentMenuGen, before
-        );
+        return prepareWorkstation(level, companion, accessPolicy, evidenceBus, step, openContainerPos, lookup, recipe);
     }
 
     /**
@@ -1166,6 +1107,16 @@ public final class CraftingAndSmelting {
         }
         Recipe<?> recipe = found.get();
 
+        return prepareWorkstation(level, companion, accessPolicy, evidenceBus, step, openContainerPos, lookup, recipe);
+    }
+
+    private static CraftPrepareResult prepareWorkstation(
+        ServerLevel level, CompanionPlayer companion, AccessPolicy accessPolicy,
+        @Nullable PacketEvidenceBus evidenceBus, PlanStepDto step, @Nullable BlockPosDto openContainerPos,
+        RecipeLookup.LookupResult lookup, Recipe<?> recipe
+    ) {
+        String ws = lookup.workstationRequired();
+        boolean crafting = RecipeLookup.WS_CRAFTING_TABLE.equals(ws);
         BlockPosDto wsPos = step.targetPos() != null ? step.targetPos() : lookup.nearbyWorkstationPos();
         if (wsPos == null) {
             return new CraftPrepareResult(
@@ -1178,62 +1129,34 @@ public final class CraftingAndSmelting {
         if (access != AccessPolicy.ContainerAccess.ALLOWED) {
             return new CraftPrepareResult(
                 ResultStatus.PROTECTION_DENIED,
-                "Furnace at " + wsPos.key() + " denied by protection (" + access.wire() + ")",
+                (crafting ? "Crafting table at " : "Furnace at ") + wsPos.key() + " denied by protection (" + access.wire() + ")",
                 lookup, recipe, wsPos, false, -1, 0, 0L, null
             );
         }
-        boolean openHasSmeltLayout = companion.containerMenu != companion.inventoryMenu
-            && findSmeltingLayout(companion.containerMenu, companion, recipe) != null;
-        if (!isMatchingOpenWorkstation(openHasSmeltLayout, openContainerPos, wsPos)) {
-            if (companion.containerMenu != companion.inventoryMenu) {
-                if (!companion.containerMenu.getCarried().isEmpty()) {
-                    return new CraftPrepareResult(
-                        ResultStatus.FAILED,
-                        "Cursor is non-empty; cannot switch open workstation menu to " + wsPos.key(),
-                        lookup, recipe, openContainerPos, false, companion.containerMenu.containerId,
-                        MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion),
-                        evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L, null
-                    );
-                }
-                companion.closeContainer();
-                if (evidenceBus != null) {
-                    evidenceBus.onMenuClosed();
-                }
-            }
+        // A matching window is already open. Check its actual slot permissions before
+        // inferring a workstation layout; reopening cannot establish ownership.
+        if (!isMatchingOpenWorkstation(companion.containerMenu != companion.inventoryMenu, openContainerPos, wsPos)) {
+            // Leave the old window attached until openContainer checks the cursor and captures its identity.
             MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, wsPos, evidenceBus);
             if (!openRes.ok()) {
                 return new CraftPrepareResult(
                     openRes.status() == MenuTransfers.OpenStatus.NEEDS_ALIGNMENT
                         ? ResultStatus.NEEDS_ALIGNMENT : ResultStatus.FAILED,
-                    openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null
+                    openRes.detail(), lookup, recipe, wsPos, false, -1, 0, 0L, null, openRes
                 );
             }
         }
         long expectedMenuGen = step.expectedMenuGen() != null ? step.expectedMenuGen() : 0L;
         long currentMenuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
-        boolean confirmAmbiguous = Boolean.TRUE.equals(step.confirmAmbiguous());
-        SmeltingLayout smeltLayout = (companion.containerMenu != companion.inventoryMenu)
-            ? findSmeltingLayout(companion.containerMenu, companion, recipe)
-            : null;
-        if (smeltLayout == null) {
-            if (!confirmAmbiguous) {
-                return new CraftPrepareResult(
-                    ResultStatus.AMBIGUOUS_SLOT,
-                    "Opened menu " + companion.containerMenu.getClass().getName() + " has no discoverable smelting layout (confirm_ambiguous=true required)",
-                    lookup, recipe, wsPos, false, companion.containerMenu.containerId,
-                    MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
-                );
-            }
+        CraftPrepareResult denied = workstationBlocker(
+            companion, evidenceBus, expectedMenuGen, currentMenuGen, lookup, recipe, wsPos);
+        if (denied != null) return denied;
+        boolean knownLayout = crafting ? findCraftingLayout(companion.containerMenu, companion) != null
+            : findSmeltingLayout(companion.containerMenu, companion, recipe) != null;
+        if (!knownLayout) {
             return new CraftPrepareResult(
-                ResultStatus.FAILED,
-                "Cannot smelt using menu without smelting layout: " + companion.containerMenu.getClass().getName(),
-                lookup, recipe, wsPos, false, -1, 0, 0L, null
-            );
-        }
-        if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
-            return new CraftPrepareResult(
-                ResultStatus.FAILED,
-                "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")",
+                ResultStatus.AMBIGUOUS_SLOT, crafting ? "Cannot verify a crafting grid/result layout in this menu."
+                    : "Cannot verify a smelting layout in this menu.",
                 lookup, recipe, wsPos, false, companion.containerMenu.containerId,
                 MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
             );
@@ -1241,7 +1164,7 @@ public final class CraftingAndSmelting {
         if (!companion.containerMenu.getCarried().isEmpty()) {
             return new CraftPrepareResult(
                 ResultStatus.FAILED,
-                "Companion cursor is non-empty; cannot access furnace",
+                "Companion cursor is non-empty; cannot " + (crafting ? "craft" : "access furnace"),
                 lookup, recipe, wsPos, false, companion.containerMenu.containerId,
                 MenuTransfers.computeContainerSlotCount(companion.containerMenu, companion), currentMenuGen, null
             );
@@ -1453,140 +1376,6 @@ public final class CraftingAndSmelting {
             prepared.workstationPos(), prepared.menuContainerId(), prepared.containerSlotCount(),
             prepared.menuGeneration(), before, after, diff.changedSlots(), diff.carriedChanged(),
             lookup.outputItemId(), requestedCount
-        );
-    }
-
-    public static MenuDeltaExecutionResult executeSmeltCollectClick(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        @Nullable BlockPosDto furnacePos,
-        long expectedMenuGen,
-        long currentMenuGen,
-        BooleanSupplier isStoppedSupplier
-    ) {
-        return executeSmeltCollectClick(
-            level, companion, accessPolicy, furnacePos, expectedMenuGen, currentMenuGen,
-            null, Integer.MAX_VALUE, isStoppedSupplier
-        );
-    }
-
-    public static MenuDeltaExecutionResult executeSmeltCollectClick(
-        ServerLevel level,
-        CompanionPlayer companion,
-        AccessPolicy accessPolicy,
-        @Nullable BlockPosDto furnacePos,
-        long expectedMenuGen,
-        long currentMenuGen,
-        @Nullable String expectedOutputItemId,
-        int maxCollectCount,
-        BooleanSupplier isStoppedSupplier
-    ) {
-        AbstractContainerMenu furnaceMenu = companion.containerMenu;
-        SmeltingLayout layout = (furnaceMenu != null && furnaceMenu != companion.inventoryMenu)
-            ? findSmeltingLayout(furnaceMenu, companion, null)
-            : null;
-        if (layout == null) {
-            return failDelta(furnacePos, -1, 0, currentMenuGen, "Furnace/smelter menu not open for smelt_collect");
-        }
-        if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
-            return failDelta(furnacePos, furnaceMenu.containerId,
-                MenuTransfers.computeContainerSlotCount(furnaceMenu, companion), currentMenuGen,
-                "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")");
-        }
-        if (furnacePos != null && accessPolicy.checkContainerAccess(level, furnacePos) != AccessPolicy.ContainerAccess.ALLOWED) {
-            return new MenuDeltaExecutionResult(
-                ResultStatus.PROTECTION_DENIED, "Furnace at " + furnacePos.key() + " denied by protection",
-                furnacePos, furnaceMenu.containerId, MenuTransfers.computeContainerSlotCount(furnaceMenu, companion),
-                currentMenuGen, null, null, Map.of(), false, "minecraft:air", 0
-            );
-        }
-        MenuTransfers.MenuSnapshot before = MenuTransfers.captureAllMenuSlotCounts(companion, currentMenuGen);
-        ItemStack resultStack = furnaceMenu.slots.get(layout.outputSlot()).getItem();
-        if (resultStack.isEmpty()) {
-            return new MenuDeltaExecutionResult(
-                ResultStatus.NO_OP, "Furnace output slot is empty",
-                furnacePos, before.containerId(), before.containerSlotCount(),
-                currentMenuGen, before, before, Map.of(), false, "minecraft:air", 0
-            );
-        }
-        String outId = PacketEvidenceBus.itemIdOf(resultStack);
-        if (expectedOutputItemId != null && !expectedOutputItemId.isBlank() && !expectedOutputItemId.trim().equals(outId)) {
-            return new MenuDeltaExecutionResult(
-                ResultStatus.FAILED,
-                "Furnace output slot holds unrelated item " + outId + " (expected " + expectedOutputItemId.trim() + ")",
-                furnacePos, before.containerId(), before.containerSlotCount(),
-                currentMenuGen, before, before, Map.of(), false, outId, 0
-            );
-        }
-        int freeCap = MenuTransfers.computeFreeCapacityByRole(furnaceMenu, companion, true, resultStack);
-        if (freeCap <= 0) {
-            return new MenuDeltaExecutionResult(
-                ResultStatus.INSUFFICIENT_STOCK,
-                "Companion inventory has 0 free capacity for " + outId,
-                furnacePos, before.containerId(), before.containerSlotCount(),
-                currentMenuGen, before, before, Map.of(), false, outId, 0
-            );
-        }
-        int outCount = Math.min(resultStack.getCount(), Math.min(freeCap, Math.max(0, maxCollectCount)));
-        if (outCount <= 0) {
-            return new MenuDeltaExecutionResult(
-                ResultStatus.NO_OP, "Remaining smelt collect count is 0",
-                furnacePos, before.containerId(), before.containerSlotCount(),
-                currentMenuGen, before, before, Map.of(), false, outId, 0
-            );
-        }
-        int initialContainerId = furnaceMenu.containerId;
-        BooleanSupplier canContinue = () -> (isStoppedSupplier == null || !isStoppedSupplier.getAsBoolean())
-            && companion.isAlive()
-            && !companion.isRemoved()
-            && companion.containerMenu == furnaceMenu
-            && furnaceMenu.containerId == initialContainerId
-            && (furnacePos == null || accessPolicy.checkContainerAccess(level, furnacePos) == AccessPolicy.ContainerAccess.ALLOWED);
-        MenuTransfers.ClickExecutionResult clickRes = MenuTransfers.executeGuardedWorkstationClick(
-            companion, layout.outputSlot(), 0, ClickType.QUICK_MOVE,
-            expectedMenuGen, currentMenuGen, canContinue
-        );
-        if (clickRes.abortedBeforeClick()) {
-            return new MenuDeltaExecutionResult(
-                furnacePos != null && accessPolicy.checkContainerAccess(level, furnacePos) != AccessPolicy.ContainerAccess.ALLOWED
-                    ? ResultStatus.PROTECTION_DENIED : ResultStatus.ABORTED,
-                clickRes.detail(), furnacePos, before.containerId(), before.containerSlotCount(),
-                currentMenuGen, before, before, Map.of(), false, outId, 0
-            );
-        }
-        boolean sameWindow = !clickRes.menuReplaced() && before.matchesLiveMenu(companion.containerMenu, currentMenuGen);
-        MenuTransfers.MenuSnapshot after = MenuTransfers.captureAllMenuSlotCounts(
-            companion, sameWindow ? currentMenuGen : -1L
-        );
-        MenuTransfers.ClickDiff transferDiff = MenuTransfers.diffTransfer(before, after, false, outId);
-        if (transferDiff.menuReplaced()) {
-            return new MenuDeltaExecutionResult(
-                ResultStatus.FAILED, "Furnace menu closed or replaced during smelt_collect",
-                furnacePos, before.containerId(), before.containerSlotCount(),
-                currentMenuGen, before, after, Map.of(), false, outId, 0
-            );
-        }
-        if (transferDiff.netMoved() <= 0) {
-            if (transferDiff.hasAnyMutation()) {
-                return new MenuDeltaExecutionResult(
-                    ResultStatus.FAILED,
-                    "Furnace output collect mutated slots/cursor without net inventory gain (" + transferDiff.detail() + ")",
-                    furnacePos, before.containerId(), before.containerSlotCount(),
-                    currentMenuGen, before, after, transferDiff.changedSlots(), transferDiff.carriedChanged(), outId, 0
-                );
-            }
-            return new MenuDeltaExecutionResult(
-                ResultStatus.NO_OP, "Furnace output collect caused no slot change",
-                furnacePos, before.containerId(), before.containerSlotCount(),
-                currentMenuGen, before, after, Map.of(), false, outId, 0
-            );
-        }
-        int collectedCount = Math.min(Math.max(0, maxCollectCount), transferDiff.netMoved());
-        return new MenuDeltaExecutionResult(
-            ResultStatus.ISSUED, "Collected furnace output " + outId + "x" + collectedCount,
-            furnacePos, before.containerId(), before.containerSlotCount(),
-            currentMenuGen, before, after, transferDiff.changedSlots(), transferDiff.carriedChanged(), outId, collectedCount
         );
     }
 

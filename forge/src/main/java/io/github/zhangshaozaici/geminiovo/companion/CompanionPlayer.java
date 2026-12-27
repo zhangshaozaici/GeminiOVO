@@ -18,6 +18,7 @@ import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.vehicle.Boat;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.phys.Vec3;
 
@@ -26,6 +27,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
 /**
@@ -47,6 +49,47 @@ public final class CompanionPlayer extends ServerPlayer {
     public void displayClientMessage(Component message, boolean overlay) {
         if (hooks != null && server.isSameThread()) hooks.onCompanionNotice(message);
         super.displayClientMessage(message, overlay);
+    }
+
+    private record CursorReturn(AbstractContainerMenu menu, ItemStack carried, ItemStack expected,
+                                BooleanSupplier authorized, Runnable settled) {}
+    @Nullable private CursorReturn cursorReturn;
+
+    /** Track one carried stack through vanilla removal, including a passive close between ticks. */
+    public void watchCursorReturn(BooleanSupplier authorized, Runnable settled) {
+        ItemStack carried = containerMenu.getCarried();
+        cursorReturn = new CursorReturn(containerMenu, carried, carried.copy(), authorized, settled);
+    }
+
+    public void forgetCursorReturn() {
+        cursorReturn = null;
+    }
+
+    @Override
+    public void doCloseContainer() {
+        var pending = cursorReturn;
+        cursorReturn = null;
+        if (pending == null || pending.menu != containerMenu || pending.carried != containerMenu.getCarried()
+            || !ItemStack.matches(pending.expected, pending.carried) || !pending.authorized.getAsBoolean()) {
+            super.doCloseContainer();
+            return;
+        }
+        var items = getInventory().items;
+        var before = items.stream().map(ItemStack::copy).toList();
+        super.doCloseContainer();
+        if (containerMenu != inventoryMenu || !pending.menu.getCarried().isEmpty()
+            || items.size() != before.size() || !pending.authorized.getAsBoolean()) return;
+        int gain = 0;
+        for (int i = 0; i < items.size(); i++) {
+            var old = before.get(i);
+            var now = items.get(i);
+            if (ItemStack.matches(old, now)) continue;
+            if (!ItemStack.isSameItemSameTags(now, pending.expected)
+                || !old.isEmpty() && !ItemStack.isSameItemSameTags(old, pending.expected)
+                || now.getCount() <= old.getCount()) return;
+            gain += now.getCount() - old.getCount();
+        }
+        if (gain == pending.expected.getCount()) pending.settled.run();
     }
 
     public enum ItemUseOutcome {

@@ -9,7 +9,9 @@ import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting;
 import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteractions;
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
+import io.github.zhangshaozaici.geminiovo.interaction.ExactTransfer;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuSession;
+import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers.ItemVariantKey;
 import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
 import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
@@ -151,6 +153,7 @@ public final class ActionExecutor {
         @Nullable BlockPosDto activeSmeltPos = null;
         @Nullable BlockPosDto workstationToAlign = null;
         @Nullable String expectedSmeltOutputItemId = null;
+        @Nullable ItemVariantKey smeltOutputVariant;
         int activeSmeltRequestedCount = 0;
         long smeltWaitStartTick = -1L;
         long smeltMaxWaitTicks = 400L;
@@ -163,6 +166,7 @@ public final class ActionExecutor {
         int pendingAllocationIndex = 0;
         int allocationConfirmedTotal = 0;
         @Nullable TransferProgress transfer;
+        @Nullable ExactTransfer liveTransfer;
         int allocationRequestedTotal = 0;
         boolean allocationsInitialized = false;
         @Nullable String activeResolvedItemId = null;
@@ -189,6 +193,7 @@ public final class ActionExecutor {
             this.activeJobId = null;
             this.activeStep = null;
             this.transfer = null;
+            this.liveTransfer = null;
             this.activeOpId = null;
             this.stepDispatchedTick = -1L;
             this.actionIssued = false;
@@ -201,6 +206,7 @@ public final class ActionExecutor {
             this.activeSmeltPos = null;
             this.workstationToAlign = null;
             this.expectedSmeltOutputItemId = null;
+            this.smeltOutputVariant = null;
             this.activeSmeltRequestedCount = 0;
             this.smeltWaitStartTick = -1L;
             this.smeltMaxWaitTicks = 400L;
@@ -329,6 +335,8 @@ public final class ActionExecutor {
 
     public ActionExecutor(AccessPolicy accessPolicy, OperationJournal journal) {
         this.accessPolicy = accessPolicy;
+        if (accessPolicy != null) accessPolicy.addChangeListener(menuSession.controls()::invalidate);
+        if (accessPolicy != null) accessPolicy.addChangeListener(menuSession.targets()::invalidate);
         this.journal = journal;
         this.pathFollower.setAccessPolicy(accessPolicy);
         this.pathFollower.setSharedTickBudget(this.sharedTickBudget);
@@ -642,6 +650,7 @@ public final class ActionExecutor {
     public record SuspendedSmelt(
         BlockPosDto furnacePos,
         @Nullable String expectedOutputItemId,
+        @Nullable ItemVariantKey outputVariant,
         int requestedCount,
         int collectedTotal,
         int baselineOutputCount,
@@ -724,6 +733,7 @@ public final class ActionExecutor {
                 ? new SuspendedSmelt(
                     stepState.activeSmeltPos,
                     stepState.expectedSmeltOutputItemId,
+                    stepState.smeltOutputVariant,
                     stepState.activeSmeltRequestedCount,
                     stepState.smeltCollectedTotal,
                     stepState.smeltBaselineOutputCount,
@@ -754,6 +764,7 @@ public final class ActionExecutor {
             SuspendedSmelt s = saved.smelt();
             stepState.activeSmeltPos = s.furnacePos();
             stepState.expectedSmeltOutputItemId = s.expectedOutputItemId();
+            stepState.smeltOutputVariant = s.outputVariant();
             stepState.activeSmeltRequestedCount = s.requestedCount();
             stepState.smeltCollectedTotal = s.collectedTotal();
             stepState.smeltBaselineOutputCount = s.baselineOutputCount();
@@ -1223,7 +1234,9 @@ public final class ActionExecutor {
             case "open_container" -> menuHandler.executeOpenContainer(level, companion, step, currentTick);
             case "close_container" -> menuHandler.executeCloseContainer(companion);
             case "transfer_item" -> menuHandler.executeTransferItem(level, companion, step, currentTick);
-            case "menu_click" -> menuHandler.executeMenuClick(level, companion, step, currentTick);
+            case "menu_click" -> step.rawExtras().containsKey("control")
+                ? menuHandler.executeMenuButton(level, companion, step, currentTick)
+                : menuHandler.executeMenuClick(level, companion, step, currentTick);
             case "break_block" -> worldHandler.executeBreakBlock(level, companion, step, currentTick);
             case "place_block" -> worldHandler.executePlaceBlock(level, companion, step, currentTick);
             case "use_block" -> worldHandler.executeBlockClick(level, companion, step, currentTick);

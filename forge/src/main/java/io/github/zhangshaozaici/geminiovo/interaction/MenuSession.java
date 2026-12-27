@@ -109,6 +109,17 @@ public final class MenuSession {
         }
     }
 
+    private final MenuControls controls = new MenuControls();
+    private final MenuTargets targets = new MenuTargets();
+
+    public MenuTargets targets() {
+        return targets;
+    }
+
+    public MenuControls controls() {
+        return controls;
+    }
+
     private String lastConnectionSessionId = "";
     private String lastCompanionUuid = "";
     private Kind lastKind = Kind.TRANSITIONAL_UNKNOWN;
@@ -370,28 +381,43 @@ public final class MenuSession {
             && menuTracker.getCurrentMenuGeneration() == snapshot.menuGeneration()
             && (expectedMenuGen <= 0L || expectedMenuGen == snapshot.menuGeneration())
             && (expectedPos == null || expectedPos.equals(snapshot.openPos()))
-            && canAccessOrigin(policy, level, snapshot.openPos(), snapshot.dimensionId());
+            && originIssue(policy, level, snapshot.openPos(), snapshot.dimensionId()) == null;
     }
 
     public static boolean canInspectExternalMenu(
         AbstractContainerMenu menu, AccessPolicy policy, @Nullable ServerLevel level,
         @Nullable BlockPosDto pos, @Nullable String dimension, long generation, @Nullable PacketEvidenceBus menuTracker
     ) {
-        return menuTracker != null && menuTracker.matchesOpenMenu(menu, menu.containerId, generation)
-            && canAccessOrigin(policy, level, pos, dimension);
+        return externalViewBlocker(menu, policy, level, pos, dimension, generation, menuTracker) == null;
     }
 
-    private static boolean canAccessOrigin(
+    @Nullable
+    public static String externalViewBlocker(
+        AbstractContainerMenu menu, AccessPolicy policy, @Nullable ServerLevel level,
+        @Nullable BlockPosDto pos, @Nullable String dimension, long generation, @Nullable PacketEvidenceBus menuTracker
+    ) {
+        if (menuTracker == null || !menuTracker.matchesOpenMenu(menu, menu.containerId, generation))
+            return "source_unreadable";
+        return originIssue(policy, level, pos, dimension);
+    }
+
+    @Nullable
+    private static String originIssue(
         AccessPolicy policy, @Nullable ServerLevel level, @Nullable BlockPosDto pos, @Nullable String dimension
     ) {
-        if (level == null || policy == null || pos == null) return false;
+        if (level == null || policy == null || pos == null) return "source_unreadable";
         String actualDim = AccessPolicy.dimensionIdOf(level);
         if (dimension != null && !dimension.isBlank()
-            && !AccessPolicy.normalizeDimension(dimension).equals(actualDim)) return false;
+            && !AccessPolicy.normalizeDimension(dimension).equals(actualDim)) return "source_unreadable";
         int cx = pos.x() >> 4;
         int cz = pos.z() >> 4;
-        return level.getChunkSource().hasChunk(cx, cz) && level.getChunkSource().getChunkNow(cx, cz) != null
-            && policy.checkContainerAccess(level, pos) == AccessPolicy.ContainerAccess.ALLOWED;
+        if (!level.getChunkSource().hasChunk(cx, cz) || level.getChunkSource().getChunkNow(cx, cz) == null)
+            return "source_unreadable";
+        return switch (policy.checkContainerAccess(level, pos)) {
+            case ALLOWED -> null;
+            case UNLOADED -> "source_unreadable";
+            case PRIVATE_DENIED, ZONE_DENIED -> "access_revoked";
+        };
     }
 
     private Snapshot transitionToUnknown(
@@ -442,6 +468,8 @@ public final class MenuSession {
     }
 
     private void clearExternalTracking() {
+        controls.invalidate();
+        targets.clear();
         lastContainerId = -1;
         lastOpenPos = null;
         lastDimensionId = null;

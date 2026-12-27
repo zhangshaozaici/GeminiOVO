@@ -1432,7 +1432,7 @@ public final class WorldInteractions {
         return sb.toString();
     }
 
-    private static long snapshotInventoryFingerprint(CompanionPlayer companion) {
+    static long snapshotInventoryFingerprint(CompanionPlayer companion) {
         long h = 1125899906842597L;
         var inv = companion.getInventory();
         for (ItemStack st : inv.items) h = mixStack(h, st);
@@ -1507,7 +1507,7 @@ public final class WorldInteractions {
     }
 
     @Nullable
-    private static CompoundTag snapshotBlockEntityTag(ServerLevel level, BlockPos mcPos) {
+    static CompoundTag snapshotBlockEntityTag(ServerLevel level, BlockPos mcPos) {
         if (!level.hasChunkAt(mcPos)) {
             return null;
         }

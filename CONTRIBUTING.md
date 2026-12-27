@@ -37,7 +37,31 @@ With the release JAR built and the EULA accepted for this run, point `GEMINI_OVO
 
 An uncounted `collect_drops` is a best-effort sweep. With `item_id` or `item_tag`, `count` sets a minimum main inventory total, including the hotbar. If the companion already holds two and needs three, it waits for one more within `max_wait_ticks` (default 100, capped at 400). A break alone proves no inventory gain.
 
-For `transfer_item`, `count` specifies how many to move. Use `allow_partial=false` to require enough source stock and matching destination space before clicking. Interruption can still leave confirmed moves. Check the latest `supply` in `plan_query` or the selected `job.supply` in `observe(scope="decision")`. Its `kind` distinguishes main stock (`inventory`) from net moves (`take` or `put`). Compare `target`, `confirmed` and `remaining` with the current inventory and `state`. A completed partial move can have a gap. For `unconfirmed`, inspect the current window, cursor and inventories before deciding anything. Only `delivery.received` counts pickups by the bound owner.
+For `transfer_item` and `smelt` collection, `count` caps the move. Set `allow_partial=false` to require a verified path for the full quantity before the first pickup. Check `supply.state` for `source_short`, `capacity_short` or `cannot_split`. A furnace output slot can allow taking 32 of 33 while leaving one in place, yet reject taking just one.
+
+Read the latest `supply` in `plan_query` or `job.supply` in `observe(scope="decision")`. Its `kind` distinguishes main stock (`inventory`), transfers (`take`, `put`) and output collection (`smelt_collect`). Compare `target`, `confirmed` and `remaining` with the current inventory and `state`. A completed partial move can have a gap. For `unconfirmed`, inspect the current window, cursor and inventories before deciding anything. Only `delivery.received` counts pickups by the bound owner.
+
+An interrupted transfer can have `remaining=0` and still need attention. `supply.cursor_count` reports the last verified cursor size, omitted when unknown. Follow `next_action`. For `inspect_menu`, check the live window and cursor before issuing another input. For `wait_for_evidence`, wait on the original job. If closing the menu verifiably returns the same stack to the main inventory, the original job's `receipt_version` advances. `supply.returned_to_inventory` records that gain separately from `confirmed`.
+
+## Check menus and controls
+
+`open_container` attempts one right click. A held tool can change the block and leave the menu closed. Check `menu_opening` or the failure detail in `plan_query(detail="brief")`. Use `empty_hand=true` only when requested. It preserves the held item and rechecks aim.
+
+Read `observe(scope="menu")` and pass `menu_generation` as `expected_menu_gen`. Check `owner_kind`, `active`, pickup and placement rules. Count each physical slot once using `alias_of`. `confirm_ambiguous=true` confirms a layout for this generation only. Unknown ownership, revoked access and stale targets still block writes.
+
+- For a slot `menu_click`, copy `slot_view_id` and use `slots[].index` as `slot_index`. For a directed `transfer_item`, supply `item_id` or `item_tag`, `direction` (`take` or `put`), `count`, `slot_view_id` and both menu indices as `source_slot` and `destination_slot`. The `block_item_handler` field `source_slot` is for reads only. A verified pair may work even when unrelated unknown slots block automatic transfers.
+- For a named `menu_click` (alias `menu_button`), keep the cursor empty and omit slot and mouse button fields. When `menu.controls.operations` offers `set_page`, copy `menu.controls.control_view_id` and set `control="set_page"` with a one-based target `page`. Check the actual lectern page.
+- Read `observe(scope="menu_list")` for stonecutter recipes or loom patterns. Filter with `query` (name or row ID) or `item_filter` (exact item ID). Continue with the same filters, `limit`, `list_version` and `offset=next_offset`. Restart on `stale`. For `control="select_row"`, copy the latest page's generation, `control_view_id`, `page` and a unique `row_id`. Verify the selection and preview separately from collection.
+- Use `source="remote"` on `menu_list` for read-only inventory from an authorized `RemoteMenuSource`. Remote rows grant no click or transfer. Only `state="ready"` with `total=0` establishes no matches. A `partial` source may omit matches. Treat `unsupported`, `unavailable` and `unreadable` as unknown.
+
+Use the [release setup](#check-the-release-jar-over-local-http). Place these dependencies in the installation's `mods/` directory. Run each command separately from `all`.
+
+| Command | Required extra JARs | Independent checks |
+| --- | --- | --- |
+| `node tools/verify-forge.mjs slots` | `ironfurnaces-1.20.1-4.1.8.jar` | Physical slots, directed moves, exact output, stop, cursor returns, controller handoff and restart |
+| `node tools/verify-forge.mjs controls` | None | Lectern page, filtered rows, actual selection and result preview |
+| `node tools/verify-forge.mjs remote` | `mcjtylib-1.20-8.0.7.jar`, `rftoolsbase-1.20-5.0.6.jar`, `rftoolsstorage-1.20-5.0.3.jar` | Unsupported scanner and a separate read-only fixture with changing stock and permissions |
+| `node tools/verify-forge.mjs wrappers` | All three `remote` JARs plus `pipez-forge-1.20.1-1.2.26.jar`, `rftoolspower-1.20-6.0.2.jar`, `sophisticatedcore-1.20.1-1.3.21.1676.jar`, `sophisticatedstorage-1.20.1-1.4.37.1645.jar` | Forge slot mappings, redirected writes, actual hand, world change and window identity |
 
 ## Check local decisions
 

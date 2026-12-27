@@ -6,9 +6,11 @@ import io.github.zhangshaozaici.geminiovo.action.ActionExecutor.TickOutcome;
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting;
+import io.github.zhangshaozaici.geminiovo.interaction.ExactTransfer;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuSession;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers;
 import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
+import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.EffectsState;
 import io.github.zhangshaozaici.geminiovo.model.ReceiptModels.PlanStepDto;
@@ -136,13 +138,26 @@ final class MenuActionHandler {
         };
     }
 
-    private TickOutcome handleWorkstationFailure(CompanionPlayer companion, CraftingAndSmelting.CraftPrepareResult prepared) {
+    private TickOutcome handleWorkstationFailure(CompanionPlayer companion, CraftingAndSmelting.CraftPrepareResult prepared,
+                                                 long currentTick) {
         if (prepared.status() == CraftingAndSmelting.ResultStatus.NEEDS_ALIGNMENT && prepared.workstationPos() != null) {
             // Resolve an implicit workstation once, then move and aim without repeating the recipe lookup every tick.
             exec.stepState.workstationToAlign = prepared.workstationPos();
             return new TickOutcome(StepExecutionStatus.IN_PROGRESS, prepared.detail());
         }
+        if (prepared.failedOpen() != null) return failedOpen(companion, prepared.failedOpen(), currentTick);
         return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapCraftStatus(prepared.status()), prepared.detail()));
+    }
+
+    private TickOutcome failedOpen(CompanionPlayer companion, MenuTransfers.OpenResult open, long tick) {
+        String op = null;
+        if (open.input() != null) {
+            exec.markWorldWrite(tick);
+            exec.clearOpenContainerTracking();
+            op = exec.recordBlockOp("use_block", "target", WorldInteractions.classifyActionEffect(open.input()),
+                open.detail(), tick, open.input().change());
+        }
+        return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, open.detail(), op));
     }
 
     TickOutcome executeOpenContainer(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {
@@ -167,13 +182,19 @@ final class MenuActionHandler {
         );
         if (approach != null) return approach;
         clearSmeltLayoutCache();
+        if (exec.isStoppedSupplier.getAsBoolean() || companion.isUsingItem()) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Cannot open a menu now"));
+        }
+        if (ActionRegistry.requiresEmptyHand(step) && !companion.getMainHandItem().isEmpty()) {
+            return exec.worldHandler.prepareEmptyHand(level, companion, step, currentTick);
+        }
         MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, pos, exec.evidenceBus);
         if (!openRes.ok()) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, openRes.detail()));
+            return failedOpen(companion, openRes, currentTick);
         }
-        if (!exec.recordOpenContainer(pos, level, companion)) {
-            exec.closeOpenContainer(companion);
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Container menu tracking mismatch"));
+        if (!exec.recordOpenContainer(pos, level, companion)
+            || !exec.isOpenMenuAuthorizedForClick(level, companion, pos, openRes.generation())) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "menu_unreadable after opening"));
         }
         String opId = exec.recordOp("open_container", EffectsState.CONFIRMED, 1, 1, openRes.detail(), currentTick);
         return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, "Opened container at " + pos.key(), opId));
@@ -208,6 +229,10 @@ final class MenuActionHandler {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 "Dimension mismatch for transfer_item (expected=" + step.dimensionId() + ", current=" + curDim + ")"));
         }
+        String view = (String) step.rawExtras().get("slot_view_id");
+        if (view != null && !pos.equals(exec.openContainerPos)) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stale transfer menu origin"));
+        }
         AccessPolicy.ContainerAccess access = exec.accessPolicy.checkContainerAccess(level, pos);
         if (access != AccessPolicy.ContainerAccess.ALLOWED) {
             exec.closeOpenContainer(companion);
@@ -221,6 +246,12 @@ final class MenuActionHandler {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                     "Menu generation mismatch before transfer_item (expected=" + expectedMenuGen + ", current=" + curGenBeforeOpen + ")"));
             }
+        }
+        var transfer = exec.stepState.liveTransfer;
+        if (transfer != null && (companion.containerMenu == companion.inventoryMenu
+            || transfer.generation() != exec.openContainerMenuGen || !pos.equals(exec.openContainerPos))) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                "Menu closed or replaced during transfer. Inspect the menu and cursor."));
         }
         if (companion.containerMenu == companion.inventoryMenu || !pos.equals(exec.openContainerPos)) {
             if ((previous != null && previous.entityMenu())
@@ -242,7 +273,7 @@ final class MenuActionHandler {
             }
             MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, pos, exec.evidenceBus);
             if (!openRes.ok()) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, openRes.detail()));
+                return failedOpen(companion, openRes, currentTick);
             }
             if (!exec.recordOpenContainer(pos, level, companion)) {
                 return exec.denyMenuAccess(companion, "Opened container identity changed");
@@ -260,89 +291,129 @@ final class MenuActionHandler {
                 "Open container menu at " + pos.key() + " was closed or replaced; reacquire baseline before transfer"));
         }
 
-        TickOutcome blocked = checkTransferSlots(companion);
-        if (blocked != null) return blocked;
-        long currentMenuGen = exec.evidenceBus != null ? exec.evidenceBus.getCurrentMenuGeneration() : 0L;
-        boolean confirmAmbiguous = Boolean.TRUE.equals(step.confirmAmbiguous());
-        if (!MenuTransfers.isStructurallySafeStorageMenu(companion.containerMenu, companion)) {
-            if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                    "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")"));
+        String label = ActionExecutor.supplyItem(step);
+        int moved = previous == null ? 0 : previous.moved();
+        int remaining = requestedCount - moved;
+        if (transfer == null) {
+            int from = -1, to = -1;
+            if (view == null) {
+                TickOutcome blocked = checkTransferSlots(companion);
+                if (blocked != null) return blocked;
+            } else {
+                from = (int) step.rawExtras().get("source_slot");
+                to = (int) step.rawExtras().get("destination_slot");
+                String issue = MenuTransfers.directedIssue(companion, from, to, "take".equals(dir));
+                if (issue != null) return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT, issue));
             }
-            if (!(confirmAmbiguous && expectedMenuGen > 0L && expectedMenuGen == currentMenuGen)) {
+            if (!MenuTransfers.isStructurallySafeStorageMenu(companion.containerMenu, companion)
+                && !(Boolean.TRUE.equals(step.confirmAmbiguous()) && expectedMenuGen > 0L)) {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT,
                     "Ambiguous non-storage menu " + companion.containerMenu.getClass().getName()
                         + " blocked transfer_item (confirm_ambiguous=true with matching expected_menu_gen required)"));
             }
-        }
-
-        boolean isTake = "take".equals(dir);
-        String label = ActionExecutor.supplyItem(step);
-        int moved = previous == null ? 0 : previous.moved();
-        int remaining = requestedCount - moved;
-        BooleanSupplier revoked = menuRevoked(level, companion, pos, effectiveExpectedGen);
-        var room = MenuTransfers.transferRoom(companion, isTake, remaining,
-            stack -> ActionExecutor.matchesDropFilter(stack, step.itemId(), step.itemTag()));
-        String shortage = room.available() < remaining ? "source_short" : "capacity_short";
-        if (room.movable() == 0 || (!allowPartial && room.movable() < remaining)) {
-            exec.journal.recordSupply(exec.stepState.activeJobId,
-                new SupplyProgress(step.id(), dir, label, requestedCount, moved, shortage,
-                    previous == null ? "" : previous.concreteItem()));
-            exec.recordOp(dir, EffectsState.NONE, remaining, 0, shortage, currentTick, label);
-            return exec.finishStep(companion, new TickOutcome(allowPartial && moved > 0
-                ? StepExecutionStatus.SUCCEEDED : StepExecutionStatus.INSUFFICIENT_STOCK,
-                "Transferred " + moved + "/" + requestedCount + " " + label + " (" + shortage + ")",
-                previous == null ? null : previous.lastOp()));
-        }
-
-        // Keep a split stack and its cursor return atomic. Yield before touching the next source.
-        String item = room.firstItem();
-        int batch = room.firstCount();
-        BooleanSupplier canContinue = () -> !revoked.getAsBoolean();
-        var click = isTake
-            ? MenuTransfers.executeTake(companion, item, batch, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue)
-            : MenuTransfers.executePut(companion, item, batch, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue);
-        if (click.ambiguousSlot()) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT, click.detail()));
-        }
-        if (click.menuReplaced()) clearStaleExternalMenuTracking(companion, level);
-        if (click.abortedBeforeClick()) {
-            if (exec.accessPolicy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED) {
-                return exec.denyMenuAccess(companion, click.detail());
+            transfer = ExactTransfer.plan(companion, "take".equals(dir), remaining, allowPartial,
+                stack -> ActionExecutor.matchesDropFilter(stack, step.itemId(), step.itemTag()), from, to, effectiveExpectedGen);
+            if (view != null && !exec.menuSession.targets().accepts(companion, transfer.snapshot(), view)) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                    "Stale transfer target or cursor. Observe the menu again."));
             }
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, click.detail()));
+            if (transfer.movable() == 0) {
+                String shortage = transfer.reason();
+                exec.journal.recordSupply(exec.stepState.activeJobId,
+                    new SupplyProgress(step.id(), dir, label, requestedCount, moved, shortage,
+                        previous == null ? "" : previous.concreteItem()));
+                exec.recordOp(dir, EffectsState.NONE, remaining, 0, shortage, currentTick, label);
+                boolean stock = "source_short".equals(shortage) || "capacity_short".equals(shortage);
+                return exec.finishStep(companion, new TickOutcome(allowPartial && moved > 0
+                    ? StepExecutionStatus.SUCCEEDED : stock ? StepExecutionStatus.INSUFFICIENT_STOCK : StepExecutionStatus.FAILED,
+                    "Transferred " + moved + "/" + requestedCount + " " + label + " (" + shortage + ")",
+                    previous == null ? null : previous.lastOp()));
+            }
+            exec.stepState.liveTransfer = transfer;
         }
-        var diff = click.diff();
-        boolean verified = !click.menuReplaced() && diff != null && diff.reconciled() && !diff.hasCarriedGain()
-            && click.netMoved() > 0 && click.netMoved() <= batch;
-        if (!verified) {
-            String op = exec.recordOp(dir, click.clicked() ? EffectsState.UNKNOWN : EffectsState.NONE,
-                batch, 0, click.detail(), currentTick, item);
+        return advanceTransfer(level, companion, step, pos, transfer, dir, label, moved, currentTick);
+    }
+
+    private TickOutcome advanceTransfer(ServerLevel level, CompanionPlayer companion, PlanStepDto step, BlockPosDto pos,
+                                        ExactTransfer transfer, String dir, String label, int moved, long currentTick) {
+        var previous = exec.stepState.transfer;
+        int requestedCount = step.count() != null ? step.count() : 1;
+        int remaining = requestedCount - moved;
+        String curDim = AccessPolicy.dimensionIdOf(level);
+        long effectiveExpectedGen = transfer.generation();
+        BooleanSupplier authorized = () -> companion.isAlive() && !companion.isRemoved()
+            && exec.isOpenMenuAuthorizedForClick(level, companion, pos, effectiveExpectedGen);
+        var before = transfer.snapshot();
+        var click = transfer.next(companion, authorized, exec.isStoppedSupplier);
+        String item = click.item();
+        moved += click.delta();
+        String concrete = previous == null || item.equals(previous.concreteItem()) ? item : "";
+        boolean verifiedInput = click.failure().isEmpty() || click.delta() > 0;
+        if (verifiedInput) exec.menuSession.targets().advance(companion, before, transfer.snapshot());
+        if (click.cursor() > 0 && verifiedInput) {
+            String jobId = exec.stepState.activeJobId;
+            var window = companion.containerMenu;
+            var slots = List.copyOf(window.slots);
+            int held = click.cursor();
+            companion.watchCursorReturn(() -> pos.equals(exec.openContainerPos)
+                && exec.openContainerMenuGen == effectiveExpectedGen && window.slots.equals(slots)
+                && MenuSession.canInspectExternalMenu(window, exec.accessPolicy, companion.serverLevel(),
+                    pos, curDim, effectiveExpectedGen, exec.evidenceBus),
+                () -> exec.journal.onCursorReturned(jobId, step.id(), held));
+        }
+        if (!click.failure().isEmpty()) {
+            if (!authorized.getAsBoolean()) clearStaleExternalMenuTracking(companion, level);
+            String state = SupplyProgress.interruptionState(click.issued(), click.delta(), click.cursor());
+            String op = exec.recordOp(dir, click.issued() ? EffectsState.UNKNOWN : EffectsState.NONE,
+                remaining, click.delta(), click.failure(), currentTick, item);
             exec.journal.recordSupply(exec.stepState.activeJobId,
-                new SupplyProgress(step.id(), dir, label, requestedCount, moved, "unconfirmed"));
+                new SupplyProgress(step.id(), dir, label, requestedCount, moved, state, concrete, click.cursor()));
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                "Unconfirmed transfer. Inspect the menu before continuing (" + click.detail() + ")", op));
+                click.failure() + ". Inspect the menu and cursor before continuing.", op));
         }
 
-        int delta = click.netMoved();
-        moved += delta;
-        boolean done = moved >= requestedCount;
-        boolean partial = !done && room.movable() == delta;
-        String op = exec.recordOp(dir, EffectsState.CONFIRMED, partial ? remaining : delta, delta, click.detail(), currentTick, item);
-        String state = click.abortedMidTransfer() ? "interrupted" : done ? "satisfied" : partial ? shortage : "moving";
-        String concrete = previous == null || item.equals(previous.concreteItem()) ? item : "";
+        boolean partial = click.finished() && moved < requestedCount;
+        String state = !click.finished() ? SupplyProgress.MOVING : partial ? transfer.reason() : "satisfied";
+        String detail = "Transferred " + moved + "/" + requestedCount + " " + label + " (" + dir + ", " + state
+            + ", clicks=" + click.clicks() + ", cursor=" + click.cursor() + ")";
+        String op = exec.recordOp(dir, EffectsState.CONFIRMED, partial ? remaining : click.delta(), click.delta(),
+            detail, currentTick, item);
         exec.journal.recordSupply(exec.stepState.activeJobId,
-            new SupplyProgress(step.id(), dir, label, requestedCount, moved, state, concrete));
-        String detail = "Transferred " + moved + "/" + requestedCount + " " + label + " (" + dir + ", " + state + ")";
-        if (click.abortedMidTransfer()) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, detail, op));
-        }
-        if (done || partial) {
+            new SupplyProgress(step.id(), dir, label, requestedCount, moved, state, concrete, click.cursor()));
+        if (click.finished()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, detail, op));
         }
-        exec.stepState.transfer = new ActionExecutor.TransferProgress(pos, curDim, exec.openContainerIsEntity,
-            moved, op, concrete);
+        if ("smelt_collect".equals(dir)) {
+            exec.stepState.smeltCollectedTotal = moved;
+            exec.stepState.smeltBaselineOutputCount -= click.delta();
+        } else {
+            exec.stepState.transfer = new ActionExecutor.TransferProgress(pos, curDim, exec.openContainerIsEntity,
+                moved, op, concrete);
+        }
         return new TickOutcome(StepExecutionStatus.IN_PROGRESS, detail, op);
+    }
+
+    TickOutcome executeMenuButton(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {
+        var menu = companion.containerMenu;
+        var pos = exec.openContainerPos;
+        long generation = step.expectedMenuGen() == null ? 0 : step.expectedMenuGen();
+        if (menu == null || menu == companion.inventoryMenu || pos == null || generation <= 0
+            || generation != exec.openContainerMenuGen)
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Menu closed or stale generation"));
+        // A stop prevents a new input but must not suppress evidence for an input already issued.
+        BooleanSupplier authorized = () -> companion.containerMenu == menu && companion.isAlive() && !companion.isRemoved()
+            && exec.isOpenMenuAuthorizedForClick(level, companion, pos, generation) && menu.stillValid(companion);
+        if (!authorized.getAsBoolean()) {
+            if (exec.accessPolicy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED)
+                return exec.denyMenuAccess(companion, "Menu control access denied");
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Menu replaced or unavailable"));
+        }
+        var result = exec.menuSession.controls().press(companion, exec.menuSession.currentSnapshot(), step,
+            authorized, exec.isStoppedSupplier);
+        String op = result.issued() ? exec.recordOp("menu_button", result.effects(), 1, result.succeeded() ? 1 : 0,
+            result.detail(), currentTick) : "";
+        return exec.finishStep(companion, new TickOutcome(
+            result.succeeded() ? StepExecutionStatus.SUCCEEDED : StepExecutionStatus.FAILED, result.detail(), op));
     }
 
     TickOutcome executeMenuClick(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {
@@ -423,6 +494,8 @@ final class MenuActionHandler {
                 "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")"));
         }
         long effectiveExpectedGen = expectedMenuGen > 0L ? expectedMenuGen : exec.openContainerMenuGen;
+        if (step.targetPos() != null && !step.targetPos().equals(exec.openContainerPos))
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Menu origin changed before click"));
         if (!exec.isOpenMenuAuthorizedForClick(level, companion, exec.openContainerPos, effectiveExpectedGen)) {
             if (exec.openContainerPos != null
                 && exec.accessPolicy.checkContainerAccess(level, exec.openContainerPos) == AccessPolicy.ContainerAccess.ALLOWED) {
@@ -443,10 +516,15 @@ final class MenuActionHandler {
         if (!gate.allowed()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, gate.detail()));
         }
-        BooleanSupplier revoked = menuRevoked(level, companion, exec.openContainerPos, effectiveExpectedGen);
-        BooleanSupplier canContinue = () -> !revoked.getAsBoolean();
+        var window = companion.containerMenu;
+        var origin = exec.openContainerPos;
+        BooleanSupplier authorized = () -> companion.isAlive() && !companion.isRemoved()
+            && companion.containerMenu == window && window.stillValid(companion)
+            && exec.isOpenMenuAuthorizedForClick(level, companion, origin, effectiveExpectedGen);
         MenuTransfers.ClickExecutionResult clickRes = MenuTransfers.executeMenuClick(
-            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue
+            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous,
+            authorized, exec.isStoppedSupplier,
+            exec.menuSession.targets(), (String) step.rawExtras().get("slot_view_id")
         );
         if (clickRes.ambiguousSlot()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT, clickRes.detail()));
@@ -476,6 +554,10 @@ final class MenuActionHandler {
             case ALREADY_SATISFIED -> {
                 String opId = exec.recordOp("menu_click", EffectsState.NONE, 1, 0, clickRes.detail(), currentTick);
                 yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, clickRes.detail(), opId));
+            }
+            case UNCONFIRMED -> {
+                String opId = exec.recordOp("menu_click", EffectsState.UNKNOWN, 1, 0, clickRes.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, clickRes.detail(), opId));
             }
             case MENU_REPLACED -> {
                 if (external) {
@@ -563,7 +645,7 @@ final class MenuActionHandler {
                 return exec.denyMenuAccess(companion, "Workstation identity changed");
             }
         }
-        if (!prepared.ready()) return handleWorkstationFailure(companion, prepared);
+        if (!prepared.ready()) return handleWorkstationFailure(companion, prepared, currentTick);
         companion.releaseAutonomousMovement();
         long expectedGen = (step.expectedMenuGen() != null && step.expectedMenuGen() > 0L)
             ? step.expectedMenuGen() : prepared.menuGeneration();
@@ -624,7 +706,6 @@ final class MenuActionHandler {
         }
         StepExecutionState st = exec.stepState;
         int requestedCount = step.count() != null ? step.count() : 1;
-        boolean allowPartial = PlanEngine.shouldAllowPartial(step);
 
         if ("load".equals(st.smeltPhase)) {
             if (exec.isStoppedSupplier.getAsBoolean()) {
@@ -649,7 +730,7 @@ final class MenuActionHandler {
                 }
                 st.activeSmeltPos = prepared.workstationPos();
             }
-            if (!prepared.ready()) return handleWorkstationFailure(companion, prepared);
+            if (!prepared.ready()) return handleWorkstationFailure(companion, prepared, currentTick);
             companion.releaseAutonomousMovement();
             long expectedGen = (step.expectedMenuGen() != null && step.expectedMenuGen() > 0L)
                 ? step.expectedMenuGen() : prepared.menuGeneration();
@@ -659,6 +740,8 @@ final class MenuActionHandler {
             TickOutcome blocked = checkTransferSlots(companion);
             if (blocked != null) return blocked;
             st.expectedSmeltOutputItemId = prepared.lookup().outputItemId();
+            st.smeltOutputVariant = MenuTransfers.ItemVariantKey.of(PacketEvidenceBus.captureItemStack(-1,
+                prepared.recipe().getResultItem(level.registryAccess())));
             int cookTime = Math.max(20, prepared.lookup().cookingTime() > 0 ? prepared.lookup().cookingTime() : 200);
             int batches = Math.max(1, requestedCount);
             CraftingAndSmelting.SmeltingLayout smeltLayout = resolveSmeltLayoutForCurrentWindow(
@@ -667,26 +750,19 @@ final class MenuActionHandler {
             CraftingAndSmelting.FurnaceStatusSnapshot preSnap = CraftingAndSmelting.inspectFurnace(
                 companion, smeltLayout
             );
-            int existingOut = (preSnap != null && ActionExecutor.outputMatchesExpected(preSnap.resultItemId(), st.expectedSmeltOutputItemId))
-                ? preSnap.resultCount() : 0;
-            int inputTargetCount = Math.max(0, batches - st.smeltCollectedTotal - existingOut);
             st.activeSmeltRequestedCount = batches;
+            if (preSnap == null || smeltLayout == null) return cannotCollect(companion, "missing_output_slot", currentTick);
+            if (preSnap.resultCount() > 0 && !matchesRecipeOutput(companion.containerMenu.slots.get(smeltLayout.outputSlot()).getItem())) {
+                return cannotCollect(companion, "output_mismatch", currentTick);
+            }
+            int existingOut = preSnap.resultCount();
+            int inputTargetCount = Math.max(0, batches - st.smeltCollectedTotal - existingOut);
             st.smeltMaxWaitTicks = step.maxWaitTicks() != null
                 ? Math.max(20, step.maxWaitTicks())
                 : Math.min(12000L, (long) batches * cookTime + 120L);
 
             if (existingOut > 0 && inputTargetCount == 0) {
-                st.smeltPhase = "cooking";
-                st.smeltBaselineOutputCount = existingOut;
-                st.smeltWaitStartTick = currentTick;
-                st.actionIssued = true;
-                if (smeltLayout != null && preSnap != null) {
-                    return issueSmeltCollect(
-                        level, companion, step, smeltLayout, preSnap, requestedCount, allowPartial,
-                        prepared.menuGeneration(), currentTick
-                    );
-                }
-                return new TickOutcome(StepExecutionStatus.WAITING_FURNACE, "Furnace output already ready; collecting");
+                return issueSmeltCollect(level, companion, step, smeltLayout, prepared.menuGeneration(), currentTick);
             }
 
             CraftingAndSmelting.MenuDeltaExecutionResult load = CraftingAndSmelting.executeSmeltLoadClicks(
@@ -705,6 +781,9 @@ final class MenuActionHandler {
                 String opId = exec.recordOp("smelt_load", changed ? EffectsState.UNKNOWN : EffectsState.NONE,
                     inputTargetCount, 0, load.detail(), currentTick);
                 return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapCraftStatus(load.status()), load.detail(), opId));
+            }
+            if (!changed && existingOut > 0 && load.status() == CraftingAndSmelting.ResultStatus.INSUFFICIENT_STOCK) {
+                return issueSmeltCollect(level, companion, step, smeltLayout, prepared.menuGeneration(), currentTick);
             }
             if (load.status() != CraftingAndSmelting.ResultStatus.ISSUED && load.status() != CraftingAndSmelting.ResultStatus.NO_OP
                 && !changed) {
@@ -749,8 +828,7 @@ final class MenuActionHandler {
             clearSmeltLayoutCache();
             MenuTransfers.OpenResult openRes = MenuTransfers.openContainer(level, companion, st.activeSmeltPos, exec.evidenceBus);
             if (!openRes.ok()) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                    "Failed to reopen furnace at " + st.activeSmeltPos.key() + " after preemption: " + openRes.detail()));
+                return failedOpen(companion, openRes, currentTick);
             }
             if (!exec.recordOpenContainer(st.activeSmeltPos, level, companion)) {
                 exec.closeOpenContainer(companion);
@@ -769,11 +847,8 @@ final class MenuActionHandler {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                     "Reopened block at " + st.activeSmeltPos.key() + " is no longer a valid smelting menu"));
             }
-            if (reopenedSnap.resultCount() > 0
-                && !ActionExecutor.outputMatchesExpected(reopenedSnap.resultItemId(), st.expectedSmeltOutputItemId)) {
-                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                    "Furnace output changed while preempted (found " + reopenedSnap.resultItemId()
-                        + ", expected " + st.expectedSmeltOutputItemId + ", collected=" + st.smeltCollectedTotal + ")"));
+            if (reopenedSnap.resultCount() > 0 && !matchesRecipeOutput(companion.containerMenu.slots.get(reopenedLayout.outputSlot()).getItem())) {
+                return cannotCollect(companion, "output_mismatch", currentTick);
             }
             if (reopenedSnap.inputCount() == 0 && reopenedSnap.resultCount() < st.smeltBaselineOutputCount) {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
@@ -819,6 +894,10 @@ final class MenuActionHandler {
             }
             return exec.denyMenuAccess(companion, "Furnace is no longer authorized");
         }
+        if (st.liveTransfer != null) {
+            return advanceTransfer(level, companion, step, st.activeSmeltPos, st.liveTransfer, "smelt_collect",
+                st.expectedSmeltOutputItemId, st.smeltCollectedTotal, currentTick);
+        }
         TickOutcome blocked = checkTransferSlots(companion);
         if (blocked != null) return blocked;
         CraftingAndSmelting.SmeltingLayout layout = resolveSmeltLayoutForCurrentWindow(companion, currentMenuGen, null);
@@ -827,10 +906,8 @@ final class MenuActionHandler {
             clearSmeltLayoutCache();
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Furnace menu closed while smelting"));
         }
-        if (status.resultCount() > 0 && !ActionExecutor.outputMatchesExpected(status.resultItemId(), st.expectedSmeltOutputItemId)) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
-                "Furnace output slot holds unrelated item " + status.resultItemId()
-                    + " (expected " + st.expectedSmeltOutputItemId + ")"));
+        if (status.resultCount() > 0 && !matchesRecipeOutput(companion.containerMenu.slots.get(layout.outputSlot()).getItem())) {
+            return cannotCollect(companion, "output_mismatch", currentTick);
         }
         long waited = currentTick - st.smeltWaitStartTick;
         int remaining = Math.max(0, st.activeSmeltRequestedCount - st.smeltCollectedTotal);
@@ -838,7 +915,7 @@ final class MenuActionHandler {
             || (status.resultCount() > 0 && status.inputCount() == 0 && !status.isLit())
             || (status.resultCount() > 0 && waited >= st.smeltMaxWaitTicks);
         if (readyToCollect) {
-            return issueSmeltCollect(level, companion, step, layout, status, requestedCount, allowPartial, currentMenuGen, currentTick);
+            return issueSmeltCollect(level, companion, step, layout, currentMenuGen, currentTick);
         }
         // An empty fuel slot can mean the machine has just consumed the fuel. Only refill on known burnout.
         if (status.progressKnown() && layout.fuelSlot() >= 0 && status.inputCount() > 0
@@ -849,7 +926,7 @@ final class MenuActionHandler {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Furnace needs fuel refill");
             }
             if (status.resultCount() > 0) {
-                return issueSmeltCollect(level, companion, step, layout, status, requestedCount, allowPartial, currentMenuGen, currentTick);
+                return issueSmeltCollect(level, companion, step, layout, currentMenuGen, currentTick);
             }
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
                 "Furnace ran out of fuel before producing output"));
@@ -865,66 +942,40 @@ final class MenuActionHandler {
         return new TickOutcome(StepExecutionStatus.WAITING_FURNACE, progressDetail);
     }
 
-    private TickOutcome issueSmeltCollect(
-        ServerLevel level,
-        CompanionPlayer companion,
-        PlanStepDto step,
-        CraftingAndSmelting.SmeltingLayout layout,
-        CraftingAndSmelting.FurnaceStatusSnapshot status,
-        int requestedCount,
-        boolean allowPartial,
-        long currentMenuGen,
-        long currentTick
-    ) {
+    private boolean matchesRecipeOutput(ItemStack stack) {
+        var st = exec.stepState;
+        return st.smeltOutputVariant != null && !st.smeltOutputVariant.isAir()
+            && st.smeltOutputVariant.equals(MenuTransfers.ItemVariantKey.of(PacketEvidenceBus.captureItemStack(-1, stack)));
+    }
+
+    private TickOutcome cannotCollect(CompanionPlayer companion, String reason, long tick) {
+        var st = exec.stepState;
+        String item = st.expectedSmeltOutputItemId;
+        int remaining = st.activeSmeltRequestedCount - st.smeltCollectedTotal;
+        exec.journal.recordSupply(st.activeJobId, new SupplyProgress(st.activeStep.id(), "smelt_collect", item,
+            st.activeSmeltRequestedCount, st.smeltCollectedTotal, reason, item));
+        String op = exec.recordOp("smelt_collect", EffectsState.NONE, remaining, 0, reason, tick, item);
+        boolean stock = "source_short".equals(reason) || "capacity_short".equals(reason);
+        return exec.finishStep(companion, new TickOutcome(stock ? StepExecutionStatus.INSUFFICIENT_STOCK
+            : StepExecutionStatus.FAILED, "Cannot collect furnace output: " + reason, op));
+    }
+
+    private TickOutcome issueSmeltCollect(ServerLevel level, CompanionPlayer companion, PlanStepDto step,
+                                           CraftingAndSmelting.SmeltingLayout layout, long generation, long tick) {
         StepExecutionState st = exec.stepState;
-        int remainingNeeded = Math.max(0, st.activeSmeltRequestedCount - st.smeltCollectedTotal);
-        if (remainingNeeded <= 0) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED,
-                "Collected " + st.smeltCollectedTotal + " smelted item(s)"));
-        }
-        AbstractContainerMenu menu = companion.containerMenu;
-        ItemStack resultStack = menu.slots.get(layout.outputSlot()).getItem();
-        if (resultStack.isEmpty()) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK, "Furnace output slot is empty"));
-        }
-        int freeCap = MenuTransfers.computeFreeCapacityByRole(menu, companion, true, resultStack);
-        if (freeCap <= 0) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
-                "Companion inventory has 0 free capacity for " + status.resultItemId()));
-        }
-        long expectedCollectGen = (!st.smeltReopenedAfterPreemption && step.expectedMenuGen() != null)
-            ? step.expectedMenuGen() : 0L;
-        CraftingAndSmelting.MenuDeltaExecutionResult collect = CraftingAndSmelting.executeSmeltCollectClick(
-            level, companion, exec.accessPolicy, st.activeSmeltPos,
-            expectedCollectGen,
-            currentMenuGen, st.expectedSmeltOutputItemId, remainingNeeded,
-            menuRevoked(level, companion, st.activeSmeltPos, currentMenuGen)
-        );
-        if (collect.status() == CraftingAndSmelting.ResultStatus.NO_OP) {
-            String opId = exec.recordOp("smelt_collect", EffectsState.NONE, requestedCount, 0, collect.detail(), currentTick);
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK, collect.detail(), opId));
-        }
-        if (collect.status() != CraftingAndSmelting.ResultStatus.ISSUED) {
-            boolean mutated = !collect.changedSlots().isEmpty() || collect.carriedChanged();
-            if (collect.status() == CraftingAndSmelting.ResultStatus.FAILED
-                && (companion.containerMenu == companion.inventoryMenu
-                    || !exec.isOpenMenuAuthorizedForClick(level, companion, st.activeSmeltPos, currentMenuGen))) {
-                clearStaleExternalMenuTracking(companion, level);
-            }
-            String opId = exec.recordOp("smelt_collect", mutated ? EffectsState.UNKNOWN : EffectsState.NONE,
-                requestedCount, 0, collect.detail(), currentTick);
-            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapCraftStatus(collect.status()), collect.detail(), opId));
-        }
-        int collected = Math.max(0, Math.min(remainingNeeded, collect.expectedOutputCount()));
-        st.smeltCollectedTotal += collected;
-        String opId = exec.recordOp("smelt_collect", collected > 0 ? EffectsState.CONFIRMED : EffectsState.NONE,
-            requestedCount, collected, collect.detail(), currentTick);
-        if (st.smeltCollectedTotal <= 0 || (!allowPartial && st.smeltCollectedTotal < requestedCount)) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
-                "Smelted only " + st.smeltCollectedTotal + "/" + requestedCount, opId));
-        }
-        return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED,
-            "Collected " + st.smeltCollectedTotal + " smelted item(s)", opId));
+        int remaining = st.activeSmeltRequestedCount - st.smeltCollectedTotal;
+        String item = st.expectedSmeltOutputItemId;
+        // Only the identified output is a source. Never shift-click a workstation or put a surplus in its inputs.
+        var transfer = ExactTransfer.plan(companion, true, remaining, PlanEngine.shouldAllowPartial(step),
+            this::matchesRecipeOutput, layout.outputSlot(), -1, generation);
+        if (transfer.movable() == 0) return cannotCollect(companion, transfer.reason(), tick);
+        st.liveTransfer = transfer;
+        st.smeltPhase = "cooking";
+        st.actionIssued = true;
+        st.smeltWaitStartTick = tick;
+        st.smeltBaselineOutputCount = companion.containerMenu.slots.get(layout.outputSlot()).getItem().getCount();
+        return advanceTransfer(level, companion, step, st.activeSmeltPos, transfer, "smelt_collect", item,
+            st.smeltCollectedTotal, tick);
     }
 
     TickOutcome executeDropItem(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {

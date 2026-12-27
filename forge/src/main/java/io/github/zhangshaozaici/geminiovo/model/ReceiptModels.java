@@ -313,11 +313,44 @@ public final class ReceiptModels {
         }
     }
 
-    /** Last supply decision. Pickup targets measure live main inventory, transfers measure verified moves. */
+    /** Last supply decision. A negative cursor count means unknown or inapplicable.
+     * Returning the cursor on close never increases the original transfer quantity. */
     public record SupplyProgress(String stepId, String kind, String item, int target, int confirmed,
-                                 String state, String concreteItem) {
+                                 String state, String concreteItem, int cursorCount, int returnedToInventory) {
+        public SupplyProgress(String stepId, String kind, String item, int target, int confirmed,
+                              String state, String concreteItem, int cursorCount) {
+            this(stepId, kind, item, target, confirmed, state, concreteItem, cursorCount, 0);
+        }
+
+        public SupplyProgress(String stepId, String kind, String item, int target, int confirmed,
+                              String state, String concreteItem) {
+            this(stepId, kind, item, target, confirmed, state, concreteItem, -1, 0);
+        }
+
         public SupplyProgress(String stepId, String kind, String item, int target, int confirmed, String state) {
             this(stepId, kind, item, target, confirmed, state, "");
+        }
+
+        public static final String MOVING = "moving";
+        private static final String INTERRUPTED = "interrupted";
+        private static final String CURSOR_PENDING = "cursor_pending";
+
+        public static String interruptionState(boolean issued, int delta, int cursor) {
+            if (cursor > 0 && (!issued || delta > 0)) return CURSOR_PENDING;
+            return issued ? "unconfirmed" : INTERRUPTED;
+        }
+
+        public boolean needsMenuInspection() {
+            return CURSOR_PENDING.equals(state) || INTERRUPTED.equals(state);
+        }
+
+        public SupplyProgress interrupted() {
+            return new SupplyProgress(stepId, kind, item, target, confirmed,
+                interruptionState(false, 0, cursorCount), concreteItem, cursorCount, returnedToInventory);
+        }
+
+        public SupplyProgress cursorReturned(int count) {
+            return new SupplyProgress(stepId, kind, item, target, confirmed, INTERRUPTED, concreteItem, 0, count);
         }
 
         public int remaining() { return Math.max(0, target - confirmed); }

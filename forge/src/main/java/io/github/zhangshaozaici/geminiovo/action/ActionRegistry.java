@@ -23,13 +23,18 @@ import java.util.function.UnaryOperator;
 public final class ActionRegistry {
 
     public static final int MAX_NESTING_DEPTH = 6;
-    public static final String DEFINITION_VERSION = "1.4.0";
+    public static final String DEFINITION_VERSION = "1.5.0";
     public static final List<String> BLOCK_BUTTONS = List.of("right", "left");
 
     /** Input shorthand only. Both spellings are normalized before validation and request deduplication. */
     public static String canonicalInputType(String type) {
+        if ("menu_button".equals(type)) return "menu_click";
         return "left_click_block".equals(type) ? "use_block" : type;
     }
+
+    private static final String MENU_CONTROLS = "For a named control (alias menu_button), copy control_view_id "
+        + "and expected_menu_gen (menu_generation). set_page uses menu.controls with a 1-based target page. "
+        + "select_row uses observe(scope=menu_list) with its page and row_id to select a preview only. Omit slot fields.";
 
     private record ActionMetadata(
         List<String> requiredParams,
@@ -170,7 +175,8 @@ public final class ActionRegistry {
             "open_container", "container", true, false, false, false, false, false,
             ActionRegistry::validateRequirePos,
             UnaryOperator.identity(),
-            "Open an allowed container menu at target coordinates."
+            "Right-click once to open an allowed menu. A handled click does not prove opening. "
+                + "Only empty_hand=true frees the main hand first, preserving the held item."
         ));
         register(m, new ActionSpec(
             "close_container", "container", true, false, false, false, false, false,
@@ -191,6 +197,7 @@ public final class ActionRegistry {
                 s.clickType()
             ),
             "Take or put count items. Set allow_partial=false to preflight all stock and destination space. "
+                + "For a directed move use source_slot and destination_slot from menu.slots[].index, slot_view_id and expected_menu_gen. "
                 + "Check supply.confirmed and supply.remaining before continuing. Unconfirmed clicks must not be retried."
         ));
         register(m, new ActionSpec(
@@ -234,13 +241,14 @@ public final class ActionRegistry {
         register(m, new ActionSpec(
             "menu_click", "container", true, true, false, true, false, false,
             ActionRegistry::validateMenuClick,
-            s -> withMenuClickDefaults(
+            s -> s.rawExtras().containsKey("control") ? s : withMenuClickDefaults(
                 s,
                 s.clickType() == null ? "PICKUP" : s.clickType().trim().toUpperCase(Locale.ROOT),
                 s.menuOrigin() == null ? null : s.menuOrigin().trim().toLowerCase(Locale.ROOT),
                 s.selfViewId() == null ? null : s.selfViewId().trim()
             ),
-            "Issue a guarded external container click (menu_generation + sync BEFORE/AFTER verification) or safe self-inventory SWAP (menu_origin='self', self_view_id, slot_index 9..35, button 0..8)."
+            "Issue an external slot click with expected_menu_gen and slot_view_id from observe(menu), or safe self-inventory SWAP "
+                + "(menu_origin='self', self_view_id, slot_index 9..35, button 0..8). " + MENU_CONTROLS
         ));
         register(m, new ActionSpec(
             "break_block", "world", false, false, true, true, true, false,
@@ -369,12 +377,13 @@ public final class ActionRegistry {
         md.put("follow", new ActionMetadata(List.of(),
             List.of("allow_clear", "allow_place", "max_wait_ticks", "ticks", "sprint"), Map.of("range", 2.5), List.of(),
             Map.of("id", "f1", "type", "follow", "range", 2.5)));
-        md.put("open_container", new ActionMetadata(List.of("pos"), List.of("auto_approach", "allow_clear", "allow_place", "from_step_ref"),
+        md.put("open_container", new ActionMetadata(List.of("pos"), List.of("auto_approach", "allow_clear", "allow_place", "from_step_ref", "empty_hand"),
             Map.of("auto_approach", true), List.of(), Map.of("id", "o1", "type", "open_container", "pos", pos)));
         md.put("close_container", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "c1", "type", "close_container")));
         md.put("transfer_item", new ActionMetadata(List.of("item_id|item_tag"),
-            List.of("pos", "direction", "count", "allow_partial", "shortage_policy", "expected_menu_gen", "confirm_ambiguous", "from_step_ref"),
+            List.of("pos", "direction", "count", "allow_partial", "shortage_policy", "expected_menu_gen", "confirm_ambiguous", "from_step_ref",
+                "source_slot", "destination_slot", "slot_view_id"),
             Map.of("direction", "take", "count", 1, "allow_partial", true), List.of(),
             Map.of("id", "t1", "type", "transfer_item", "direction", "take", "item_id", "minecraft:oak_log", "count", 4)));
         md.put("drop_item", new ActionMetadata(List.of("item_id|item_tag"),
@@ -401,10 +410,14 @@ public final class ActionRegistry {
             List.of("condition", "max_iterations", "pos", "radius", "block_ids", "entity_type", "entity_uuid", "item_id", "item_tag", "dimension_id"),
             Map.of("max_iterations", 1), List.of(),
             Map.of("id", "lp1", "type", "loop", "max_iterations", 2, "body_steps", waitBody)));
-        md.put("menu_click", new ActionMetadata(List.of("slot_index"),
-            List.of("menu_origin", "self_view_id", "button", "click_type", "expected_menu_gen", "confirm_ambiguous"),
-            Map.of("click_type", "PICKUP"), List.of(),
+        md.put("menu_click", new ActionMetadata(List.of("slot_index|control"),
+            List.of("menu_origin", "self_view_id", "button", "click_type", "expected_menu_gen", "confirm_ambiguous",
+                "slot_view_id", "control_view_id", "page", "row_id"),
+            Map.of("click_type", "PICKUP"), List.of(List.of("slot_index", "control"), List.of("button", "control")),
             Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
+        md.put("menu_button", new ActionMetadata(List.of("control", "expected_menu_gen", "control_view_id", "page"),
+            List.of("row_id"), Map.of(), List.of(), Map.of("id", "mb1", "type", "menu_button", "control", "set_page",
+                "expected_menu_gen", 1, "control_view_id", "<observed>", "page", 2)));
         md.put("break_block", new ActionMetadata(List.of("pos"),
             List.of("face", "aim", "ensure", "item_id", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_clear", "allow_place"),
             Map.of("auto_approach", true, "auto_equip", false, "skip_if_air", false, "on_fail", "fail"),
@@ -503,6 +516,7 @@ public final class ActionRegistry {
         String normalized = (query == null || query.isBlank()) ? null : query.trim().toLowerCase(Locale.ROOT);
         String canonical = canonicalInputType(normalized);
         boolean alias = !Objects.equals(canonical, normalized);
+        boolean menuAlias = "menu_button".equals(normalized);
         List<ActionSpec> selected = new ArrayList<>();
         if (normalized == null) {
             selected.addAll(REGISTRY.values());
@@ -520,7 +534,7 @@ public final class ActionRegistry {
         }
         List<Map<String, Object>> entries = new ArrayList<>(selected.size());
         for (ActionSpec spec : selected) {
-            ActionMetadata meta = METADATA.get(spec.type());
+            ActionMetadata meta = METADATA.get(menuAlias ? normalized : spec.type());
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("type", alias ? normalized : spec.type());
             if (alias) item.put("alias_for", canonical);
@@ -533,7 +547,7 @@ public final class ActionRegistry {
             item.put("required_params", meta.requiredParams());
             var defaults = new LinkedHashMap<>(meta.defaults());
             var optional = meta.optionalParams();
-            if (alias) {
+            if (alias && !menuAlias) {
                 var rightOnly = Set.of("use_ticks", "end_mode", "auto_equip");
                 optional = optional.stream().filter(k -> !rightOnly.contains(k)).toList();
                 defaults.keySet().removeAll(rightOnly);
@@ -551,11 +565,11 @@ public final class ActionRegistry {
                 entries.add(item);
                 continue;
             }
-            item.put("description", alias ? "Alias for use_block button=left. Tap once with the main hand. "
+            item.put("description", menuAlias ? MENU_CONTROLS : alias ? "Alias for use_block button=left. Tap once with the main hand. "
                 + "Instant mining requires break_budget." : spec.toolDescription());
             item.put("mutual_exclusions", meta.mutualExclusions());
             item.put("mutates_container", spec.mutatesContainer());
-            item.put("mutates_inventory", spec.mutatesInventory());
+            item.put("mutates_inventory", !menuAlias && spec.mutatesInventory());
             item.put("mutates_world", spec.mutatesWorld());
             item.put("mutates_entity", spec.mutatesEntity());
             item.put("unsafe_to_preempt", spec.unsafeToPreempt());
@@ -631,6 +645,15 @@ public final class ActionRegistry {
     }
 
     private static String validateTransferItem(PlanStepDto s) {
+        var fields = s.rawExtras();
+        if (fields.containsKey("source_slot") || fields.containsKey("destination_slot") || fields.containsKey("slot_view_id")) {
+            if (!(fields.get("source_slot") instanceof Integer from) || from < 0
+                || !(fields.get("destination_slot") instanceof Integer to) || to < 0 || to.equals(from))
+                return "Directed transfer_item requires two distinct non-negative source_slot and destination_slot indices";
+            if (!(fields.get("slot_view_id") instanceof String view) || view.isBlank()
+                || s.expectedMenuGen() == null || s.expectedMenuGen() < 1)
+                return "Directed transfer_item requires observed slot_view_id and expected_menu_gen";
+        }
         if (s.direction() != null && !VALID_TRANSFER_DIRS.contains(s.direction().trim().toLowerCase(Locale.ROOT))) {
             return "Invalid transfer_item direction '" + s.direction() + "'; expected 'take' or 'put'";
         }
@@ -668,7 +691,26 @@ public final class ActionRegistry {
         return validateLocalCondition(s);
     }
 
+    private static String validateMenuButton(PlanStepDto s) {
+        if (!(s.rawExtras().get("page") instanceof Integer page) || page < 1)
+            return "menu_button requires a positive page";
+        if ("select_row".equals(s.rawExtras().get("control"))) {
+            if (!(s.rawExtras().get("row_id") instanceof String row) || row.isBlank())
+                return "select_row requires an observed row_id";
+        } else if (!"set_page".equals(s.rawExtras().get("control")) || s.rawExtras().containsKey("row_id"))
+            return "Expected set_page or select_row with row_id";
+        if (s.expectedMenuGen() == null || s.expectedMenuGen() < 1
+            || !(s.rawExtras().get("control_view_id") instanceof String id) || id.isBlank())
+            return "menu_button requires observed expected_menu_gen and control_view_id";
+        return null;
+    }
+
     private static String validateMenuClick(PlanStepDto s) {
+        if (s.rawExtras().containsKey("control")) {
+            if (s.slotIndex() != null || s.button() != null || s.clickType() != null || s.menuOrigin() != null
+                || s.selfViewId() != null || s.targetPos() != null) return "Named controls cannot include slot fields";
+            return validateMenuButton(s);
+        }
         if (s.slotIndex() == null || s.slotIndex() < 0) {
             return "menu_click step '" + s.id() + "' requires non-negative slot_index";
         }
@@ -692,6 +734,10 @@ public final class ActionRegistry {
         if (s.selfViewId() != null && s.selfViewId().isBlank()) {
             return "menu_click step '" + s.id() + "' self_view_id must not be blank";
         }
+        if (s.rawExtras().containsKey("slot_view_id") && ("self".equals(normOrigin)
+            || !(s.rawExtras().get("slot_view_id") instanceof String view) || view.isBlank()
+            || s.expectedMenuGen() == null || s.expectedMenuGen() < 1))
+            return "slot_view_id requires an observed external menu and its expected_menu_gen";
         if ("self".equals(normOrigin)) {
             if (s.selfViewId() == null || s.selfViewId().isBlank()) {
                 return "menu_click step '" + s.id() + "' with menu_origin='self' requires self_view_id";
@@ -739,10 +785,6 @@ public final class ActionRegistry {
         }
         if (s.hand() != null && !VALID_HANDS.contains(s.hand().trim().toLowerCase(Locale.ROOT))) {
             return "Invalid " + s.type() + " hand '" + s.hand() + "'";
-        }
-        if (requiresEmptyHand(s) && ((s.hand() != null && !"main_hand".equalsIgnoreCase(s.hand().trim()))
-            || s.itemId() != null || s.itemTag() != null)) {
-            return s.type() + " empty_hand=true requires main_hand without item_id or item_tag";
         }
         if (s.itemTag() != null || (s.itemId() != null && !isExactResourceId(s.itemId()))) {
             return s.type() + " requires an exact held item_id or empty_hand=true";
@@ -1067,8 +1109,12 @@ public final class ActionRegistry {
             return "require_space needs a boolean on place_block with face=up";
         }
         if (s.rawExtras().containsKey("empty_hand")
-            && (!"use_block".equals(type) || !(s.rawExtras().get("empty_hand") instanceof Boolean))) {
-            return "empty_hand must be a boolean on use_block step '" + s.id() + "'";
+            && (!("use_block".equals(type) || "open_container".equals(type)) || !(s.rawExtras().get("empty_hand") instanceof Boolean))) {
+            return "empty_hand must be a boolean on use_block or open_container step '" + s.id() + "'";
+        }
+        if (requiresEmptyHand(s) && ((s.hand() != null && !"main_hand".equalsIgnoreCase(s.hand().trim()))
+            || s.itemId() != null || s.itemTag() != null)) {
+            return s.type() + " empty_hand=true requires main_hand without item_id or item_tag";
         }
         if (s.rawExtras().containsKey("sneak")) {
             Object rawSneak = s.rawExtras().get("sneak");

@@ -843,6 +843,7 @@ public final class ActionControl {
         this.eventPublisher = eventPublisher;
         this.dedupIndex = new RequestDedupIndex(maxDedupEntries);
         this.journal.setDeliveryListener(this::onDeliveryChanged);
+        this.journal.setCursorReturnListener(this::onCursorReturned);
         this.executor.setBudgetSupplier(this::remainingBreakBudgetForActive, this::remainingPlaceBudgetForActive);
         this.executor.setPendingSteps(this::pendingStepsForActive);
         this.executor.setMenuSourceListener(this::recordMenuSource);
@@ -1010,6 +1011,11 @@ public final class ActionControl {
         }
     }
 
+    private synchronized void onCursorReturned(String jobId) {
+        var entry = jobsById.get(jobId);
+        if (entry != null) publishJobSnapshot(entry);
+    }
+
     private void onDeliveryChanged(String jobId, long pickupTick) {
         boolean durable;
         synchronized (this) {
@@ -1158,6 +1164,7 @@ public final class ActionControl {
     }
 
     private void syncDedup(JobEntry entry) {
+        if (entry.state.getStatus().isSettled()) journal.interruptTransfer(entry.jobId);
         // Out-of-band cancellation can interrupt the gap between the native call and
         // the next planning tick. Retain confirmed operations but make no live-state
         // claims after the world has gone away or the owner has stopped the job.
@@ -3103,7 +3110,7 @@ public final class ActionControl {
                 if (confirmedCount > 0) {
                     out.putIfAbsent("count", Integer.toString(confirmedCount));
                 }
-                if ("take".equals(op.kind()) || "put".equals(op.kind()) || "menu_click".equals(op.kind())
+                if ("take".equals(op.kind()) || "put".equals(op.kind()) || "menu_click".equals(op.kind()) || "menu_button".equals(op.kind())
                     || "smelt_load".equals(op.kind()) || "smelt_collect".equals(op.kind())) {
                     long menuGen = evidenceBus != null ? evidenceBus.getCurrentMenuGeneration() : 0L;
                     out.putIfAbsent("menu_gen", Long.toString(menuGen));
