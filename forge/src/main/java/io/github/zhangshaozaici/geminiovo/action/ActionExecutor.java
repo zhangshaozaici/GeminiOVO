@@ -11,6 +11,7 @@ import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteracti
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
 import io.github.zhangshaozaici.geminiovo.interaction.ExactTransfer;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuSession;
+import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers.ItemVariantKey;
 import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
 import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
@@ -152,6 +153,7 @@ public final class ActionExecutor {
         @Nullable BlockPosDto activeSmeltPos = null;
         @Nullable BlockPosDto workstationToAlign = null;
         @Nullable String expectedSmeltOutputItemId = null;
+        @Nullable ItemVariantKey smeltOutputVariant;
         int activeSmeltRequestedCount = 0;
         long smeltWaitStartTick = -1L;
         long smeltMaxWaitTicks = 400L;
@@ -204,6 +206,7 @@ public final class ActionExecutor {
             this.activeSmeltPos = null;
             this.workstationToAlign = null;
             this.expectedSmeltOutputItemId = null;
+            this.smeltOutputVariant = null;
             this.activeSmeltRequestedCount = 0;
             this.smeltWaitStartTick = -1L;
             this.smeltMaxWaitTicks = 400L;
@@ -646,6 +649,7 @@ public final class ActionExecutor {
     public record SuspendedSmelt(
         BlockPosDto furnacePos,
         @Nullable String expectedOutputItemId,
+        @Nullable ItemVariantKey outputVariant,
         int requestedCount,
         int collectedTotal,
         int baselineOutputCount,
@@ -728,6 +732,7 @@ public final class ActionExecutor {
                 ? new SuspendedSmelt(
                     stepState.activeSmeltPos,
                     stepState.expectedSmeltOutputItemId,
+                    stepState.smeltOutputVariant,
                     stepState.activeSmeltRequestedCount,
                     stepState.smeltCollectedTotal,
                     stepState.smeltBaselineOutputCount,
@@ -758,6 +763,7 @@ public final class ActionExecutor {
             SuspendedSmelt s = saved.smelt();
             stepState.activeSmeltPos = s.furnacePos();
             stepState.expectedSmeltOutputItemId = s.expectedOutputItemId();
+            stepState.smeltOutputVariant = s.outputVariant();
             stepState.activeSmeltRequestedCount = s.requestedCount();
             stepState.smeltCollectedTotal = s.collectedTotal();
             stepState.smeltBaselineOutputCount = s.baselineOutputCount();

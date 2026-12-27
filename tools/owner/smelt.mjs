@@ -49,4 +49,19 @@ export async function verifySmelt({ call, probe, check, consoleCmd, sleep }) {
     check(true, block + " leaves the surplus in the output and spends no raw materials or fuel");
     await close();
   }
+  {
+    consoleCmd("setblock 0 -60 2 minecraft:furnace");
+    consoleCmd("item replace block 0 -60 2 container.2 with minecraft:iron_ingot{sample:1} 1");
+    consoleCmd("item replace entity @a inventory.0 with minecraft:raw_iron 2");
+    consoleCmd("item replace entity @a hotbar.8 with minecraft:coal 3");
+    const before = { output: 1, input: 0, fuel: 0, cursor: 0, ingots: 0, raw: 2, coal: 3 };
+    assert.deepEqual(await probe(), before);
+    const result = await act(request({ ...fire, count: 1 }));
+    assert.deepEqual(await probe(), before);
+    assert.notEqual(result.status, "completed");
+    assert.equal(result.receipt.taken_count, 0);
+    assert.equal(result.receipt.deficit_count, 1);
+    check(true, "a different variant in the output never authorizes collection or additional fuel");
+    await close();
+  }
 }
