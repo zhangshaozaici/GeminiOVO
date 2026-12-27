@@ -244,6 +244,7 @@ public final class ExactTransfer {
             // A mod can handle the native pickup and deposit items itself. Do not follow the
             // remaining route, but credit a conserved transfer to the reserved destination.
             int received = verified && diff.srcDelta() <= 0 ? Math.max(0, diff.dstDelta()) : 0;
+            if (received > 0) expected = after;
             route.clear();
             return new Click(true, press.variant.itemId(), received, after.carriedCount(), false,
                 "Unexpected slot or cursor change", diff, clicks);
