@@ -236,7 +236,9 @@ public final class WorldObservation {
         String slotClass,
         @Nullable String confirmReason,
         Map<String, String> confirmReasonByClickType,
-        boolean mayPlaceHeld
+        boolean mayPlaceHeld,
+        boolean active,
+        @Nullable Integer aliasOf
     ) {
         public MenuSlotObservation {
             confirmReasonByClickType = confirmReasonByClickType == null ? Map.of() : Map.copyOf(confirmReasonByClickType);
@@ -253,7 +255,7 @@ public final class WorldObservation {
             @Nullable String confirmReason,
             Map<String, String> confirmReasonByClickType
         ) {
-            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, confirmReason, confirmReasonByClickType, false);
+            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, confirmReason, confirmReasonByClickType, false, true, null);
         }
 
         public MenuSlotObservation(
@@ -265,7 +267,7 @@ public final class WorldObservation {
             boolean mayPlaceCarried,
             String slotClass
         ) {
-            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, null, Map.of(), false);
+            this(index, ownerKind, item, maxStackSize, mayPickup, mayPlaceCarried, slotClass, null, Map.of(), false, true, null);
         }
 
         public int maxStack() {
@@ -1138,20 +1140,24 @@ public final class WorldObservation {
         @Nullable ItemStack held
     ) {
         List<MenuSlotObservation> slots = new ArrayList<>(menu.slots.size());
+        var firstView = new HashMap<MenuTransfers.Cell, Integer>();
         CompanionPlayer cp = (companion instanceof CompanionPlayer c) ? c : null;
         boolean safeStorage = cp != null && MenuTransfers.isStructurallySafeStorageMenu(menu, cp);
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
             String ownerKind = MenuTransfers.ownerOf(slot, companionInventory).name().toLowerCase(Locale.ROOT);
+            var cell = MenuTransfers.cellOf(slot, companionInventory);
+            Integer aliasOf = cell == null ? null : firstView.putIfAbsent(cell, i);
             ItemStack stack = slot.getItem();
             ItemView itemView = stack.isEmpty() ? null : StorageViews.item(i, stack);
             int maxStackSize = MenuTransfers.slotLimit(slot, stack);
-            boolean mayPickup = companion != null && slot.mayPickup(companion);
+            boolean active = slot.isActive();
+            boolean mayPickup = active && companion != null && slot.mayPickup(companion);
             // may_place_carried / may_place_held apply strictly to the live carried / main-hand stack.
-            boolean mayPlaceCarried = carried != null && !carried.isEmpty() && slot.mayPlace(carried);
-            boolean mayPlaceHeld = held != null && !held.isEmpty() && slot.mayPlace(held);
+            boolean mayPlaceCarried = active && carried != null && !carried.isEmpty() && slot.mayPlace(carried);
+            boolean mayPlaceHeld = active && held != null && !held.isEmpty() && slot.mayPlace(held);
             Map<String, String> reasonsByType = new LinkedHashMap<>();
-            if (cp != null) {
+            if (active && cp != null) {
                 for (ClickType ct : EXTERNAL_CONFIRM_CLICK_TYPES) {
                     String reason = MenuTransfers.classifyExternalSlotGateReason(cp, menu, i, ct, safeStorage);
                     if (reason != null) {
@@ -1173,7 +1179,9 @@ public final class WorldObservation {
                 slot.getClass().getSimpleName(),
                 confirmReason,
                 reasonsByType,
-                mayPlaceHeld
+                mayPlaceHeld,
+                active,
+                aliasOf
             ));
         }
         return List.copyOf(slots);

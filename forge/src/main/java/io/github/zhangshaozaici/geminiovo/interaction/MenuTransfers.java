@@ -120,6 +120,17 @@ public final class MenuTransfers {
         }
     }
 
+    /** Local evidence only. Two inventories with equal contents still own distinct cells. */
+    public record Cell(Object backing, int index) {
+        @Override public boolean equals(Object other) {
+            return other instanceof Cell c && backing == c.backing && index == c.index;
+        }
+
+        @Override public int hashCode() {
+            return 31 * System.identityHashCode(backing) + index;
+        }
+    }
+
     public record MenuSnapshot(
         int containerId,
         int containerSlotCount,
@@ -130,7 +141,8 @@ public final class MenuTransfers {
         @Nullable PacketEvidenceBus.SlotItemSnapshot carried,
         int menuIdentityHash,
         long menuGeneration,
-        Map<Integer, Integer> dataSlots
+        Map<Integer, Integer> dataSlots,
+        Map<Integer, Cell> cells
     ) {
         public MenuSnapshot {
             slots = slots == null ? Map.of() : Map.copyOf(slots);
@@ -141,6 +153,15 @@ public final class MenuTransfers {
                 ? carried
                 : new PacketEvidenceBus.SlotItemSnapshot(-1, carriedItemId, carriedCount, 0, "");
             dataSlots = dataSlots == null ? Map.of() : Map.copyOf(dataSlots);
+            cells = Map.copyOf(cells);
+        }
+
+        public MenuSnapshot(int containerId, int containerSlotCount,
+                            Map<Integer, PacketEvidenceBus.SlotItemSnapshot> slots, Map<Integer, Boolean> playerSlots,
+                            String carriedItemId, int carriedCount, @Nullable PacketEvidenceBus.SlotItemSnapshot carried,
+                            int menuIdentityHash, long menuGeneration, Map<Integer, Integer> dataSlots) {
+            this(containerId, containerSlotCount, slots, playerSlots, carriedItemId, carriedCount, carried,
+                menuIdentityHash, menuGeneration, dataSlots, Map.of());
         }
 
         public MenuSnapshot(
@@ -411,6 +432,10 @@ public final class MenuTransfers {
         boolean carriedChanged = before.carriedDiffersFrom(after);
         Map<Integer, Integer> changedData = before.diffDataSlotsAgainst(after);
 
+        if (!before.playerSlots().equals(after.playerSlots()) || !before.cells().equals(after.cells())) {
+            return new ClickDiff(ClickOutcome.NO_EXPECTED_CHANGE, false, changed, carriedChanged, changedData,
+                0, 0, 0, 0, false, "Menu slot ownership or mapping changed during transfer");
+        }
         boolean dstIsPlayer = !srcIsPlayer;
         Map<ItemVariantKey, Integer> beforeSrc = countVariantsByRole(before, srcIsPlayer, itemId);
         Map<ItemVariantKey, Integer> afterSrc = countVariantsByRole(after, srcIsPlayer, itemId);
@@ -484,10 +509,13 @@ public final class MenuTransfers {
         String itemId
     ) {
         Map<ItemVariantKey, Integer> counts = new HashMap<>();
+        var seen = new HashSet<Cell>();
         for (Map.Entry<Integer, PacketEvidenceBus.SlotItemSnapshot> e : snap.slots().entrySet()) {
             if (!Boolean.valueOf(wantPlayerSlots).equals(snap.playerSlots().get(e.getKey()))) {
                 continue;
             }
+            Cell cell = snap.cells().get(e.getKey());
+            if (cell != null && !seen.add(cell)) continue;
             PacketEvidenceBus.SlotItemSnapshot s = e.getValue();
             if (!isEmptySlot(s) && itemId.equals(s.itemId())) {
                 counts.merge(ItemVariantKey.of(s), s.count(), Integer::sum);
@@ -611,25 +639,31 @@ public final class MenuTransfers {
 
     /** The backing container proves ownership. Matching stack contents, indices or class names never do. */
     public static SlotOwner ownerOf(Slot slot, Container inventory) {
+        Cell cell = cellOf(slot, inventory);
+        if (cell == null) return SlotOwner.UNKNOWN;
+        return cell.backing() == inventory ? SlotOwner.PLAYER : SlotOwner.CONTAINER;
+    }
+
+    @Nullable
+    public static Cell cellOf(Slot slot, Container inventory) {
         Container backing = slot.container;
         int index = slot.getContainerSlot();
         if (slot instanceof SlotItemHandler wrapped) {
             // SlotItemHandler.container is shared. A subclass can redirect both reads and writes.
-            if (slot.getClass() != SlotItemHandler.class) return SlotOwner.UNKNOWN;
+            if (slot.getClass() != SlotItemHandler.class) return null;
             var handler = wrapped.getItemHandler();
             if (handler.getClass() == InvWrapper.class) {
                 backing = ((InvWrapper) handler).getInv();
             } else if (handler.getClass() == PlayerMainInvWrapper.class) {
                 backing = ((PlayerMainInvWrapper) handler).getInventoryPlayer();
             } else {
-                return SlotOwner.UNKNOWN;
+                return null;
             }
-            if (index < 0 || index >= handler.getSlots()) return SlotOwner.UNKNOWN;
+            if (index < 0 || index >= handler.getSlots()) return null;
         } else if (backing == inventory && slot.getClass() != Slot.class) {
-            return SlotOwner.UNKNOWN;
+            return null;
         }
-        if (backing != inventory) return SlotOwner.CONTAINER;
-        return index >= 0 && index < inventory.getContainerSize() ? SlotOwner.PLAYER : SlotOwner.UNKNOWN;
+        return index >= 0 && index < backing.getContainerSize() ? new Cell(backing, index) : null;
     }
 
     public static int slotLimit(Slot slot, ItemStack stack) {
@@ -699,19 +733,23 @@ public final class MenuTransfers {
         AbstractContainerMenu menu = companion.containerMenu;
         Map<Integer, PacketEvidenceBus.SlotItemSnapshot> slotMap = new HashMap<>();
         Map<Integer, Boolean> playerMap = new HashMap<>();
-        int nonPlayerCount = 0;
+        var cells = new HashMap<Integer, Cell>();
+        var external = new HashSet<Cell>();
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
             ItemStack st = slot.getItem();
             slotMap.put(i, PacketEvidenceBus.captureItemStack(i, st));
-            SlotOwner owner = ownerOf(slot, companion.getInventory());
-            if (owner != SlotOwner.UNKNOWN) playerMap.put(i, owner == SlotOwner.PLAYER);
-            if (owner == SlotOwner.CONTAINER) nonPlayerCount++;
+            Cell cell = cellOf(slot, companion.getInventory());
+            if (cell == null) continue;
+            cells.put(i, cell);
+            boolean player = cell.backing() == companion.getInventory();
+            playerMap.put(i, player);
+            if (!player) external.add(cell);
         }
         PacketEvidenceBus.SlotItemSnapshot carriedSnap = PacketEvidenceBus.captureItemStack(-1, menu.getCarried());
         return new MenuSnapshot(
             menu.containerId,
-            nonPlayerCount,
+            external.size(),
             slotMap,
             playerMap,
             carriedSnap.itemId(),
@@ -719,7 +757,8 @@ public final class MenuTransfers {
             carriedSnap,
             System.identityHashCode(menu),
             menuGeneration,
-            captureKnownMenuData(menu)
+            captureKnownMenuData(menu),
+            cells
         );
     }
 
@@ -945,11 +984,17 @@ public final class MenuTransfers {
                 "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")"
             );
         }
+        if (!menu.slots.get(slotIndex).isActive()) {
+            return MenuClickGateResult.reject("Menu slot " + slotIndex + " is inactive");
+        }
         boolean scopedConfirm = confirmAmbiguous && expectedMenuGen > 0L && expectedMenuGen == currentMenuGen;
         if (ownerOf(menu.slots.get(slotIndex), companion.getInventory()) == SlotOwner.UNKNOWN) {
             return MenuClickGateResult.ambiguous(unknownOwner(slotIndex));
         }
         if (clickType == ClickType.QUICK_MOVE || clickType == ClickType.PICKUP_ALL || clickType == ClickType.SWAP) {
+            if (hasInactiveSlot(menu)) {
+                return MenuClickGateResult.ambiguous(clickType + " could affect an inactive menu slot");
+            }
             String issue = ownershipIssue(menu, companion);
             if (issue != null) return MenuClickGateResult.ambiguous(issue);
         }
@@ -969,6 +1014,12 @@ public final class MenuTransfers {
             }
         }
         return MenuClickGateResult.allow();
+    }
+
+    // Native multi-slot operations may visit inactive views even when the clicked view is active.
+    private static boolean hasInactiveSlot(AbstractContainerMenu menu) {
+        for (Slot slot : menu.slots) if (!slot.isActive()) return true;
+        return false;
     }
 
     /**
@@ -1208,25 +1259,12 @@ public final class MenuTransfers {
         boolean srcIsPlayer = !isTake;
         boolean dstIsPlayer = isTake;
 
-        int available = 0;
-        boolean anyCapacity = false;
-        for (int i = 0; i < menu.slots.size(); i++) {
-            Slot slot = menu.slots.get(i);
-            if (isPlayerInventorySlot(slot, companion) != srcIsPlayer) continue;
-            if (!slot.mayPickup(companion)) continue;
-            ItemStack st = slot.getItem();
-            if (matchesItemId(st, itemId)) {
-                available += st.getCount();
-                if (!anyCapacity && computeFreeCapacityByRole(menu, companion, dstIsPlayer, st) > 0) {
-                    anyCapacity = true;
-                }
-            }
-        }
-        if (available <= 0) {
+        TransferRoom room = transferRoom(companion, isTake, remaining, stack -> matchesItemId(stack, itemId));
+        if (room.available() <= 0) {
             return new ClickExecutionResult(false, false, containerSlots,
                 isTake ? "Container has 0 matching pickupable items" : "Companion has 0 matching items to put");
         }
-        if (!anyCapacity) {
+        if (room.movable() <= 0) {
             return new ClickExecutionResult(false, false, containerSlots,
                 (isTake ? "Companion inventory has 0 free capacity for " : "Container has 0 free capacity for ") + itemId);
         }
@@ -1236,6 +1274,7 @@ public final class MenuTransfers {
         boolean abortedMid = false;
         boolean menuReplaced = false;
         String abortReason = "";
+        var usedSources = new HashSet<Cell>();
 
         outer:
         for (int srcSlot = 0; srcSlot < menu.slots.size() && remaining > 0; srcSlot++) {
@@ -1252,8 +1291,9 @@ public final class MenuTransfers {
                 break outer;
             }
             Slot slot = menu.slots.get(srcSlot);
-            if (isPlayerInventorySlot(slot, companion) != srcIsPlayer) continue;
-            if (!slot.mayPickup(companion)) continue;
+            Cell cell = before.cells().get(srcSlot);
+            if (cell == null || (cell.backing() == companion.getInventory()) != srcIsPlayer) continue;
+            if (!slot.isActive() || !slot.mayPickup(companion) || !usedSources.add(cell)) continue;
             ItemStack stack = slot.getItem();
             if (!matchesItemId(stack, itemId)) {
                 continue;
@@ -1264,7 +1304,7 @@ public final class MenuTransfers {
             }
 
             int stackCount = stack.getCount();
-            if (stackCount <= remaining || freeNow <= remaining) {
+            if ((stackCount <= remaining || freeNow <= remaining) && !hasInactiveSlot(menu)) {
                 MenuClickGateResult gate = checkMenuClickGate(
                     companion, srcSlot, 0, ClickType.QUICK_MOVE, expectedMenuGen, currentMenuGen, confirmAmbiguous
                 );
@@ -1485,8 +1525,10 @@ public final class MenuTransfers {
         String itemId
     ) {
         int total = 0;
+        var seen = new HashSet<Cell>();
         for (Slot slot : menu.slots) {
-            if (isPlayerInventorySlot(slot, companion) != wantPlayerSlots) continue;
+            Cell cell = cellOf(slot, companion.getInventory());
+            if (cell == null || (cell.backing() == companion.getInventory()) != wantPlayerSlots || !seen.add(cell)) continue;
             ItemStack st = slot.getItem();
             if (matchesItemId(st, itemId)) {
                 total += st.getCount();
@@ -1518,7 +1560,7 @@ public final class MenuTransfers {
             ItemStack slotStack = slot.getItem();
             ItemStack carried = menu.getCarried();
             int slotCap = Math.min(carried.getMaxStackSize(), slotLimit(slot, carried));
-            if (isPlayerInventorySlot(slot, companion) == wantPlayerSlots
+            if (slot.isActive() && isPlayerInventorySlot(slot, companion) == wantPlayerSlots
                 && slot.mayPlace(carried)
                 && (slotStack.isEmpty() || (ItemStack.isSameItemSameTags(slotStack, carried) && slotStack.getCount() < slotCap))) {
                 MenuClickGateResult gate = checkMenuClickGate(
@@ -1568,13 +1610,12 @@ public final class MenuTransfers {
 
     public static int computeContainerSlotCount(@Nullable AbstractContainerMenu menu, @Nullable CompanionPlayer companion) {
         if (menu == null || companion == null) return 0;
-        int count = 0;
+        var external = new HashSet<Cell>();
         for (Slot slot : menu.slots) {
-            if (ownerOf(slot, companion.getInventory()) == SlotOwner.CONTAINER) {
-                count++;
-            }
+            Cell cell = cellOf(slot, companion.getInventory());
+            if (cell != null && cell.backing() != companion.getInventory()) external.add(cell);
         }
-        return count;
+        return external.size();
     }
 
     public record TransferRoom(int available, int movable, String firstItem, int firstCount) {}
@@ -1583,33 +1624,40 @@ public final class MenuTransfers {
     public static TransferRoom transferRoom(CompanionPlayer companion, boolean take, int requested,
                                              java.util.function.Predicate<ItemStack> matches) {
         var menu = companion.containerMenu;
-        var destination = new LinkedHashMap<Slot, ItemStack>();
+        var inventory = companion.getInventory();
+        var destinations = new LinkedHashMap<Slot, Cell>();
+        var contents = new HashMap<Cell, ItemStack>();
+        var sources = new LinkedHashMap<Cell, Slot>();
         for (var slot : menu.slots) {
-            if (isPlayerInventorySlot(slot, companion) == take && slot.isActive()) {
-                destination.put(slot, slot.getItem().copy());
+            Cell cell = cellOf(slot, inventory);
+            if (cell == null || !slot.isActive()) continue;
+            if ((cell.backing() == inventory) == take) {
+                destinations.put(slot, cell);
+                contents.computeIfAbsent(cell, ignored -> slot.getItem().copy());
+            } else if (slot.mayPickup(companion)) {
+                sources.putIfAbsent(cell, slot);
             }
         }
         int available = 0;
         int moved = 0;
         String firstItem = "";
         int firstCount = 0;
-        for (var slot : menu.slots) {
-            if (isPlayerInventorySlot(slot, companion) == take || !slot.isActive() || !slot.mayPickup(companion)) continue;
+        for (var slot : sources.values()) {
             var sample = slot.getItem();
             if (!matches.test(sample)) continue;
             available += sample.getCount();
             int left = Math.min(sample.getCount(), requested - moved);
             int before = moved;
             for (int pass = 0; pass < 2 && left > 0; pass++) {
-                for (var entry : destination.entrySet()) {
-                    var stack = entry.getValue();
+                for (var entry : destinations.entrySet()) {
+                    var stack = contents.get(entry.getValue());
                     if (stack.isEmpty() != (pass == 1)) continue;
                     var dest = entry.getKey();
                     if (!stack.isEmpty() && !ItemStack.isSameItemSameTags(stack, sample) || !dest.mayPlace(sample)) continue;
                     int limit = Math.min(sample.getMaxStackSize(), slotLimit(dest, sample));
                     int n = Math.min(left, limit - stack.getCount());
                     if (n <= 0) continue;
-                    entry.setValue(sample.copyWithCount(stack.getCount() + n));
+                    contents.put(entry.getValue(), sample.copyWithCount(stack.getCount() + n));
                     left -= n;
                     moved += n;
                     if (left == 0) break;
@@ -1631,20 +1679,19 @@ public final class MenuTransfers {
         ItemStack sample
     ) {
         if (sample == null || sample.isEmpty()) return 0;
-        int free = 0;
+        var free = new HashMap<Cell, Integer>();
         int sampleMax = sample.getMaxStackSize();
         for (Slot slot : menu.slots) {
-            if (isPlayerInventorySlot(slot, companion) != wantPlayerSlots) continue;
-            if (!slot.mayPlace(sample)) continue;
+            Cell cell = cellOf(slot, companion.getInventory());
+            if (cell == null || (cell.backing() == companion.getInventory()) != wantPlayerSlots) continue;
+            if (!slot.isActive() || !slot.mayPlace(sample)) continue;
             ItemStack st = slot.getItem();
             int slotCap = Math.min(sampleMax, slotLimit(slot, sample));
-            if (st.isEmpty()) {
-                free += Math.max(0, slotCap);
-            } else if (ItemStack.isSameItemSameTags(st, sample) && st.getCount() < slotCap) {
-                free += (slotCap - st.getCount());
+            if (st.isEmpty() || ItemStack.isSameItemSameTags(st, sample)) {
+                free.merge(cell, Math.max(0, slotCap - st.getCount()), Math::max);
             }
         }
-        return free;
+        return free.values().stream().mapToInt(Integer::intValue).sum();
     }
 
     private static int findEligibleSlotByRole(
@@ -1655,7 +1702,7 @@ public final class MenuTransfers {
     ) {
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
-            if (isPlayerInventorySlot(slot, companion) != wantPlayerSlots) continue;
+            if (!slot.isActive() || ownerOf(slot, companion.getInventory()) != (wantPlayerSlots ? SlotOwner.PLAYER : SlotOwner.CONTAINER)) continue;
             ItemStack st = slot.getItem();
             int slotCap = Math.min(carried.getMaxStackSize(), slotLimit(slot, carried));
             if (!st.isEmpty() && slot.mayPlace(carried)
@@ -1665,7 +1712,7 @@ public final class MenuTransfers {
         }
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
-            if (isPlayerInventorySlot(slot, companion) != wantPlayerSlots) continue;
+            if (!slot.isActive() || ownerOf(slot, companion.getInventory()) != (wantPlayerSlots ? SlotOwner.PLAYER : SlotOwner.CONTAINER)) continue;
             if (slot.getItem().isEmpty() && slot.mayPlace(carried)) {
                 return i;
             }
