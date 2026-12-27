@@ -608,6 +608,8 @@ public final class MenuTransfers {
         }
 
         String hand = openHand.name() + "/" + hit.getDirection().name() + "/" + held.itemId();
+        var beforeEntity = WorldInteractions.snapshotBlockEntityTag(level, mcPos);
+        long beforeInventory = WorldInteractions.snapshotInventoryFingerprint(companion);
         boolean prevShift = companion.isShiftKeyDown();
         InteractionResult interactRes;
         try {
@@ -625,34 +627,38 @@ public final class MenuTransfers {
         WorldInteractions.swingAfterUse(companion, openHand, interactRes);
         var opened = companion.containerMenu;
         boolean self = opened == companion.inventoryMenu;
-        if (self || opened == previous || opened.containerId <= 0 || companion.serverLevel() != level
-            || !level.hasChunkAt(mcPos) || !opened.stillValid(companion) || companion.containerMenu != opened) {
-            menuTracker.onMenuClosed();
-            boolean loaded = level.hasChunkAt(mcPos);
-            BlockChange change = loaded && !targetState.equals(level.getBlockState(mcPos))
-                ? BlockChange.capture(AccessPolicy.dimensionIdOf(level), pos, targetState, level.getBlockState(mcPos)) : null;
-            var after = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(openHand));
-            boolean handChanged = !held.equals(after);
-            String detail = (self ? "menu_not_opened " : "menu_unreadable ")
-                + (interactRes.consumesAction() ? "accepted " : "") + interactRes
-                + " " + hand + (change == null ? "" : " block_changed")
-                + (handChanged ? " hand_changed " + held.count() + "->" + after.itemId() + " x" + after.count()
-                    + " damage=" + held.damage() + "->" + after.damage() : "")
-                + (!self || held.count() == 0 ? "" : ". Inspect before retrying with empty_hand=true");
-            var status = !loaded ? WorldInteractions.Status.UNKNOWN_EFFECT : change != null || handChanged
-                ? WorldInteractions.Status.COMPLETED_ACTION : interactRes.consumesAction()
-                    ? WorldInteractions.Status.OK : WorldInteractions.Status.FAILED;
-            return new OpenResult(OpenStatus.FAILED, -1, 0, detail,
-                new WorldInteractions.ActionResult(status, detail, null, null, false, change));
+        boolean loaded = level.hasChunkAt(mcPos);
+        BlockChange change = loaded && !targetState.equals(level.getBlockState(mcPos))
+            ? BlockChange.capture(AccessPolicy.dimensionIdOf(level), pos, targetState, level.getBlockState(mcPos)) : null;
+        var after = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(openHand));
+        // Keep serialized block data and inventory contents local. A valid window and a
+        // side effect of the same input are independent facts, recorded on one operation.
+        boolean entityChanged = loaded && !Objects.equals(beforeEntity, WorldInteractions.snapshotBlockEntityTag(level, mcPos));
+        boolean inventoryChanged = beforeInventory != WorldInteractions.snapshotInventoryFingerprint(companion);
+        boolean handChanged = !held.equals(after);
+        boolean changed = change != null || entityChanged || inventoryChanged || handChanged;
+        String changes = (change == null ? "" : " block_changed")
+            + (entityChanged ? " block_entity_changed" : "") + (inventoryChanged ? " inventory_changed" : "")
+            + (handChanged ? " hand_changed " + held.count() + "->" + after.itemId() + " x" + after.count()
+                + " damage=" + held.damage() + "->" + after.damage() : "");
+        if (!self && opened != previous && opened.containerId > 0 && companion.serverLevel() == level
+            && loaded && opened.stillValid(companion) && companion.containerMenu == opened) {
+            long generation = menuTracker.onMenuOpened(opened.containerId, pos, AccessPolicy.dimensionIdOf(level));
+            if (menuTracker.matchesOpenMenu(opened, opened.containerId, generation)) {
+                // Callers recheck authorization before inspecting slots or writing to the new window.
+                return new OpenResult(OpenStatus.OPENED, opened.containerId, generation,
+                    "menu_opened id=" + opened.containerId + " generation=" + generation + " " + hand + changes);
+            }
         }
-        long generation = menuTracker.onMenuOpened(opened.containerId, pos, AccessPolicy.dimensionIdOf(level));
-        if (!menuTracker.matchesOpenMenu(opened, opened.containerId, generation)) {
-            menuTracker.onMenuClosed();
-            return new OpenResult(OpenStatus.FAILED, -1, 0, "menu_unreadable after " + hand);
-        }
-        // Callers recheck authorization before inspecting slots or writing to the new window.
-        return new OpenResult(OpenStatus.OPENED, opened.containerId, generation,
-            "menu_opened id=" + opened.containerId + " generation=" + generation + " " + hand);
+        menuTracker.onMenuClosed();
+        String detail = (self ? "menu_not_opened " : "menu_unreadable ")
+            + (interactRes.consumesAction() ? "accepted " : "") + interactRes + " " + hand + changes
+            + (!self || held.count() == 0 ? "" : ". Inspect before retrying with empty_hand=true");
+        var status = !loaded ? WorldInteractions.Status.UNKNOWN_EFFECT : changed
+            ? WorldInteractions.Status.COMPLETED_ACTION : interactRes.consumesAction()
+                ? WorldInteractions.Status.OK : WorldInteractions.Status.FAILED;
+        return new OpenResult(OpenStatus.FAILED, -1, 0, detail,
+            new WorldInteractions.ActionResult(status, detail, null, null, false, change));
     }
 
     static boolean shouldRejectBothHandsOpen(boolean hasMenuProvider, boolean openHandMayModify) {

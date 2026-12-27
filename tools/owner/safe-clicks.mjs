@@ -123,5 +123,23 @@ export async function verifySafeClicks({ call, consoleCmd, probe, check }) {
   assert.equal(returned.supply.confirmed, 32);
   assert.equal(returned.supply.returned_to_inventory, 1);
   check(true, "an ineffective deposit on a full stack preserves the original cursor return on close");
+  for (const op of ["rename", "consume", "renameAndOpen"]) {
+    await clear();
+    consoleCmd("setblock 0 -60 2 chest");
+    consoleCmd("item replace entity @a inventory.1 with iron_ingot 2");
+    assert.equal((await probe(op)).renamed, false);
+    assert.equal((await probe("pair")).destination, 2);
+    const job = await act({ type: "open_container", pos });
+    assert.equal((await probe("configuration")).renamed, op !== "consume");
+    assert.equal((await probe("pair")).destination, op === "consume" ? 1 : 2);
+    assert.equal((await menu()).menu_open, op === "renameAndOpen");
+    assert.equal(job.status === "completed", op === "renameAndOpen");
+    assert.equal(job.receipt.operations.length, 1);
+    const result = job.receipt.operations[0];
+    assert.equal(result.effects, "confirmed");
+    assert.match(result.detail, op === "consume" ? /inventory_changed/ : /block_entity_changed/);
+    assert.doesNotMatch(JSON.stringify(job), /private-probe/);
+    check(true, "an opening input records " + op + " separately from window success without exposing private data");
+  }
   await clear();
 }
