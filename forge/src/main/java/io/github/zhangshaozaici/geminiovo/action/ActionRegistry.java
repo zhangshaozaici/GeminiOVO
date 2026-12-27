@@ -197,6 +197,7 @@ public final class ActionRegistry {
                 s.clickType()
             ),
             "Take or put count items. Set allow_partial=false to preflight all stock and destination space. "
+                + "For a directed move use source_slot and destination_slot from menu.slots[].index, slot_view_id and expected_menu_gen. "
                 + "Check supply.confirmed and supply.remaining before continuing. Unconfirmed clicks must not be retried."
         ));
         register(m, new ActionSpec(
@@ -246,7 +247,7 @@ public final class ActionRegistry {
                 s.menuOrigin() == null ? null : s.menuOrigin().trim().toLowerCase(Locale.ROOT),
                 s.selfViewId() == null ? null : s.selfViewId().trim()
             ),
-            "Issue a guarded external slot click (expected_menu_gen) or safe self-inventory SWAP "
+            "Issue an external slot click with expected_menu_gen and slot_view_id from observe(menu), or safe self-inventory SWAP "
                 + "(menu_origin='self', self_view_id, slot_index 9..35, button 0..8). " + MENU_CONTROLS
         ));
         register(m, new ActionSpec(
@@ -381,7 +382,8 @@ public final class ActionRegistry {
         md.put("close_container", new ActionMetadata(List.of(), Map.of(), List.of(),
             Map.of("id", "c1", "type", "close_container")));
         md.put("transfer_item", new ActionMetadata(List.of("item_id|item_tag"),
-            List.of("pos", "direction", "count", "allow_partial", "shortage_policy", "expected_menu_gen", "confirm_ambiguous", "from_step_ref"),
+            List.of("pos", "direction", "count", "allow_partial", "shortage_policy", "expected_menu_gen", "confirm_ambiguous", "from_step_ref",
+                "source_slot", "destination_slot", "slot_view_id"),
             Map.of("direction", "take", "count", 1, "allow_partial", true), List.of(),
             Map.of("id", "t1", "type", "transfer_item", "direction", "take", "item_id", "minecraft:oak_log", "count", 4)));
         md.put("drop_item", new ActionMetadata(List.of("item_id|item_tag"),
@@ -410,7 +412,7 @@ public final class ActionRegistry {
             Map.of("id", "lp1", "type", "loop", "max_iterations", 2, "body_steps", waitBody)));
         md.put("menu_click", new ActionMetadata(List.of("slot_index|control"),
             List.of("menu_origin", "self_view_id", "button", "click_type", "expected_menu_gen", "confirm_ambiguous",
-                "control_view_id", "page", "row_id"),
+                "slot_view_id", "control_view_id", "page", "row_id"),
             Map.of("click_type", "PICKUP"), List.of(List.of("slot_index", "control"), List.of("button", "control")),
             Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
         md.put("menu_button", new ActionMetadata(List.of("control", "expected_menu_gen", "control_view_id", "page"),
@@ -643,6 +645,15 @@ public final class ActionRegistry {
     }
 
     private static String validateTransferItem(PlanStepDto s) {
+        var fields = s.rawExtras();
+        if (fields.containsKey("source_slot") || fields.containsKey("destination_slot") || fields.containsKey("slot_view_id")) {
+            if (!(fields.get("source_slot") instanceof Integer from) || from < 0
+                || !(fields.get("destination_slot") instanceof Integer to) || to < 0 || to.equals(from))
+                return "Directed transfer_item requires two distinct non-negative source_slot and destination_slot indices";
+            if (!(fields.get("slot_view_id") instanceof String view) || view.isBlank()
+                || s.expectedMenuGen() == null || s.expectedMenuGen() < 1)
+                return "Directed transfer_item requires observed slot_view_id and expected_menu_gen";
+        }
         if (s.direction() != null && !VALID_TRANSFER_DIRS.contains(s.direction().trim().toLowerCase(Locale.ROOT))) {
             return "Invalid transfer_item direction '" + s.direction() + "'; expected 'take' or 'put'";
         }
@@ -723,6 +734,10 @@ public final class ActionRegistry {
         if (s.selfViewId() != null && s.selfViewId().isBlank()) {
             return "menu_click step '" + s.id() + "' self_view_id must not be blank";
         }
+        if (s.rawExtras().containsKey("slot_view_id") && ("self".equals(normOrigin)
+            || !(s.rawExtras().get("slot_view_id") instanceof String view) || view.isBlank()
+            || s.expectedMenuGen() == null || s.expectedMenuGen() < 1))
+            return "slot_view_id requires an observed external menu and its expected_menu_gen";
         if ("self".equals(normOrigin)) {
             if (s.selfViewId() == null || s.selfViewId().isBlank()) {
                 return "menu_click step '" + s.id() + "' with menu_origin='self' requires self_view_id";

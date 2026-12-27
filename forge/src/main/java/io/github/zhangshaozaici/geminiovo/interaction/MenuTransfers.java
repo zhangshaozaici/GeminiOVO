@@ -30,6 +30,7 @@ import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -691,6 +692,25 @@ public final class MenuTransfers {
         return "Cannot verify ownership of slot " + index + ".";
     }
 
+    /** A directed route only emits PICKUP on the two named cells. */
+    @Nullable
+    public static String directedIssue(CompanionPlayer player, int from, int to, boolean take) {
+        var menu = player.containerMenu;
+        boolean restricted = ownershipIssue(menu, player) != null;
+        for (int index : List.of(from, to)) {
+            if (index < 0 || index >= menu.slots.size()) return "Stale menu index " + index;
+            var slot = menu.slots.get(index);
+            String issue = slotWriteIssue(slot, player.getInventory(), index);
+            if (issue != null) return issue;
+            if (!slot.isActive()) return "Inactive transfer slot " + index;
+            if (restricted && !SlotBinding.localPickup(menu, slot))
+                return "Cannot bound pickup effects to transfer slot " + index;
+            if (isPlayerInventorySlot(slot, player) != ((index == to) == take))
+                return "Wrong owner for transfer slot " + index;
+        }
+        return null;
+    }
+
     /** A transfer or workstation can touch several slots, including via native QUICK_MOVE. */
     @Nullable
     public static String ownershipIssue(AbstractContainerMenu menu, CompanionPlayer companion) {
@@ -1002,6 +1022,10 @@ public final class MenuTransfers {
         ClickType type = clickType == null ? ClickType.PICKUP : clickType;
         String blocker = clickBlocker(companion, menu, slotIndex, type);
         if (blocker != null) return MenuClickGateResult.ambiguous(blocker);
+        if (type == ClickType.PICKUP && ownershipIssue(menu, companion) != null
+            && !SlotBinding.localPickup(menu, menu.slots.get(slotIndex))) {
+            return MenuClickGateResult.ambiguous("Cannot bound pickup effects to slot " + slotIndex);
+        }
         if (clickType == ClickType.QUICK_MOVE || clickType == ClickType.PICKUP_ALL || clickType == ClickType.SWAP) {
             if (hasInactiveSlot(menu)) {
                 return MenuClickGateResult.ambiguous(clickType + " could affect an inactive menu slot");
@@ -1046,10 +1070,10 @@ public final class MenuTransfers {
         long currentMenuGen,
         boolean confirmAmbiguous,
         @Nullable BooleanSupplier canContinue,
-        MenuTargets targets
+        MenuTargets targets, @Nullable String viewId
     ) {
         return executeMenuClickInternal(
-            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous, false, canContinue, targets
+            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous, false, canContinue, targets, viewId
         );
     }
 
@@ -1063,7 +1087,7 @@ public final class MenuTransfers {
         @Nullable BooleanSupplier canContinue
     ) {
         return executeMenuClickInternal(
-            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, true, true, canContinue, null
+            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, true, true, canContinue, null, null
         );
     }
 
@@ -1077,7 +1101,7 @@ public final class MenuTransfers {
         boolean confirmAmbiguous,
         boolean verifiedVanillaWorkstation,
         @Nullable BooleanSupplier canContinue,
-        @Nullable MenuTargets targets
+        @Nullable MenuTargets targets, @Nullable String viewId
     ) {
         ClickType effectiveType = clickType == null ? ClickType.PICKUP : clickType;
         AbstractContainerMenu menu = companion.containerMenu;
@@ -1114,7 +1138,8 @@ public final class MenuTransfers {
         int initialContainerId = menu.containerId;
         MenuSnapshot before = captureAllMenuSlotCounts(companion, currentMenuGen);
         boolean alreadySatisfied = isSwapAlreadySatisfied(menu, companion, before, slotIndex, button, effectiveType);
-        if (!verifiedVanillaWorkstation && (expectedMenuGen <= 0 || targets == null || !targets.acceptsClick(companion, before)
+        if (!verifiedVanillaWorkstation && (expectedMenuGen <= 0 || targets == null
+            || !targets.acceptsClick(companion, before, viewId, slotIndex, effectiveType == ClickType.PICKUP)
             || canContinue == null || !canContinue.getAsBoolean())) {
             return new ClickExecutionResult(false, false, containerSlots,
                 "Stale menu target or cursor. Observe the menu before clicking.", true, false, false);

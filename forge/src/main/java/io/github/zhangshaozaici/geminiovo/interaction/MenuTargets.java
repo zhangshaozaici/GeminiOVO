@@ -8,6 +8,8 @@ import net.minecraft.world.inventory.Slot;
 import javax.annotation.Nullable;
 import java.util.BitSet;
 import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
 
 /** Game-thread evidence for one external menu. Never grants access by itself. */
 public final class MenuTargets {
@@ -15,30 +17,51 @@ public final class MenuTargets {
     private List<Slot> slots;
     private BitSet active;
     private MenuSnapshot expected;
-    private boolean legacy;
+    @Nullable private BitSet legacySlots;
+    @Nullable private String viewId;
 
-    public void clear() {
+    void clear() {
         menu = null;
         slots = null;
         active = null;
         expected = null;
-        legacy = true;
+        legacySlots = null;
+        viewId = null;
     }
 
     public void invalidate() {
         clear();
-        legacy = false;
+        legacySlots = new BitSet();
     }
 
     /** Another observation cannot turn a previously issued index-only click into a new target. */
-    public void observe(CompanionPlayer player, long generation) {
+    public String observe(CompanionPlayer player, long generation) {
         var sample = MenuTransfers.captureAllMenuSlotCounts(player, generation);
-        if (expected != null && !matches(player, sample)) legacy = false;
+        if (legacySlots == null) {
+            legacySlots = new BitSet();
+            legacySlots.set(0, sample.slots().size());
+        }
+        if (expected != null && !matches(player, sample)) {
+            viewId = null;
+            if (player.containerMenu != menu || !expected.matchesLiveMenu(menu, generation)
+                || expected.carriedDiffersFrom(sample)) {
+                legacySlots.clear();
+            } else {
+                // A local pickup may still use an unchanged cell beside a newly opaque one.
+                for (int i = 0; i < slots.size(); i++) {
+                    if (slots.get(i) != menu.slots.get(i) || active.get(i) != slots.get(i).isActive()
+                        || !Objects.equals(expected.cells().get(i), sample.cells().get(i))
+                        || !Objects.equals(expected.slots().get(i), sample.slots().get(i))) legacySlots.clear(i);
+                }
+            }
+        }
+        if (viewId == null) viewId = UUID.randomUUID().toString();
         menu = player.containerMenu;
         slots = List.copyOf(menu.slots);
         active = new BitSet(slots.size());
         for (int i = 0; i < slots.size(); i++) active.set(i, slots.get(i).isActive());
         expected = sample;
+        return viewId;
     }
 
     private boolean matches(CompanionPlayer player, MenuSnapshot sample) {
@@ -51,8 +74,14 @@ public final class MenuTargets {
         return true;
     }
 
-    boolean acceptsClick(CompanionPlayer player, MenuSnapshot before) {
-        return legacy && matches(player, before);
+    public boolean accepts(CompanionPlayer player, MenuSnapshot before, String requested) {
+        return requested.equals(viewId) && matches(player, before);
+    }
+
+    boolean acceptsClick(CompanionPlayer player, MenuSnapshot before, @Nullable String requested, int index, boolean pickup) {
+        if (requested != null) return accepts(player, before, requested);
+        return legacySlots != null && legacySlots.get(index)
+            && (pickup || legacySlots.cardinality() == before.slots().size()) && matches(player, before);
     }
 
     /** Preserve deliberate pickup/return sequences only across our own verified inputs. */
@@ -64,5 +93,6 @@ public final class MenuTargets {
             return;
         }
         expected = after;
+        viewId = null;
     }
 }

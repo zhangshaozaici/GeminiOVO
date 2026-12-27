@@ -1267,6 +1267,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             "description", "menu_click named control (alias menu_button). Omit slot and button fields."));
         props.put("control_view_id", Map.of("type", "string", "description", "Copy from menu.controls or menu_list."));
         props.put("expected_menu_gen", Map.of("type", "integer", "description", "Copy menu_generation from menu or menu_list."));
+        props.put("slot_view_id", Map.of("type", "string", "description",
+            "Copy from observe(scope=menu) with expected_menu_gen. Use with external menu_click or both transfer_item indices."));
+        for (String key : List.of("source_slot", "destination_slot"))
+            props.put(key, Map.of("type", "integer", "minimum", 0, "description",
+                "Directed transfer_item only. Use both menu.slots[].index values from the same slot_view_id, never a block interface index."));
         props.put("page", Map.of("type", "integer", "minimum", 1, "description",
             "set_page: target page (1-based). select_row: copy menu_list.page for the observed filtered page."));
         props.put("row_id", Map.of("type", "string", "description",
@@ -2559,7 +2564,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 mMap.put("controls", Map.of("state", comp == null || menuObs.menuOpen() ? "unreadable" : "unavailable"));
             } else {
                 mMap.put("controls", controls.observe(comp, actionExecutor.syncMenuSession(comp, compLevel), menuObs.dataSlots()));
-                actionExecutor.getMenuSession().targets().observe(comp, menuObs.menuGeneration());
+                mMap.put("slot_view_id", actionExecutor.getMenuSession().targets().observe(comp, menuObs.menuGeneration()));
             }
             out.put("menu", mMap);
         }
@@ -4148,7 +4153,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Integer maxIterations = o.has("max_iterations") && !o.get("max_iterations").isJsonNull()
                 ? o.get("max_iterations").getAsInt() : null;
             Integer slotIndex = o.has("slot_index") && !o.get("slot_index").isJsonNull()
-                ? o.get("slot_index").getAsInt() : null;
+                ? PositionBatch.integer(o, "slot_index") : null;
             // Slot mouse buttons remain numeric. Named controls have their own parameters.
             Map<String, Object> rawExtras = new LinkedHashMap<>();
             Integer button = null;
@@ -4161,14 +4166,25 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                     throw new IllegalArgumentException("Expected button=left or right on use_block and left only on left_click_block");
                 }
                 if (alias || (value != null && "left".equals(value.getAsString()))) rawExtras.put("button", "left");
-            } else if (o.has("button") && !o.get("button").isJsonNull()) button = o.get("button").getAsInt();
+            } else if (o.has("button") && !o.get("button").isJsonNull()) button = PositionBatch.integer(o, "button");
             String clickType = o.has("click_type") && !o.get("click_type").isJsonNull()
                 ? o.get("click_type").getAsString() : null;
             Long expectedMenuGen = null;
-            if (namedControl) {
-                expectedMenuGen = nonNegativeLong(o.get("expected_menu_gen"), "menu_button requires integer expected_menu_gen");
-            } else if (o.has("expected_menu_gen") && !o.get("expected_menu_gen").isJsonNull()) {
-                expectedMenuGen = o.get("expected_menu_gen").getAsLong();
+            boolean endpoints = o.has("source_slot") || o.has("destination_slot");
+            if (endpoints || o.has("slot_view_id")) {
+                if (!"transfer_item".equals(type) && (!"menu_click".equals(type) || endpoints))
+                    throw new IllegalArgumentException("Use slot_view_id for menu_click or a directed transfer_item");
+                JsonElement view = o.get("slot_view_id");
+                if (view == null || !view.isJsonPrimitive() || !view.getAsJsonPrimitive().isString())
+                    throw new IllegalArgumentException("Expected observed slot_view_id");
+                rawExtras.put("slot_view_id", view.getAsString());
+                if (endpoints) {
+                    rawExtras.put("source_slot", PositionBatch.integer(o, "source_slot"));
+                    rawExtras.put("destination_slot", PositionBatch.integer(o, "destination_slot"));
+                }
+            }
+            if (namedControl || o.has("slot_view_id") || o.has("expected_menu_gen") && !o.get("expected_menu_gen").isJsonNull()) {
+                expectedMenuGen = nonNegativeLong(o.get("expected_menu_gen"), "Expected integer expected_menu_gen");
             }
             String face = o.has("face") && !o.get("face").isJsonNull()
                 ? o.get("face").getAsString() : null;
@@ -4182,6 +4198,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 ? o.get("shortage_policy").getAsString() : null;
             Boolean sourceRestricted = o.has("source_restricted") && !o.get("source_restricted").isJsonNull()
                 ? o.get("source_restricted").getAsBoolean() : null;
+            if (o.has("confirm_ambiguous") && !o.get("confirm_ambiguous").isJsonNull()
+                && (!o.get("confirm_ambiguous").isJsonPrimitive() || !o.getAsJsonPrimitive("confirm_ambiguous").isBoolean()))
+                throw new IllegalArgumentException("Expected boolean confirm_ambiguous");
             Boolean confirmAmbiguous = o.has("confirm_ambiguous") && !o.get("confirm_ambiguous").isJsonNull()
                 ? o.get("confirm_ambiguous").getAsBoolean() : null;
             String dimensionId = o.has("dimension") && !o.get("dimension").isJsonNull()
