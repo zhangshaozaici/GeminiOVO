@@ -319,26 +319,39 @@ final class MenuActionHandler {
             && exec.isOpenMenuAuthorizedForClick(level, companion, pos, effectiveExpectedGen);
         var click = transfer.next(companion, authorized, exec.isStoppedSupplier);
         String item = click.item();
+        moved += click.delta();
+        String concrete = previous == null || item.equals(previous.concreteItem()) ? item : "";
+        if (click.cursor() > 0 && (click.failure().isEmpty() || click.delta() > 0)) {
+            String jobId = exec.stepState.activeJobId;
+            var window = companion.containerMenu;
+            var slots = List.copyOf(window.slots);
+            int held = click.cursor();
+            companion.watchCursorReturn(() -> pos.equals(exec.openContainerPos)
+                && exec.openContainerMenuGen == effectiveExpectedGen && window.slots.equals(slots)
+                && MenuSession.canInspectExternalMenu(window, exec.accessPolicy, companion.serverLevel(),
+                    pos, curDim, effectiveExpectedGen, exec.evidenceBus),
+                () -> exec.journal.onCursorReturned(jobId, step.id(), held));
+        }
         if (!click.failure().isEmpty()) {
             if (!authorized.getAsBoolean()) clearStaleExternalMenuTracking(companion, level);
+            String state = (click.delta() > 0 || !click.issued()) && click.cursor() > 0 ? "cursor_pending"
+                : click.issued() ? "unconfirmed" : "interrupted";
             String op = exec.recordOp(dir, click.issued() ? EffectsState.UNKNOWN : EffectsState.NONE,
-                remaining, 0, click.failure(), currentTick, item);
+                remaining, click.delta(), click.failure(), currentTick, item);
             exec.journal.recordSupply(exec.stepState.activeJobId,
-                new SupplyProgress(step.id(), dir, label, requestedCount, moved, click.issued() ? "unconfirmed" : "interrupted"));
+                new SupplyProgress(step.id(), dir, label, requestedCount, moved, state, concrete, click.cursor()));
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 click.failure() + ". Inspect the menu and cursor before continuing.", op));
         }
 
-        moved += click.delta();
         boolean partial = click.finished() && moved < requestedCount;
         String state = !click.finished() ? "moving" : partial ? transfer.reason() : "satisfied";
-        String concrete = previous == null || item.equals(previous.concreteItem()) ? item : "";
         String detail = "Transferred " + moved + "/" + requestedCount + " " + label + " (" + dir + ", " + state
             + ", clicks=" + click.clicks() + ", cursor=" + click.cursor() + ")";
         String op = exec.recordOp(dir, EffectsState.CONFIRMED, partial ? remaining : click.delta(), click.delta(),
             detail, currentTick, item);
         exec.journal.recordSupply(exec.stepState.activeJobId,
-            new SupplyProgress(step.id(), dir, label, requestedCount, moved, state, concrete));
+            new SupplyProgress(step.id(), dir, label, requestedCount, moved, state, concrete, click.cursor()));
         if (click.finished()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, detail, op));
         }

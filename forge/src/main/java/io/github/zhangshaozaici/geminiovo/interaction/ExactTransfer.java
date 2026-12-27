@@ -212,35 +212,74 @@ public final class ExactTransfer {
     public Click next(CompanionPlayer player, BooleanSupplier authorized, BooleanSupplier stopped) {
         if (clicks >= route.size()) throw new IllegalStateException("No pending transfer input");
         Press press = route.get(clicks);
-        if (!live(player, authorized) || !eligible(player, press)) {
-            return abort(press, false, "Menu, access or slot rules changed", null);
+        if (!live(player, authorized)) {
+            return abort(press, false, "Menu or access changed", -1);
+        }
+        if (!eligible(player, press)) {
+            return abort(press, false, "Slot rules changed", live(player, authorized) ? menu.getCarried().getCount() : -1);
         }
         var before = MenuTransfers.captureAllMenuSlotCounts(player, generation());
-        if (!sameLayout(before) || !expected.slots().equals(before.slots()) || expected.carriedDiffersFrom(before)
-            || !live(player, authorized) || stopped.getAsBoolean()) {
-            return abort(press, false, "Stopped or menu contents changed before click", null);
+        if (!sameLayout(before) || !live(player, authorized)) {
+            return abort(press, false, "Menu, access or slot mapping changed before click", -1);
+        }
+        if (!expected.slots().equals(before.slots()) || expected.carriedDiffersFrom(before) || stopped.getAsBoolean()) {
+            return abort(press, false, "Stopped or menu contents changed before click", before.carriedCount());
         }
 
+        player.forgetCursorReturn();
         menu.clicked(press.slot, press.button, press.type, player);
         clicks++;
         if (player.containerMenu == menu) menu.broadcastChanges();
         if (!live(player, authorized)) {
-            return abort(press, true, "Menu, access or slot mapping changed during click", null);
+            return abort(press, true, "Menu, access or slot mapping changed during click", -1);
         }
         var after = MenuTransfers.captureAllMenuSlotCounts(player, generation());
         ClickDiff diff = MenuTransfers.diffTransfer(before, after, !take, press.variant.itemId());
-        if (!sameLayout(after) || !diff.reconciled() || !asPlanned(press, before, after, diff)) {
-            return abort(press, true, "Unexpected slot or cursor change", diff);
+        if (!sameLayout(after)) {
+            return abort(press, true, "Menu slot mapping changed during click", -1);
+        }
+        boolean verified = diff.reconciled() && matchesEndpoints(press, before, after, diff);
+        if (!verified || diff.srcDelta() != press.sourceDelta || diff.dstDelta() != press.destDelta) {
+            // A mod can handle the native pickup and deposit items itself. Do not follow the
+            // remaining route, but credit a conserved transfer to the reserved destination.
+            int received = verified && diff.srcDelta() <= 0 ? Math.max(0, diff.dstDelta()) : 0;
+            route.clear();
+            return new Click(true, press.variant.itemId(), received, after.carriedCount(), false,
+                "Unexpected slot or cursor change", diff, clicks);
         }
         expected = after;
         return new Click(true, press.variant.itemId(), press.destDelta, after.carriedCount(), clicks == route.size(),
             "", diff, clicks);
     }
 
-    private Click abort(Press press, boolean issued, String failure, @Nullable ClickDiff diff) {
+    private boolean matchesEndpoints(Press press, MenuSnapshot before, MenuSnapshot after, ClickDiff diff) {
+        if (diff.srcDelta() + diff.dstDelta() + diff.carriedDelta() != 0
+            || before.carriedCount() > 0 && !press.variant.equals(ItemVariantKey.of(before.carried()))
+            || after.carriedCount() > 0 && !press.variant.equals(ItemVariantKey.of(after.carried()))) return false;
+        // A pickup press has no destination of its own. Only its preflighted deposit is authorized.
+        int destination = press.dest;
+        for (int i = clicks; diff.dstDelta() > 0 && destination < 0 && i < route.size() && route.get(i).source == press.source; i++) {
+            destination = route.get(i).dest;
+        }
+        if (destination < 0 && diff.dstDelta() != 0) return false;
+        Cell source = before.cells().get(press.source);
+        Cell target = before.cells().get(destination);
+        for (var change : diff.changedSlots().entrySet()) {
+            int index = change.getKey();
+            Cell cell = before.cells().get(index);
+            int delta = source.equals(cell) ? diff.srcDelta() : target != null && target.equals(cell) ? diff.dstDelta() : 0;
+            var old = before.slots().get(index);
+            var now = change.getValue();
+            if (delta == 0 || now.count() - old.count() != delta
+                || !MenuTransfers.isEmptySlot(old) && !press.variant.equals(ItemVariantKey.of(old))
+                || !MenuTransfers.isEmptySlot(now) && !press.variant.equals(ItemVariantKey.of(now))) return false;
+        }
+        return true;
+    }
+
+    private Click abort(Press press, boolean issued, String failure, int cursor) {
         route.clear();
-        return new Click(issued, press.variant.itemId(), 0, diff == null ? -1 : expected.carriedCount() + diff.carriedDelta(),
-            false, failure, diff, clicks);
+        return new Click(issued, press.variant.itemId(), 0, cursor, false, failure, null, clicks);
     }
 
     private boolean live(CompanionPlayer player, BooleanSupplier authorized) {
@@ -313,22 +352,4 @@ public final class ExactTransfer {
         return handler.getClass() == InvWrapper.class || handler.getClass() == PlayerMainInvWrapper.class;
     }
 
-    private static boolean asPlanned(Press press, MenuSnapshot before, MenuSnapshot after, ClickDiff diff) {
-        if (diff.srcDelta() != press.sourceDelta || diff.dstDelta() != press.destDelta
-            || diff.carriedDelta() != -press.sourceDelta - press.destDelta
-            || !after.carriedItemId().equals("minecraft:air") && !press.variant.equals(ItemVariantKey.of(after.carried()))) {
-            return false;
-        }
-        var source = before.cells().get(press.source);
-        var target = before.cells().get(press.dest);
-        for (var entry : diff.changedSlots().entrySet()) {
-            int index = entry.getKey();
-            Cell cell = before.cells().get(index);
-            int delta = source.equals(cell) ? press.sourceDelta : target != null && target.equals(cell) ? press.destDelta : 0;
-            var current = entry.getValue();
-            if (delta == 0 || current.count() - before.slots().get(index).count() != delta
-                || !MenuTransfers.isEmptySlot(current) && !press.variant.equals(ItemVariantKey.of(current))) return false;
-        }
-        return true;
-    }
 }
