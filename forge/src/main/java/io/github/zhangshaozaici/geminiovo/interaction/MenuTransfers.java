@@ -1072,37 +1072,6 @@ public final class MenuTransfers {
         @Nullable BooleanSupplier canContinue,
         MenuTargets targets, @Nullable String viewId
     ) {
-        return executeMenuClickInternal(
-            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous, false, canContinue, targets, viewId
-        );
-    }
-
-    static ClickExecutionResult executeGuardedWorkstationClick(
-        CompanionPlayer companion,
-        int slotIndex,
-        int button,
-        ClickType clickType,
-        long expectedMenuGen,
-        long currentMenuGen,
-        @Nullable BooleanSupplier canContinue
-    ) {
-        return executeMenuClickInternal(
-            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, true, true, canContinue, null, null
-        );
-    }
-
-    private static ClickExecutionResult executeMenuClickInternal(
-        CompanionPlayer companion,
-        int slotIndex,
-        int button,
-        @Nullable ClickType clickType,
-        long expectedMenuGen,
-        long currentMenuGen,
-        boolean confirmAmbiguous,
-        boolean verifiedVanillaWorkstation,
-        @Nullable BooleanSupplier canContinue,
-        @Nullable MenuTargets targets, @Nullable String viewId
-    ) {
         ClickType effectiveType = clickType == null ? ClickType.PICKUP : clickType;
         AbstractContainerMenu menu = companion.containerMenu;
         int containerSlots = menu == null ? 0 : computeContainerSlotCount(menu, companion);
@@ -1110,27 +1079,14 @@ public final class MenuTransfers {
         if (singleClickErr != null) {
             return new ClickExecutionResult(false, false, containerSlots, singleClickErr, true, false, false);
         }
-        if (verifiedVanillaWorkstation) {
-            if (menu == null || menu == companion.inventoryMenu) {
-                return new ClickExecutionResult(false, false, containerSlots, "No container menu open", true, false, false);
-            }
-            if (button < 0 || slotIndex < 0 || slotIndex >= menu.slots.size()) {
-                return new ClickExecutionResult(false, false, containerSlots, "Invalid menu click slot or button", true, false, false);
-            }
-            if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
-                return new ClickExecutionResult(false, false, containerSlots,
-                    "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")", true, false, false);
-            }
-        } else {
-            MenuClickGateResult gate = checkMenuClickGate(
-                companion, slotIndex, button, effectiveType, expectedMenuGen, currentMenuGen, confirmAmbiguous
-            );
-            if (gate.ambiguousSlot()) {
-                return new ClickExecutionResult(false, false, containerSlots, gate.detail(), true, false, true);
-            }
-            if (!gate.allowed()) {
-                return new ClickExecutionResult(false, false, containerSlots, gate.detail(), true, false, false);
-            }
+        MenuClickGateResult gate = checkMenuClickGate(
+            companion, slotIndex, button, effectiveType, expectedMenuGen, currentMenuGen, confirmAmbiguous
+        );
+        if (gate.ambiguousSlot()) {
+            return new ClickExecutionResult(false, false, containerSlots, gate.detail(), true, false, true);
+        }
+        if (!gate.allowed()) {
+            return new ClickExecutionResult(false, false, containerSlots, gate.detail(), true, false, false);
         }
         if (canContinue != null && !canContinue.getAsBoolean()) {
             return new ClickExecutionResult(false, false, containerSlots, "Menu click revoked before click", true, false, false);
@@ -1138,9 +1094,9 @@ public final class MenuTransfers {
         int initialContainerId = menu.containerId;
         MenuSnapshot before = captureAllMenuSlotCounts(companion, currentMenuGen);
         boolean alreadySatisfied = isSwapAlreadySatisfied(menu, companion, before, slotIndex, button, effectiveType);
-        if (!verifiedVanillaWorkstation && (expectedMenuGen <= 0 || targets == null
+        if (expectedMenuGen <= 0 || targets == null
             || !targets.acceptsClick(companion, before, viewId, slotIndex, effectiveType == ClickType.PICKUP)
-            || canContinue == null || !canContinue.getAsBoolean())) {
+            || canContinue == null || !canContinue.getAsBoolean()) {
             return new ClickExecutionResult(false, false, containerSlots,
                 "Stale menu target or cursor. Observe the menu before clicking.", true, false, false);
         }
@@ -1152,7 +1108,7 @@ public final class MenuTransfers {
         }
         MenuSnapshot after = captureAllMenuSlotCounts(companion, sameWindow ? currentMenuGen : -1L);
         ClickDiff diff = diffClick(before, after, alreadySatisfied);
-        if (targets != null && diff.isVerifiedChange()) targets.advance(companion, before, after);
+        if (diff.isVerifiedChange()) targets.advance(companion, before, after);
         String detail = switch (diff.outcome()) {
             case VERIFIED_CHANGE -> "Menu click verified: " + diff.detail();
             case ALREADY_SATISFIED -> "Menu click already satisfied: " + diff.detail();

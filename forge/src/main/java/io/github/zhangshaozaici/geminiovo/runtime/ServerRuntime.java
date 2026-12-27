@@ -3277,7 +3277,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         for (var op : receipt.operations()) {
             if (op.effects() != EffectsState.UNKNOWN) continue;
             switch (op.kind()) {
-                case "menu_button", "take", "put" -> inspect = true;
+                case "menu_button", "take", "put", "smelt_collect" -> inspect = true;
                 default -> pending = true;
             }
         }
