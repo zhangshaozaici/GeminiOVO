@@ -33,7 +33,8 @@ public final class Probe123 {
     private void register(RegisterCommandsEvent event) {
         var command = LiteralArgumentBuilder.<CommandSourceStack>literal("probe123")
             .requires(c -> c.m_81373_() == null && c.m_6761_(4));
-        for (var op : List.of("inspect", "listen", "rewind", "replace", "overflow", "close", "select")) {
+        for (var op : List.of("inspect", "listen", "rewind", "replace", "overflow", "close", "select",
+                               "first", "reorder", "material", "duplicate")) {
             command.then(LiteralArgumentBuilder.<CommandSourceStack>literal(op).executes(c -> {
                 try {
                     System.out.println("PROBE123=" + inspect(c.getSource().m_81377_(), op));
@@ -77,6 +78,19 @@ public final class Probe123 {
             }
             menu.m_6366_(player, 1);
         }
+        if (op.equals("first")) {
+            menu.m_6366_(player, 0);
+            menu.m_38946_();
+        }
+        if (op.equals("reorder") && menu instanceof StonecutterMenu m)
+            java.util.Collections.swap(m.m_40339_(), 0, 1);
+        if (op.equals("duplicate") && menu instanceof StonecutterMenu m)
+            m.m_40339_().add(m.m_40339_().get(0));
+        if (op.equals("material")) {
+            if (menu instanceof StonecutterMenu m) m.m_38853_(0).m_5852_(new ItemStack(Items.f_42594_));
+            if (menu instanceof LoomMenu m) m.m_39895_().m_5852_(new ItemStack(Items.f_42494_));
+            menu.m_38946_();
+        }
         var result = new JsonObject();
         // A separate control case at the end of the book. Vanilla accepts next-page but clamps the page.
         if (op.equals("overflow") && menu instanceof LecternMenu m)
@@ -86,10 +100,31 @@ public final class Probe123 {
         if (menu instanceof LoomMenu m) {
             result.addProperty("selected", m.m_39891_());
             result.addProperty("rows", m.m_219995_().size());
+            if (m.m_39891_() >= 0 && m.m_39891_() < m.m_219995_().size()) {
+                var row = m.m_219995_().get(m.m_39891_());
+                result.addProperty("row", row.m_203543_().orElseThrow().m_135782_().toString());
+                var banner = m.m_39897_().m_7993_();
+                if (banner.m_41783_() != null) {
+                    var patterns = banner.m_41783_().m_128469_("BlockEntityTag").m_128437_("Patterns", 10);
+                    result.addProperty("pattern", patterns.m_128728_(patterns.size() - 1).m_128461_("Pattern"));
+                }
+                result.addProperty("banner", banner.m_41720_() == Items.f_42660_);
+            }
         }
         if (menu instanceof StonecutterMenu m) {
             result.addProperty("selected", m.m_40338_());
             result.addProperty("rows", m.m_40340_());
+            if (m.m_40340_() > 0) result.addProperty("first", m.m_40339_().get(0).m_6423_().toString());
+            if (m.m_40338_() >= 0 && m.m_40338_() < m.m_40340_())
+                result.addProperty("row", m.m_40339_().get(m.m_40338_()).m_6423_().toString());
+            var preview = m.m_38853_(1).m_7993_();
+            result.addProperty("slabs", preview.m_41720_() == Items.f_41922_ ? preview.m_41613_() : 0);
+        }
+        if (menu instanceof StonecutterMenu || menu instanceof LoomMenu) {
+            var bag = player.m_150109_();
+            int total = 0;
+            for (int i = 0; i < bag.m_6643_(); i++) total += bag.m_8020_(i).m_41613_();
+            result.addProperty("bag", total);
         }
         result.addProperty("cursor", menu.m_142621_().m_41613_());
         result.addProperty("changes", changes);

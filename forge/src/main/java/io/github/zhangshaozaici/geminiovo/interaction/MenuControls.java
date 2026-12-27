@@ -31,9 +31,42 @@ public final class MenuControls {
 
     private record View(String id, MenuSession.Snapshot window, Page page) {}
     @Nullable private View observed;
+    private record ListView(String version, MenuSession.Snapshot window, MenuChoices choices,
+                            MenuListQuery query, String id) {}
+    @Nullable private ListView listed;
 
     public void invalidate() {
         observed = null;
+        listed = null;
+    }
+
+    public Map<String, Object> list(CompanionPlayer player, MenuSession.Snapshot window, MenuListQuery query) {
+        if (!window.isExternalContainer()) return Map.of("source", query.source(), "state", "unreadable");
+        MenuChoices choices;
+        try {
+            choices = MenuChoices.read(player);
+        } catch (RuntimeException unavailable) {
+            invalidate();
+            return Map.of("source", query.source(), "state", "unreadable");
+        }
+        if (choices == null) return Map.of("source", query.source(), "state", "unsupported");
+        if (listed == null || !listed.window().sameMenuWindow(window) || !listed.choices().equals(choices)) {
+            listed = new ListView(UUID.randomUUID().toString(), window, choices, query, UUID.randomUUID().toString());
+        } else if (!listed.query().equals(query)) {
+            listed = new ListView(listed.version(), window, choices, query, UUID.randomUUID().toString());
+        }
+        var page = query.filter(choices.rows(), listed.version());
+        var out = page.payload();
+        out.put("kind", choices.kind());
+        out.put("menu_generation", window.menuGeneration());
+        out.put("container_id", window.containerId());
+        if (!"ready".equals(out.get("state"))) return out;
+        if (choices.selected() >= 0 && choices.selected() < choices.rows().size())
+            out.put("selected_row_id", choices.rows().get(choices.selected()).id());
+        boolean selectable = player.containerMenu.getCarried().isEmpty() && !page.uniqueRows().isEmpty();
+        out.put("operations", selectable ? List.of("select_row") : List.of());
+        if (selectable) out.put("control_view_id", listed.id());
+        return out;
     }
 
     public record Result(boolean succeeded, boolean issued, EffectsState effects, String detail) {
@@ -48,6 +81,8 @@ public final class MenuControls {
 
     public Result press(CompanionPlayer player, MenuSession.Snapshot window, PlanStepDto step,
                         BooleanSupplier authorized, BooleanSupplier stopped) {
+        if ("select_row".equals(step.rawExtras().get("control")))
+            return select(player, window, step, authorized, stopped);
         View view = observed;
         if (view == null || !view.id().equals(step.rawExtras().get("control_view_id"))
             || !view.window().sameMenuWindow(window) || step.expectedMenuGen() == null
@@ -88,6 +123,52 @@ public final class MenuControls {
         }
     }
 
+    private Result select(CompanionPlayer player, MenuSession.Snapshot window, PlanStepDto step,
+                          BooleanSupplier authorized, BooleanSupplier stopped) {
+        var view = listed;
+        if (view == null || !view.id().equals(step.rawExtras().get("control_view_id"))
+            || !view.window().sameMenuWindow(window) || step.expectedMenuGen() == null
+            || step.expectedMenuGen() != window.menuGeneration()
+            || !(step.rawExtras().get("page") instanceof Integer page) || page != view.query().pageNumber()
+            || !(step.rawExtras().get("row_id") instanceof String row))
+            return Result.blocked("Stale selection. Observe menu_list again");
+        var menu = player.containerMenu;
+        boolean issued = false;
+        try {
+            if (!authorized.getAsBoolean() || !menu.getCarried().isEmpty()) return Result.blocked("Menu unavailable");
+            var before = MenuChoices.read(player);
+            if (!view.choices().equals(before)) {
+                invalidate();
+                return Result.blocked("Menu list changed. Observe menu_list again");
+            }
+            int index = view.query().filter(before.rows(), view.version()).uniqueRows().getOrDefault(row, -1);
+            if (index < 0) return Result.blocked("Ambiguous row or outside the observed page");
+            if (before.selected() == index)
+                return before.verified(player, index)
+                    ? new Result(true, false, EffectsState.NONE, "Already selected row=" + row)
+                    : Result.blocked("Already selected but preview unavailable. Inspect the menu");
+            var inventory = MenuChoices.inventory(player);
+            if (stopped.getAsBoolean() || !authorized.getAsBoolean() || view != listed)
+                return Result.blocked("Stopped or menu invalid before select_row");
+            invalidate();
+            issued = true;
+            menu.clickMenuButton(player, index);
+            if (!authorized.getAsBoolean()) return Result.unknown("Menu changed after select_row. Inspect the menu");
+            var after = MenuChoices.read(player);
+            if (!menu.getCarried().isEmpty() || !inventory.equals(MenuChoices.inventory(player))
+                || !before.sameCandidates(after))
+                return Result.unknown("Menu, inventory or cursor changed after select_row. Inspect the menu");
+            if (after.verified(player, index))
+                return new Result(true, true, EffectsState.CONFIRMED,
+                    "select_row row=" + row + " preview=" + after.preview().itemId() + " x" + after.preview().count());
+            if (before.equals(after)) return new Result(false, true, EffectsState.NONE, "select_row unchanged");
+            return Result.unknown("Unexpected selection or preview. Inspect the menu");
+        } catch (RuntimeException unavailable) {
+            invalidate();
+            return issued ? Result.unknown("Cannot verify select_row. Inspect the menu") : Result.blocked("Menu unavailable");
+        }
+    }
+
     /** Called after the read gate. Getters establish the initial state even without a listener event. */
     public Map<String, Object> observe(CompanionPlayer player, MenuSession.Snapshot window, Map<Integer, Integer> data) {
         var menu = player.containerMenu;
@@ -103,7 +184,7 @@ public final class MenuControls {
             return Map.of("state", "available", "source", "menu", "control_view_id", observed.id(),
                 "page", page.number(), "page_count", page.count(), "operations", List.of("set_page"));
         }
-        invalidate();
+        observed = null;
         int size;
         if (menu.getClass() == StonecutterMenu.class) size = ((StonecutterMenu) menu).getNumRecipes();
         else if (menu.getClass() == LoomMenu.class) size = ((LoomMenu) menu).getSelectablePatterns().size();

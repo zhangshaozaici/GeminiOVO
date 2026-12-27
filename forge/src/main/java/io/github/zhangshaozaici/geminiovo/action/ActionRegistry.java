@@ -28,8 +28,13 @@ public final class ActionRegistry {
 
     /** Input shorthand only. Both spellings are normalized before validation and request deduplication. */
     public static String canonicalInputType(String type) {
+        if ("menu_button".equals(type)) return "menu_click";
         return "left_click_block".equals(type) ? "use_block" : type;
     }
+
+    private static final String MENU_CONTROLS = "For a named control (alias menu_button), copy control_view_id "
+        + "and expected_menu_gen (menu_generation). set_page uses menu.controls with a 1-based target page. "
+        + "select_row uses observe(scope=menu_list) with its page and row_id to select a preview only. Omit slot fields.";
 
     private record ActionMetadata(
         List<String> requiredParams,
@@ -234,20 +239,14 @@ public final class ActionRegistry {
         register(m, new ActionSpec(
             "menu_click", "container", true, true, false, true, false, false,
             ActionRegistry::validateMenuClick,
-            s -> withMenuClickDefaults(
+            s -> s.rawExtras().containsKey("control") ? s : withMenuClickDefaults(
                 s,
                 s.clickType() == null ? "PICKUP" : s.clickType().trim().toUpperCase(Locale.ROOT),
                 s.menuOrigin() == null ? null : s.menuOrigin().trim().toLowerCase(Locale.ROOT),
                 s.selfViewId() == null ? null : s.selfViewId().trim()
             ),
-            "Issue a guarded external container click (menu_generation + sync BEFORE/AFTER verification) or safe self-inventory SWAP (menu_origin='self', self_view_id, slot_index 9..35, button 0..8)."
-        ));
-        register(m, new ActionSpec(
-            "menu_button", "container", true, false, false, true, false, false,
-            ActionRegistry::validateMenuButton,
-            UnaryOperator.identity(),
-            "Use a named control from observe(scope=menu).menu.controls. set_page requests a 1-based page once. "
-                + "Include control_view_id and expected_menu_gen from that observation. For slot mouse buttons use menu_click."
+            "Issue a guarded external slot click (expected_menu_gen) or safe self-inventory SWAP "
+                + "(menu_origin='self', self_view_id, slot_index 9..35, button 0..8). " + MENU_CONTROLS
         ));
         register(m, new ActionSpec(
             "break_block", "world", false, false, true, true, true, false,
@@ -408,12 +407,13 @@ public final class ActionRegistry {
             List.of("condition", "max_iterations", "pos", "radius", "block_ids", "entity_type", "entity_uuid", "item_id", "item_tag", "dimension_id"),
             Map.of("max_iterations", 1), List.of(),
             Map.of("id", "lp1", "type", "loop", "max_iterations", 2, "body_steps", waitBody)));
-        md.put("menu_click", new ActionMetadata(List.of("slot_index"),
-            List.of("menu_origin", "self_view_id", "button", "click_type", "expected_menu_gen", "confirm_ambiguous"),
-            Map.of("click_type", "PICKUP"), List.of(),
+        md.put("menu_click", new ActionMetadata(List.of("slot_index|control"),
+            List.of("menu_origin", "self_view_id", "button", "click_type", "expected_menu_gen", "confirm_ambiguous",
+                "control_view_id", "page", "row_id"),
+            Map.of("click_type", "PICKUP"), List.of(List.of("slot_index", "control"), List.of("button", "control")),
             Map.of("id", "mc1", "type", "menu_click", "slot_index", 0, "button", 0, "click_type", "PICKUP", "expected_menu_gen", 1)));
         md.put("menu_button", new ActionMetadata(List.of("control", "expected_menu_gen", "control_view_id", "page"),
-            Map.of(), List.of(), Map.of("id", "mb1", "type", "menu_button", "control", "set_page",
+            List.of("row_id"), Map.of(), List.of(), Map.of("id", "mb1", "type", "menu_button", "control", "set_page",
                 "expected_menu_gen", 1, "control_view_id", "<observed>", "page", 2)));
         md.put("break_block", new ActionMetadata(List.of("pos"),
             List.of("face", "aim", "ensure", "item_id", "auto_approach", "auto_equip", "skip_if_air", "on_fail", "allow_clear", "allow_place"),
@@ -513,6 +513,7 @@ public final class ActionRegistry {
         String normalized = (query == null || query.isBlank()) ? null : query.trim().toLowerCase(Locale.ROOT);
         String canonical = canonicalInputType(normalized);
         boolean alias = !Objects.equals(canonical, normalized);
+        boolean menuAlias = "menu_button".equals(normalized);
         List<ActionSpec> selected = new ArrayList<>();
         if (normalized == null) {
             selected.addAll(REGISTRY.values());
@@ -530,7 +531,7 @@ public final class ActionRegistry {
         }
         List<Map<String, Object>> entries = new ArrayList<>(selected.size());
         for (ActionSpec spec : selected) {
-            ActionMetadata meta = METADATA.get(spec.type());
+            ActionMetadata meta = METADATA.get(menuAlias ? normalized : spec.type());
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("type", alias ? normalized : spec.type());
             if (alias) item.put("alias_for", canonical);
@@ -543,7 +544,7 @@ public final class ActionRegistry {
             item.put("required_params", meta.requiredParams());
             var defaults = new LinkedHashMap<>(meta.defaults());
             var optional = meta.optionalParams();
-            if (alias) {
+            if (alias && !menuAlias) {
                 var rightOnly = Set.of("use_ticks", "end_mode", "auto_equip");
                 optional = optional.stream().filter(k -> !rightOnly.contains(k)).toList();
                 defaults.keySet().removeAll(rightOnly);
@@ -561,11 +562,11 @@ public final class ActionRegistry {
                 entries.add(item);
                 continue;
             }
-            item.put("description", alias ? "Alias for use_block button=left. Tap once with the main hand. "
+            item.put("description", menuAlias ? MENU_CONTROLS : alias ? "Alias for use_block button=left. Tap once with the main hand. "
                 + "Instant mining requires break_budget." : spec.toolDescription());
             item.put("mutual_exclusions", meta.mutualExclusions());
             item.put("mutates_container", spec.mutatesContainer());
-            item.put("mutates_inventory", spec.mutatesInventory());
+            item.put("mutates_inventory", !menuAlias && spec.mutatesInventory());
             item.put("mutates_world", spec.mutatesWorld());
             item.put("mutates_entity", spec.mutatesEntity());
             item.put("unsafe_to_preempt", spec.unsafeToPreempt());
@@ -679,9 +680,13 @@ public final class ActionRegistry {
     }
 
     private static String validateMenuButton(PlanStepDto s) {
-        if (!"set_page".equals(s.rawExtras().get("control"))
-            || !(s.rawExtras().get("page") instanceof Integer page) || page < 1)
-            return "menu_button requires control=set_page and a positive page";
+        if (!(s.rawExtras().get("page") instanceof Integer page) || page < 1)
+            return "menu_button requires a positive page";
+        if ("select_row".equals(s.rawExtras().get("control"))) {
+            if (!(s.rawExtras().get("row_id") instanceof String row) || row.isBlank())
+                return "select_row requires an observed row_id";
+        } else if (!"set_page".equals(s.rawExtras().get("control")) || s.rawExtras().containsKey("row_id"))
+            return "Expected set_page or select_row with row_id";
         if (s.expectedMenuGen() == null || s.expectedMenuGen() < 1
             || !(s.rawExtras().get("control_view_id") instanceof String id) || id.isBlank())
             return "menu_button requires observed expected_menu_gen and control_view_id";
@@ -689,6 +694,11 @@ public final class ActionRegistry {
     }
 
     private static String validateMenuClick(PlanStepDto s) {
+        if (s.rawExtras().containsKey("control")) {
+            if (s.slotIndex() != null || s.button() != null || s.clickType() != null || s.menuOrigin() != null
+                || s.selfViewId() != null || s.targetPos() != null) return "Named controls cannot include slot fields";
+            return validateMenuButton(s);
+        }
         if (s.slotIndex() == null || s.slotIndex() < 0) {
             return "menu_click step '" + s.id() + "' requires non-negative slot_index";
         }
