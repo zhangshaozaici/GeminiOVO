@@ -345,6 +345,29 @@ final class MenuActionHandler {
         return new TickOutcome(StepExecutionStatus.IN_PROGRESS, detail, op);
     }
 
+    TickOutcome executeMenuButton(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {
+        var menu = companion.containerMenu;
+        var pos = exec.openContainerPos;
+        long generation = step.expectedMenuGen() == null ? 0 : step.expectedMenuGen();
+        if (menu == null || menu == companion.inventoryMenu || pos == null || generation <= 0
+            || generation != exec.openContainerMenuGen)
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Menu closed or stale generation"));
+        // A stop prevents a new input but must not suppress evidence for an input already issued.
+        BooleanSupplier authorized = () -> companion.containerMenu == menu && companion.isAlive() && !companion.isRemoved()
+            && exec.isOpenMenuAuthorizedForClick(level, companion, pos, generation) && menu.stillValid(companion);
+        if (!authorized.getAsBoolean()) {
+            if (exec.accessPolicy.checkContainerAccess(level, pos) != AccessPolicy.ContainerAccess.ALLOWED)
+                return exec.denyMenuAccess(companion, "Menu control access denied");
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Menu replaced or unavailable"));
+        }
+        var result = exec.menuSession.controls().press(companion, exec.menuSession.currentSnapshot(), step,
+            authorized, exec.isStoppedSupplier);
+        String op = result.issued() ? exec.recordOp("menu_button", result.effects(), 1, result.succeeded() ? 1 : 0,
+            result.detail(), currentTick) : "";
+        return exec.finishStep(companion, new TickOutcome(
+            result.succeeded() ? StepExecutionStatus.SUCCEEDED : StepExecutionStatus.FAILED, result.detail(), op));
+    }
+
     TickOutcome executeMenuClick(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {
         if (exec.isStoppedSupplier.getAsBoolean()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stopped before menu_click"));

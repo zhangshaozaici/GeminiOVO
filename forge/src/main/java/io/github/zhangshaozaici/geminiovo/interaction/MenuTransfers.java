@@ -723,7 +723,7 @@ public final class MenuTransfers {
         );
     }
 
-    private static Map<Integer, Integer> captureKnownMenuData(@Nullable AbstractContainerMenu menu) {
+    public static Map<Integer, Integer> captureKnownMenuData(@Nullable AbstractContainerMenu menu) {
         if (menu instanceof AbstractFurnaceMenu fm) {
             Map<Integer, Integer> data = new LinkedHashMap<>(3);
             data.put(0, fm.isLit() ? 1 : 0);
