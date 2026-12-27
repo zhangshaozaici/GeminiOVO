@@ -39,6 +39,10 @@ An uncounted `collect_drops` is a best-effort sweep. With `item_id` or `item_tag
 
 For `transfer_item`, `count` specifies how many to move. Use `allow_partial=false` to require enough source stock and matching destination space before clicking. Interruption can still leave confirmed moves. Check the latest `supply` in `plan_query` or the selected `job.supply` in `observe(scope="decision")`. Its `kind` distinguishes main stock (`inventory`) from net moves (`take` or `put`). Compare `target`, `confirmed` and `remaining` with the current inventory and `state`. A completed partial move can have a gap. For `unconfirmed`, inspect the current window, cursor and inventories before deciding anything. Only `delivery.received` counts pickups by the bound owner.
 
+An interrupted transfer can have `remaining=0` and still need attention. `supply.cursor_count` reports the last verified cursor size, omitted when unknown. For `next_action=inspect_menu`, inspect the live window and cursor before issuing another input. If closing the menu verifiably puts the same stack into the main inventory, the original job's `receipt_version` advances. `supply.returned_to_inventory` records that gain separately from `confirmed`.
+
+To check interruptions, add `mods/ironfurnaces-1.20.1-4.1.8.jar` to the Forge installation and run `node tools/verify-forge.mjs slots`. The witness interrupts native pickups and checks the inventories, cursor, same-job feedback, controller handoff and restart.
+
 ## Check local decisions
 
 Run `node tools/verify-forge.mjs owner` with the clean server setup above. Its release witness checks a fixed shortage, lost materials during execution, an already satisfied cell and a separate surplus pickup. Natural pickup still takes a stack as the game allows.

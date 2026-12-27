@@ -1112,6 +1112,7 @@ public final class MenuTransfers {
         int initialContainerId = menu.containerId;
         MenuSnapshot before = captureAllMenuSlotCounts(companion, currentMenuGen);
         boolean alreadySatisfied = isSwapAlreadySatisfied(menu, companion, before, slotIndex, button, effectiveType);
+        companion.forgetCursorReturn();
         menu.clicked(slotIndex, button, effectiveType, companion);
         boolean sameWindow = isSameLiveExternalMenu(companion, menu, initialContainerId);
         if (sameWindow) {

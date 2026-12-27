@@ -3101,6 +3101,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         out.put("receipt_version", snap.receiptVersion());
         out.put("receipt", visible.details() ? receiptToMap(snap.receipt()) : receiptToMap(snap.receipt(), visible));
         addTaskProgress(out, snap, visible.targets(), true);
+        String followUp = visible.targets() ? menuFollowUp(snap) : null;
+        if (followUp != null) out.put("next_action", followUp);
         if (visible.details()) out.put("decision_trace", decisionTraceToMap(snap.decisionTrace()));
         out.put("metrics", Map.of(
             "model_wakeups", snap.metrics().modelWakeups(),
@@ -3252,12 +3254,27 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         String next = deriveSummaryNextAction(snap, r.hasUnresolvedEffects() || !unresolved.isEmpty(),
             noEffect > 0 || r.deficitCount() > 0 || r.deliveredCount() < snap.deliveryTarget()
                 || r.supply() != null && r.supply().remaining() > 0);
-        // No subsequent packet or callback settles a synchronous button press.
-        if ("wait_for_evidence".equals(next) && snap.status().isSettled() && r.pendingUnknownCount() == 0
-            && !unresolved.isEmpty() && unresolved.stream().allMatch(op -> "menu_button".equals(op.kind())))
-            next = "inspect_menu";
-        out.put("next_action", next);
+        String followUp = menuFollowUp(snap);
+        out.put("next_action", followUp == null ? next : followUp);
         return out;
+    }
+
+    /** A synchronous menu input has no later acknowledgement. Other effects may still settle. */
+    @Nullable
+    private static String menuFollowUp(ActionControl.JobQuerySnapshot snap) {
+        var receipt = snap.receipt();
+        if (!snap.status().isSettled() || receipt == null) return null;
+        var supply = receipt.supply();
+        boolean inspect = supply != null && ("cursor_pending".equals(supply.state()) || "interrupted".equals(supply.state()));
+        boolean pending = receipt.pendingUnknownCount() > 0;
+        for (var op : receipt.operations()) {
+            if (op.effects() != EffectsState.UNKNOWN) continue;
+            switch (op.kind()) {
+                case "menu_button", "take", "put" -> inspect = true;
+                default -> pending = true;
+            }
+        }
+        return !inspect ? null : pending ? "wait_for_evidence" : "inspect_menu";
     }
 
     private static Map<String, Object> blockGoalFields(BlockGoals.Report report, boolean full) {
@@ -3350,9 +3367,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
         if (readable && snap.receipt() != null && snap.receipt().supply() != null) {
             var supply = snap.receipt().supply();
-            out.put("supply", Map.of("step_id", supply.stepId(), "kind", supply.kind(), "item", supply.item(),
+            var progress = new LinkedHashMap<String, Object>(Map.of("step_id", supply.stepId(), "kind", supply.kind(), "item", supply.item(),
                 "target", supply.target(), "confirmed", supply.confirmed(), "remaining", supply.remaining(),
                 "state", supply.state()));
+            if (supply.cursorCount() >= 0) progress.put("cursor_count", supply.cursorCount());
+            if (supply.returnedToInventory() > 0) progress.put("returned_to_inventory", supply.returnedToInventory());
+            out.put("supply", progress);
         }
         if (snap.receipt() == null) return;
         int delivered = snap.receipt().deliveredCount();

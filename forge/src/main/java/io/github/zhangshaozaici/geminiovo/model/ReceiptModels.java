@@ -313,9 +313,20 @@ public final class ReceiptModels {
         }
     }
 
-    /** Last supply decision. Pickup targets measure live main inventory, transfers measure verified moves. */
+    /** Last supply decision. A negative cursor count means unknown or inapplicable.
+     * Returning the cursor on close never increases the original transfer quantity. */
     public record SupplyProgress(String stepId, String kind, String item, int target, int confirmed,
-                                 String state, String concreteItem) {
+                                 String state, String concreteItem, int cursorCount, int returnedToInventory) {
+        public SupplyProgress(String stepId, String kind, String item, int target, int confirmed,
+                              String state, String concreteItem, int cursorCount) {
+            this(stepId, kind, item, target, confirmed, state, concreteItem, cursorCount, 0);
+        }
+
+        public SupplyProgress(String stepId, String kind, String item, int target, int confirmed,
+                              String state, String concreteItem) {
+            this(stepId, kind, item, target, confirmed, state, concreteItem, -1, 0);
+        }
+
         public SupplyProgress(String stepId, String kind, String item, int target, int confirmed, String state) {
             this(stepId, kind, item, target, confirmed, state, "");
         }
