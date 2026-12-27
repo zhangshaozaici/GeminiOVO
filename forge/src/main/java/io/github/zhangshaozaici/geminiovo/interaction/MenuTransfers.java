@@ -22,9 +22,8 @@ import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.items.IItemHandler;
 import net.minecraftforge.items.SlotItemHandler;
-import net.minecraftforge.items.wrapper.InvWrapper;
-import net.minecraftforge.items.wrapper.PlayerMainInvWrapper;
 
 import java.util.BitSet;
 import java.util.HashMap;
@@ -639,31 +638,29 @@ public final class MenuTransfers {
 
     /** The backing container proves ownership. Matching stack contents, indices or class names never do. */
     public static SlotOwner ownerOf(Slot slot, Container inventory) {
-        Cell cell = cellOf(slot, inventory);
-        if (cell == null) return SlotOwner.UNKNOWN;
-        return cell.backing() == inventory ? SlotOwner.PLAYER : SlotOwner.CONTAINER;
+        SlotBinding binding = SlotBinding.resolve(slot, inventory);
+        if (binding == null) return SlotOwner.UNKNOWN;
+        return binding.container() == inventory ? SlotOwner.PLAYER : SlotOwner.CONTAINER;
+    }
+
+    /** Neither a layout confirmation nor a known read owner proves a writable route. */
+    @Nullable
+    public static String slotWriteIssue(Slot slot, Container inventory, int menuIndex) {
+        SlotBinding binding = SlotBinding.resolve(slot, inventory);
+        if (binding == null) return unknownOwner(menuIndex);
+        if (!binding.writable()) return "Cannot verify the write path of slot " + menuIndex + ".";
+        return null;
+    }
+
+    @Nullable
+    public static Integer readSourceIndex(Slot slot, @Nullable IItemHandler handler) {
+        return handler == null ? null : SlotBinding.handlerIndex(slot, handler);
     }
 
     @Nullable
     public static Cell cellOf(Slot slot, Container inventory) {
-        Container backing = slot.container;
-        int index = slot.getContainerSlot();
-        if (slot instanceof SlotItemHandler wrapped) {
-            // SlotItemHandler.container is shared. A subclass can redirect both reads and writes.
-            if (slot.getClass() != SlotItemHandler.class) return null;
-            var handler = wrapped.getItemHandler();
-            if (handler.getClass() == InvWrapper.class) {
-                backing = ((InvWrapper) handler).getInv();
-            } else if (handler.getClass() == PlayerMainInvWrapper.class) {
-                backing = ((PlayerMainInvWrapper) handler).getInventoryPlayer();
-            } else {
-                return null;
-            }
-            if (index < 0 || index >= handler.getSlots()) return null;
-        } else if (backing == inventory && slot.getClass() != Slot.class) {
-            return null;
-        }
-        return index >= 0 && index < backing.getContainerSize() ? new Cell(backing, index) : null;
+        SlotBinding binding = SlotBinding.resolve(slot, inventory);
+        return binding == null ? null : new Cell(binding.container(), binding.index());
     }
 
     public static int slotLimit(Slot slot, ItemStack stack) {
@@ -674,7 +671,7 @@ public final class MenuTransfers {
     }
 
     private static String unknownOwner(int index) {
-        return "Cannot verify ownership of slot " + index + ". Reopen the menu or use another workstation.";
+        return "Cannot verify ownership of slot " + index + ".";
     }
 
     /** A transfer or workstation can touch several slots, including via native QUICK_MOVE. */
@@ -685,18 +682,18 @@ public final class MenuTransfers {
         var visible = new BitSet(inventory.items.size());
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
-            SlotOwner owner = ownerOf(slot, inventory);
-            if (owner == SlotOwner.UNKNOWN) return unknownOwner(i);
-            if (owner == SlotOwner.PLAYER && slot.isActive()) visible.set(slot.getContainerSlot());
+            String issue = slotWriteIssue(slot, inventory, i);
+            if (issue != null) return issue;
+            if (ownerOf(slot, inventory) == SlotOwner.PLAYER && slot.isActive()) visible.set(slot.getContainerSlot());
         }
         // A machine can expose a different container in place of a bag slot. Its stock cannot
         // establish that the companion has run out of ingredients or fuel.
         for (int i = 0; i < inventory.items.size(); i++) {
             if (!visible.get(i) && !inventory.items.get(i).isEmpty()) {
-                return "Cannot verify ownership of a menu slot for inventory index " + i + ". Reopen the menu.";
+                return "Cannot verify ownership of a menu slot for inventory index " + i + ".";
             }
         }
-        return visible.isEmpty() ? "Cannot verify inventory slot ownership. Reopen the menu or use another workstation." : null;
+        return visible.isEmpty() ? "Cannot verify inventory slot ownership." : null;
     }
 
     public static boolean isStructurallySafeStorageMenu(
@@ -709,9 +706,9 @@ public final class MenuTransfers {
         // Require uniform, reversible storage slots. A result, filter or fuel slot makes the layout ambiguous.
         Slot first = null;
         for (Slot slot : menu.slots) {
-            SlotOwner owner = ownerOf(slot, companion.getInventory());
-            if (owner == SlotOwner.PLAYER) continue;
-            if (owner == SlotOwner.UNKNOWN) return false;
+            SlotBinding binding = SlotBinding.resolve(slot, companion.getInventory());
+            if (binding == null || !binding.writable()) return false;
+            if (binding.container() == companion.getInventory()) continue;
             if (!slot.isActive() || !slot.mayPickup(companion) || slot.getMaxStackSize() <= 0) return false;
             if (first != null && (first.getClass() != slot.getClass() || first.container != slot.container)) return false;
             if (first instanceof SlotItemHandler previous && slot instanceof SlotItemHandler current
@@ -785,47 +782,42 @@ public final class MenuTransfers {
         return Map.of();
     }
 
-    /**
-     * Single source of truth for whether an external menu slot click should be blocked.
-     * Classifies slots structurally using container ownership, mayPickup, mayPlace, and
-     * getMaxStackSize so Iron Chests, Sophisticated Storage, drawers, crates, barrels,
-     * and machine output slots work without false AMBIGUOUS_SLOT freezes.
-     */
+    /** Hard blockers take precedence over any layout confirmation. */
+    @Nullable
+    public static String clickBlocker(CompanionPlayer companion, AbstractContainerMenu menu,
+                                      int slotIndex, ClickType type) {
+        Slot slot = menu.slots.get(slotIndex);
+        String issue = slotWriteIssue(slot, companion.getInventory(), slotIndex);
+        if (issue != null) return issue;
+        if (!slot.isActive()) return "Slot " + slotIndex + " is inactive";
+        if (type == ClickType.PICKUP) {
+            ItemStack carried = menu.getCarried();
+            if (!carried.isEmpty() && !slot.mayPlace(carried)) return "Slot " + slotIndex + " disallows placement";
+            if (slot.getItem().isEmpty() && !carried.isEmpty()) return null;
+        }
+        if (!slot.mayPickup(companion)) return "Slot " + slotIndex + " disallows pickup";
+        return null;
+    }
+
     @Nullable
     public static String classifyExternalSlotGateReason(
-        CompanionPlayer companion,
-        AbstractContainerMenu menu,
-        int slotIndex,
-        @Nullable ClickType clickType,
-        boolean safeStorage
+        CompanionPlayer companion, AbstractContainerMenu menu, int slotIndex,
+        @Nullable ClickType clickType, boolean safeStorage
     ) {
         if (slotIndex < 0 || slotIndex >= menu.slots.size()) {
             return "Menu slot index out of bounds: " + slotIndex;
         }
-        ClickType effType = clickType == null ? ClickType.PICKUP : clickType;
-        Slot slot = menu.slots.get(slotIndex);
-        SlotOwner owner = ownerOf(slot, companion.getInventory());
-        if (owner == SlotOwner.UNKNOWN) return unknownOwner(slotIndex);
-        if (effType == ClickType.QUICK_MOVE && !safeStorage) {
-            return "QUICK_MOVE has no verified storage destination in " + menu.getClass().getSimpleName();
-        }
-        if (owner == SlotOwner.PLAYER) return null;
-        boolean canPickup = slot.mayPickup(companion);
-        ItemStack carried = menu.getCarried();
-        boolean canPlaceCarried = !carried.isEmpty() && slot.mayPlace(carried);
-        if (effType == ClickType.QUICK_MOVE && !canPickup) {
-            return "Slot " + slotIndex + " disallows pickup in " + menu.getClass().getSimpleName();
-        }
-        if (effType == ClickType.PICKUP && !canPickup && !canPlaceCarried) {
-            return "Slot " + slotIndex + " disallows pickup and placing held cursor item in " + menu.getClass().getSimpleName();
-        }
-        if (effType == ClickType.SWAP
-            || effType == ClickType.THROW
-            || effType == ClickType.PICKUP_ALL
-            || effType == ClickType.QUICK_CRAFT) {
-            if (!safeStorage) {
-                return effType.name() + " click on non-interactive menu " + menu.getClass().getSimpleName();
-            }
+        ClickType type = clickType == null ? ClickType.PICKUP : clickType;
+        String blocker = clickBlocker(companion, menu, slotIndex, type);
+        return blocker != null ? blocker : layoutIssue(companion, menu, slotIndex, type, safeStorage);
+    }
+
+    @Nullable
+    public static String layoutIssue(CompanionPlayer companion, AbstractContainerMenu menu,
+                                      int slotIndex, ClickType type, boolean safeStorage) {
+        if (safeStorage || type == ClickType.PICKUP) return null;
+        if (type == ClickType.QUICK_MOVE || !isPlayerInventorySlot(menu.slots.get(slotIndex), companion)) {
+            return "Unconfirmed layout for " + type.name() + " in " + menu.getClass().getSimpleName();
         }
         return null;
     }
@@ -885,7 +877,9 @@ public final class MenuTransfers {
         }
         Slot mainSlot = menu.slots.get(slotIndex);
         Slot hotbarSlot = menu.slots.get(hotbarMenuSlot);
-        if (!isPlayerInventorySlot(mainSlot, companion) || !isPlayerInventorySlot(hotbarSlot, companion)) {
+        if (!isPlayerInventorySlot(mainSlot, companion) || !isPlayerInventorySlot(hotbarSlot, companion)
+            || slotWriteIssue(mainSlot, companion.getInventory(), slotIndex) != null
+            || slotWriteIssue(hotbarSlot, companion.getInventory(), hotbarMenuSlot) != null) {
             return MenuClickGateResult.reject("Self inventory SWAP target slots do not belong to companion inventory");
         }
         if (!mainSlot.mayPickup(companion) || !hotbarSlot.mayPickup(companion)) {
@@ -988,9 +982,9 @@ public final class MenuTransfers {
             return MenuClickGateResult.reject("Menu slot " + slotIndex + " is inactive");
         }
         boolean scopedConfirm = confirmAmbiguous && expectedMenuGen > 0L && expectedMenuGen == currentMenuGen;
-        if (ownerOf(menu.slots.get(slotIndex), companion.getInventory()) == SlotOwner.UNKNOWN) {
-            return MenuClickGateResult.ambiguous(unknownOwner(slotIndex));
-        }
+        ClickType type = clickType == null ? ClickType.PICKUP : clickType;
+        String blocker = clickBlocker(companion, menu, slotIndex, type);
+        if (blocker != null) return MenuClickGateResult.ambiguous(blocker);
         if (clickType == ClickType.QUICK_MOVE || clickType == ClickType.PICKUP_ALL || clickType == ClickType.SWAP) {
             if (hasInactiveSlot(menu)) {
                 return MenuClickGateResult.ambiguous(clickType + " could affect an inactive menu slot");
@@ -999,7 +993,7 @@ public final class MenuTransfers {
             if (issue != null) return MenuClickGateResult.ambiguous(issue);
         }
         if (!scopedConfirm) {
-            String reason = classifyExternalSlotGateReason(companion, menu, slotIndex, clickType,
+            String reason = layoutIssue(companion, menu, slotIndex, type,
                 isStructurallySafeStorageMenu(menu, companion));
             if (reason != null) {
                 if (confirmAmbiguous) {

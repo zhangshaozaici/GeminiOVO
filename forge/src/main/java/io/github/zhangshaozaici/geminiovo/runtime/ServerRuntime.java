@@ -2493,6 +2493,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 sm.put("may_place_carried", sl.mayPlaceCarried());
                 sm.put("may_place_held", sl.mayPlaceHeld());
                 sm.put("slot_class", sl.slotClass());
+                if (sl.sourceSlot() != null) {
+                    sm.put("read_source", "block_item_handler");
+                    sm.put("source_slot", sl.sourceSlot());
+                }
+                if (sl.blockedReason() != null) sm.put("blocked_reason", sl.blockedReason());
                 if (sl.confirmReason() != null) {
                     sm.put("confirm_reason", sl.confirmReason());
                 }
@@ -2505,6 +2510,9 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             menuObs.dataSlots().forEach((k, v) -> dataSlotMap.put(String.valueOf(k), v));
             Map<String, Object> mMap = new LinkedHashMap<>();
             mMap.put("menu_open", menuObs.menuOpen());
+            if (menuObs.blockedReason() != null) mMap.put("blocked_reason", menuObs.blockedReason());
+            if (menuObs.transferBlockedReason() != null)
+                mMap.put("transfer_blocked_reason", menuObs.transferBlockedReason());
             mMap.put("container_id", menuObs.containerId());
             mMap.put("menu_generation", menuObs.menuGeneration());
             mMap.put("open_pos", menuObs.openPos() == null ? null : posToMap(menuObs.openPos()));
