@@ -17,7 +17,7 @@ const dependencies = [
   "ftb-quests-forge-2001.4.21", "item-filters-forge-2001.1.0-build.59", "ftb-xmod-compat-forge-2.1.3"
 ].map(name => name + ".jar");
 
-async function compileWitness(dir, argsFile, version, folder, witness) {
+async function compileWitness(dir, argsFile, version, folder, witness, apiJar) {
   const options = await readFile(path.join(dir, argsFile), "utf8");
   const legacy = options.match(/^-DlegacyClassPath=(.+)$/m)?.[1].trim();
   const mappings = options.match(/^--fml.mcpVersion (.+)$/m)?.[1].trim();
@@ -25,6 +25,7 @@ async function compileWitness(dir, argsFile, version, folder, witness) {
   const server = version("minecraft_version") + "-" + mappings;
   const build = version("minecraft_version") + "-" + version("forge_version");
   const classes = [
+    ...(apiJar ? [apiJar] : []),
     legacy, "mods/*", "libraries/net/minecraft/server/" + server + "/server-" + server + "-srg.jar",
     ...["forge", "fmlcore", "javafmllanguage", "fmlloader"].map(name =>
       "libraries/net/minecraftforge/" + name + "/" + build + "/*")
@@ -36,7 +37,7 @@ async function compileWitness(dir, argsFile, version, folder, witness) {
   const settings = { cwd: dir, windowsHide: true, stdio: "inherit" };
   execFileSync(jdk("javac"), ["-cp", classes, "-proc:none", "-encoding", "UTF-8",
     "-d", "witness", path.join(folder, witness + ".java"),
-    ...(witness === "Probe106" ? [path.join(folder, "Cells116.java"), path.join(folder, "Exact119.java")] : []),
+    ...(witness === "Probe106" ? ["Cells116", "Exact119", "Settle120", "Direct118"].map(id => path.join(folder, id + ".java")) : []),
     ...(witness === "Probe117" ? [path.join(folder, "Hands122.java")] : []),
     ...(["Probe88", "Probe107", "Probe112"].includes(witness) ? [path.join(fixture, "Local.java")] : [])], settings);
   execFileSync(jdk("jar"), ["cf", "mods/" + witness.toLowerCase() + ".jar", "-C", "witness", "."], settings);
@@ -53,14 +54,15 @@ export async function verifyReleaseServers(ctx) {
   const source = path.resolve(process.env[env]);
   const held = ctx.mode === "held";
   const wrappers = ctx.mode === "wrappers";
-  const required = wrappers ? [
-    "mcjtylib-1.20-8.0.7.jar", "pipez-forge-1.20.1-1.2.26.jar", "rftoolsbase-1.20-5.0.6.jar",
-    "rftoolspower-1.20-6.0.2.jar", "rftoolsstorage-1.20-5.0.3.jar",
+  const remote = ctx.mode === "remote";
+  const scanner = ["mcjtylib-1.20-8.0.7.jar", "rftoolsbase-1.20-5.0.6.jar", "rftoolsstorage-1.20-5.0.3.jar"];
+  const required = remote ? scanner : wrappers ? [
+    ...scanner, "pipez-forge-1.20.1-1.2.26.jar", "rftoolspower-1.20-6.0.2.jar",
     "sophisticatedcore-1.20.1-1.3.21.1676.jar", "sophisticatedstorage-1.20.1-1.4.37.1645.jar"
   ] : quests ? dependencies : ctx.mode === "tap" ?
     ["functionalstorage-1.20.1-1.2.13.jar", "titanium-1.20.1-3.8.34.jar"] : ctx.mode === "slots" ? ["ironfurnaces-1.20.1-4.1.8.jar"] : held ?
     ["Cucumber-1.20.1-7.0.16.jar", "MysticalAgriculture-1.20.1-7.0.23.jar"] : [];
-  const witness = wrappers ? "Probe117" : ctx.mode === "controls" ? "Probe123" : ctx.mode === "supply" ? "Probe107" : teams ? "Probe112" : quests ? "Probe88" : ctx.mode === "slots" ? "Probe106" : "Probe103";
+  const witness = remote ? "Probe125" : wrappers ? "Probe117" : ctx.mode === "controls" ? "Probe123" : ctx.mode === "supply" ? "Probe107" : teams ? "Probe112" : quests ? "Probe88" : ctx.mode === "slots" ? "Probe106" : "Probe103";
   const prefix = witness.toUpperCase() + "=";
   const build = version("minecraft_version") + "-" + version("forge_version");
   const argsFile = "libraries/net/minecraftforge/forge/" + build + "/" + (win ? "win" : "unix") + "_args.txt";
@@ -154,8 +156,9 @@ export async function verifyReleaseServers(ctx) {
           if (name === "modded") {
             for (const file of required) await copyFile(path.join(source, "mods", file), path.join(mods, file));
           }
-          const probes = wrappers ? "../owner/wrappers/" : ctx.mode === "controls" ? "../owner/controls/" : ctx.mode === "supply" ? "../owner/supply/" : ctx.mode === "slots" ? "../owner/slots/" : "../owner/";
-          await compileWitness(folder, argsFile, version, fileURLToPath(new URL(probes, import.meta.url)), witness);
+          const probes = remote ? "../owner/remote/" : wrappers ? "../owner/wrappers/" : ctx.mode === "controls" ? "../owner/controls/" : ctx.mode === "supply" ? "../owner/supply/" : ctx.mode === "slots" ? "../owner/slots/" : "../owner/";
+          await compileWitness(folder, argsFile, version, fileURLToPath(new URL(probes, import.meta.url)), witness,
+            remote ? path.join(root, "build", "libs", jar) : undefined);
         }
         await writeFile(path.join(mods, jar), release);
       } else {
@@ -240,6 +243,10 @@ export async function verifyReleaseServers(ctx) {
       await verifyBriefFeedback(flags);
     });
   }
+  if (remote) {
+    const { verifyRemote } = await import("../owner/remote.mjs");
+    return run("modded", verifyRemote);
+  }
   if (wrappers) {
     const { verifyWrappers } = await import("../owner/wrappers.mjs");
     const { verifyOpening } = await import("../owner/opening.mjs");
@@ -254,11 +261,15 @@ export async function verifyReleaseServers(ctx) {
   }
   if (ctx.mode === "slots") {
     const { verifySmelt } = await import("../owner/smelt.mjs");
+    const { verifyDirected } = await import("../owner/directed.mjs");
     const { verifySlots } = await import("../owner/slots.mjs");
     const { verifyExact } = await import("../owner/exact.mjs");
+    const { verifySettlement } = await import("../owner/settlement.mjs");
     const { verifyCells } = await import("../owner/cells.mjs");
     return run("modded", async flags => {
       await verifySmelt(flags);
+      await verifySettlement(flags);
+      await verifyDirected(flags);
       await verifyExact(flags);
       await verifyCells(flags);
       await verifySlots(flags);

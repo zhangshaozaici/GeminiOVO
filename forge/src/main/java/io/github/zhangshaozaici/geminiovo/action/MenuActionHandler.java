@@ -229,6 +229,10 @@ final class MenuActionHandler {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 "Dimension mismatch for transfer_item (expected=" + step.dimensionId() + ", current=" + curDim + ")"));
         }
+        String view = (String) step.rawExtras().get("slot_view_id");
+        if (view != null && !pos.equals(exec.openContainerPos)) {
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Stale transfer menu origin"));
+        }
         AccessPolicy.ContainerAccess access = exec.accessPolicy.checkContainerAccess(level, pos);
         if (access != AccessPolicy.ContainerAccess.ALLOWED) {
             exec.closeOpenContainer(companion);
@@ -291,8 +295,16 @@ final class MenuActionHandler {
         int moved = previous == null ? 0 : previous.moved();
         int remaining = requestedCount - moved;
         if (transfer == null) {
-            TickOutcome blocked = checkTransferSlots(companion);
-            if (blocked != null) return blocked;
+            int from = -1, to = -1;
+            if (view == null) {
+                TickOutcome blocked = checkTransferSlots(companion);
+                if (blocked != null) return blocked;
+            } else {
+                from = (int) step.rawExtras().get("source_slot");
+                to = (int) step.rawExtras().get("destination_slot");
+                String issue = MenuTransfers.directedIssue(companion, from, to, "take".equals(dir));
+                if (issue != null) return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT, issue));
+            }
             if (!MenuTransfers.isStructurallySafeStorageMenu(companion.containerMenu, companion)
                 && !(Boolean.TRUE.equals(step.confirmAmbiguous()) && expectedMenuGen > 0L)) {
                 return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT,
@@ -300,7 +312,11 @@ final class MenuActionHandler {
                         + " blocked transfer_item (confirm_ambiguous=true with matching expected_menu_gen required)"));
             }
             transfer = ExactTransfer.plan(companion, "take".equals(dir), remaining, allowPartial,
-                stack -> ActionExecutor.matchesDropFilter(stack, step.itemId(), step.itemTag()), -1, -1, effectiveExpectedGen);
+                stack -> ActionExecutor.matchesDropFilter(stack, step.itemId(), step.itemTag()), from, to, effectiveExpectedGen);
+            if (view != null && !exec.menuSession.targets().accepts(companion, transfer.snapshot(), view)) {
+                return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
+                    "Stale transfer target or cursor. Observe the menu again."));
+            }
             if (transfer.movable() == 0) {
                 String shortage = transfer.reason();
                 exec.journal.recordSupply(exec.stepState.activeJobId,
@@ -327,28 +343,43 @@ final class MenuActionHandler {
         long effectiveExpectedGen = transfer.generation();
         BooleanSupplier authorized = () -> companion.isAlive() && !companion.isRemoved()
             && exec.isOpenMenuAuthorizedForClick(level, companion, pos, effectiveExpectedGen);
+        var before = transfer.snapshot();
         var click = transfer.next(companion, authorized, exec.isStoppedSupplier);
         String item = click.item();
+        moved += click.delta();
+        String concrete = previous == null || item.equals(previous.concreteItem()) ? item : "";
+        if (click.cursor() > 0 && (click.failure().isEmpty() || click.delta() > 0)) {
+            String jobId = exec.stepState.activeJobId;
+            var window = companion.containerMenu;
+            var slots = List.copyOf(window.slots);
+            int held = click.cursor();
+            companion.watchCursorReturn(() -> pos.equals(exec.openContainerPos)
+                && exec.openContainerMenuGen == effectiveExpectedGen && window.slots.equals(slots)
+                && MenuSession.canInspectExternalMenu(window, exec.accessPolicy, companion.serverLevel(),
+                    pos, curDim, effectiveExpectedGen, exec.evidenceBus),
+                () -> exec.journal.onCursorReturned(jobId, step.id(), held));
+        }
         if (!click.failure().isEmpty()) {
             if (!authorized.getAsBoolean()) clearStaleExternalMenuTracking(companion, level);
+            String state = (click.delta() > 0 || !click.issued()) && click.cursor() > 0 ? "cursor_pending"
+                : click.issued() ? "unconfirmed" : "interrupted";
             String op = exec.recordOp(dir, click.issued() ? EffectsState.UNKNOWN : EffectsState.NONE,
-                remaining, 0, click.failure(), currentTick, item);
+                remaining, click.delta(), click.failure(), currentTick, item);
             exec.journal.recordSupply(exec.stepState.activeJobId,
-                new SupplyProgress(step.id(), dir, label, requestedCount, moved, click.issued() ? "unconfirmed" : "interrupted"));
+                new SupplyProgress(step.id(), dir, label, requestedCount, moved, state, concrete, click.cursor()));
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED,
                 click.failure() + ". Inspect the menu and cursor before continuing.", op));
         }
 
-        moved += click.delta();
+        exec.menuSession.targets().advance(companion, before, transfer.snapshot());
         boolean partial = click.finished() && moved < requestedCount;
         String state = !click.finished() ? "moving" : partial ? transfer.reason() : "satisfied";
-        String concrete = previous == null || item.equals(previous.concreteItem()) ? item : "";
         String detail = "Transferred " + moved + "/" + requestedCount + " " + label + " (" + dir + ", " + state
             + ", clicks=" + click.clicks() + ", cursor=" + click.cursor() + ")";
         String op = exec.recordOp(dir, EffectsState.CONFIRMED, partial ? remaining : click.delta(), click.delta(),
             detail, currentTick, item);
         exec.journal.recordSupply(exec.stepState.activeJobId,
-            new SupplyProgress(step.id(), dir, label, requestedCount, moved, state, concrete));
+            new SupplyProgress(step.id(), dir, label, requestedCount, moved, state, concrete, click.cursor()));
         if (click.finished()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, detail, op));
         }
@@ -463,6 +494,8 @@ final class MenuActionHandler {
                 "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")"));
         }
         long effectiveExpectedGen = expectedMenuGen > 0L ? expectedMenuGen : exec.openContainerMenuGen;
+        if (step.targetPos() != null && !step.targetPos().equals(exec.openContainerPos))
+            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, "Menu origin changed before click"));
         if (!exec.isOpenMenuAuthorizedForClick(level, companion, exec.openContainerPos, effectiveExpectedGen)) {
             if (exec.openContainerPos != null
                 && exec.accessPolicy.checkContainerAccess(level, exec.openContainerPos) == AccessPolicy.ContainerAccess.ALLOWED) {
@@ -486,7 +519,8 @@ final class MenuActionHandler {
         BooleanSupplier revoked = menuRevoked(level, companion, exec.openContainerPos, effectiveExpectedGen);
         BooleanSupplier canContinue = () -> !revoked.getAsBoolean();
         MenuTransfers.ClickExecutionResult clickRes = MenuTransfers.executeMenuClick(
-            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue
+            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue,
+            exec.menuSession.targets(), (String) step.rawExtras().get("slot_view_id")
         );
         if (clickRes.ambiguousSlot()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.AMBIGUOUS_SLOT, clickRes.detail()));
