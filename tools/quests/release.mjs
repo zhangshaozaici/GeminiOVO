@@ -260,6 +260,7 @@ export async function verifyReleaseServers(ctx) {
     return run("plain", verifyControls);
   }
   if (ctx.mode === "slots") {
+    const { verifySafeClicks } = await import("../owner/safe-clicks.mjs");
     const { verifySmelt } = await import("../owner/smelt.mjs");
     const { verifyDirected } = await import("../owner/directed.mjs");
     const { verifySlots } = await import("../owner/slots.mjs");
@@ -267,6 +268,7 @@ export async function verifyReleaseServers(ctx) {
     const { verifySettlement } = await import("../owner/settlement.mjs");
     const { verifyCells } = await import("../owner/cells.mjs");
     return run("modded", async flags => {
+      await verifySafeClicks(flags);
       await verifySmelt(flags);
       await verifySettlement(flags);
       await verifyDirected(flags);

@@ -719,6 +719,9 @@ public final class MenuTransfers {
         var visible = new BitSet(inventory.items.size());
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
+            // Inactive, identified views are never candidates for exact transfers. Their
+            // callbacks cannot grant write access, nor block the visible workstation.
+            if (!slot.isActive() && cellOf(slot, inventory) != null) continue;
             String issue = slotWriteIssue(slot, inventory, i);
             if (issue != null) return issue;
             if (ownerOf(slot, inventory) == SlotOwner.PLAYER && slot.isActive()) visible.set(slot.getContainerSlot());

@@ -2,6 +2,8 @@ package io.github.zhangshaozaici.geminiovo.interaction;
 
 import net.minecraft.world.Container;
 import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.FurnaceResultSlot;
+import net.minecraft.world.inventory.ResultSlot;
 import net.minecraft.world.inventory.Slot;
 import net.minecraftforge.items.IItemHandler;
 import net.minecraftforge.items.SlotItemHandler;
@@ -12,7 +14,7 @@ import javax.annotation.Nullable;
 
 /** A read path to a physical inventory cell. A custom writer cannot inherit that proof. */
 record SlotBinding(Container container, int index, boolean writable) {
-    private enum Route { INHERITED, CUSTOM_TAKE, READ_ONLY, UNKNOWN }
+    private enum Route { INHERITED, NATIVE_TAKE, RESULT, READ_ONLY, UNKNOWN }
 
     /** With opaque neighbours, neither a custom menu click nor an output callback is local by construction. */
     static boolean localPickup(AbstractContainerMenu menu, Slot slot) {
@@ -38,6 +40,7 @@ record SlotBinding(Container container, int index, boolean writable) {
         @Override protected Route computeValue(Class<?> type) {
             if (type == Slot.class || type == SlotItemHandler.class
                 || type == InvWrapper.class || type == PlayerMainInvWrapper.class) return Route.INHERITED;
+            if (type == FurnaceResultSlot.class || type == ResultSlot.class) return Route.NATIVE_TAKE;
             Route route = get(type.getSuperclass());
             if (route == Route.UNKNOWN) return route;
             try {
@@ -50,10 +53,16 @@ record SlotBinding(Container container, int index, boolean writable) {
                         case "set", "m_5852_", "setByPlayer", "m_269060_", "tryRemove", "m_150641_",
                              "safeTake", "m_150647_", "safeInsert", "m_150656_", "m_150659_",
                              "setStackInSlot", "extractItem", "insertItem" -> route = Route.READ_ONLY;
-                        case "remove", "m_6201_", "onTake", "m_142406_", "setChanged", "m_6654_" -> {
-                            if (route == Route.INHERITED) route = Route.CUSTOM_TAKE;
+                        case "remove", "m_6201_", "onTake", "m_142406_", "setChanged", "m_6654_",
+                             "checkTakeAchievements", "m_5845_" -> {
+                            if (route == Route.INHERITED) route = Route.NATIVE_TAKE;
                         }
                     }
+                }
+                if (route != Route.NATIVE_TAKE && route != Route.RESULT) return route;
+                if (!SlotCallbacks.forwardsToSlot(type)) return Route.READ_ONLY;
+                for (var method : type.getDeclaredMethods()) {
+                    if (method.getName().equals("onTake") || method.getName().equals("m_142406_")) return Route.RESULT;
                 }
                 return route;
             } catch (LinkageError | SecurityException unavailable) {
@@ -80,8 +89,13 @@ record SlotBinding(Container container, int index, boolean writable) {
         if (index < 0) return null;
         // Preserve direct external result slots' native take/XP callbacks. Neither
         // a player view nor a Forge wrapper can inherit this external-slot behavior.
-        boolean writable = route == Route.INHERITED || (route == Route.CUSTOM_TAKE
+        boolean writable = route == Route.INHERITED || (route == Route.NATIVE_TAKE
             && !(slot instanceof SlotItemHandler) && backing != inventory);
+        if (route == Route.RESULT && backing instanceof net.minecraft.world.level.block.entity.BlockEntity
+            && slot.getClass().getModule() == backing.getClass().getModule()) {
+            var result = slot.getItem();
+            writable = result.isEmpty() || !slot.mayPlace(result);
+        }
         if (slot instanceof SlotItemHandler wrapped) {
             // The Forge slot's container is a shared dummy. Only known zero-offset wrappers
             // preserve this index. A ranged/sided or supplied handler needs its own proof.
