@@ -28,7 +28,6 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
@@ -964,23 +963,12 @@ public final class WorldObservation {
         }
         ItemStack held = companion.getMainHandItem();
         List<MenuSlotObservation> slots = snapshotMenuSlots(menu, companion.getInventory(), companion, carried, held);
-        Map<Integer, Integer> dataSlots = readKnownMenuData(menu);
+        Map<Integer, Integer> dataSlots = MenuTransfers.captureKnownMenuData(menu);
         String progressKnown = progressKnownOf(dataSlots);
         return new MenuObservation(
             true, containerId, menuGeneration, openPos, carriedView, slots, dataSlots, progressKnown,
             menu.getClass().getName()
         );
-    }
-
-    private static Map<Integer, Integer> readKnownMenuData(AbstractContainerMenu menu) {
-        if (menu instanceof AbstractFurnaceMenu fm) {
-            Map<Integer, Integer> data = new LinkedHashMap<>(3);
-            data.put(0, fm.isLit() ? 1 : 0);
-            data.put(1, fm.getLitProgress());
-            data.put(2, fm.getBurnProgress());
-            return Map.copyOf(data);
-        }
-        return Map.of();
     }
 
     static String progressKnownOf(Map<Integer, Integer> dataSlots) {

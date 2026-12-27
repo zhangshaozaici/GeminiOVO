@@ -329,6 +329,7 @@ public final class ActionExecutor {
 
     public ActionExecutor(AccessPolicy accessPolicy, OperationJournal journal) {
         this.accessPolicy = accessPolicy;
+        if (accessPolicy != null) accessPolicy.addChangeListener(menuSession.controls()::invalidate);
         this.journal = journal;
         this.pathFollower.setAccessPolicy(accessPolicy);
         this.pathFollower.setSharedTickBudget(this.sharedTickBudget);
@@ -768,7 +769,7 @@ public final class ActionExecutor {
     }
 
     public static boolean isAtomicMenuOrCraftStepType(@Nullable String type) {
-        return "menu_click".equals(type) || "transfer_item".equals(type) || "craft".equals(type);
+        return "menu_click".equals(type) || "menu_button".equals(type) || "transfer_item".equals(type) || "craft".equals(type);
     }
 
     /**
@@ -1224,6 +1225,7 @@ public final class ActionExecutor {
             case "close_container" -> menuHandler.executeCloseContainer(companion);
             case "transfer_item" -> menuHandler.executeTransferItem(level, companion, step, currentTick);
             case "menu_click" -> menuHandler.executeMenuClick(level, companion, step, currentTick);
+            case "menu_button" -> menuHandler.executeMenuButton(level, companion, step, currentTick);
             case "break_block" -> worldHandler.executeBreakBlock(level, companion, step, currentTick);
             case "place_block" -> worldHandler.executePlaceBlock(level, companion, step, currentTick);
             case "use_block" -> worldHandler.executeBlockClick(level, companion, step, currentTick);

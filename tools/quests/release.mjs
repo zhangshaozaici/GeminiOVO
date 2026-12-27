@@ -53,7 +53,7 @@ export async function verifyReleaseServers(ctx) {
   const required = quests ? dependencies : ctx.mode === "tap" ?
     ["functionalstorage-1.20.1-1.2.13.jar", "titanium-1.20.1-3.8.34.jar"] : ctx.mode === "slots" ? ["ironfurnaces-1.20.1-4.1.8.jar"] : held ?
     ["Cucumber-1.20.1-7.0.16.jar", "MysticalAgriculture-1.20.1-7.0.23.jar"] : [];
-  const witness = ctx.mode === "supply" ? "Probe107" : teams ? "Probe112" : quests ? "Probe88" : ctx.mode === "slots" ? "Probe106" : "Probe103";
+  const witness = ctx.mode === "controls" ? "Probe123" : ctx.mode === "supply" ? "Probe107" : teams ? "Probe112" : quests ? "Probe88" : ctx.mode === "slots" ? "Probe106" : "Probe103";
   const prefix = witness.toUpperCase() + "=";
   const build = version("minecraft_version") + "-" + version("forge_version");
   const argsFile = "libraries/net/minecraftforge/forge/" + build + "/" + (win ? "win" : "unix") + "_args.txt";
@@ -147,7 +147,7 @@ export async function verifyReleaseServers(ctx) {
           if (name === "modded") {
             for (const file of required) await copyFile(path.join(source, "mods", file), path.join(mods, file));
           }
-          const probes = ctx.mode === "supply" ? "../owner/supply/" : ctx.mode === "slots" ? "../owner/slots/" : "../owner/";
+          const probes = ctx.mode === "controls" ? "../owner/controls/" : ctx.mode === "supply" ? "../owner/supply/" : ctx.mode === "slots" ? "../owner/slots/" : "../owner/";
           await compileWitness(folder, argsFile, version, fileURLToPath(new URL(probes, import.meta.url)), witness);
         }
         await writeFile(path.join(mods, jar), release);
@@ -232,6 +232,10 @@ export async function verifyReleaseServers(ctx) {
       await verifySupply(flags);
       await verifyBriefFeedback(flags);
     });
+  }
+  if (ctx.mode === "controls") {
+    const { verifyControls } = await import("../owner/controls.mjs");
+    return run("plain", verifyControls);
   }
   if (ctx.mode === "slots") {
     const { verifySlots } = await import("../owner/slots.mjs");
