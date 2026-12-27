@@ -2,6 +2,7 @@ package io.github.zhangshaozaici.geminiovo.interaction;
 
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
 import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
+import io.github.zhangshaozaici.geminiovo.model.BlockChange;
 import io.github.zhangshaozaici.geminiovo.model.BlockPosDto;
 import io.github.zhangshaozaici.geminiovo.protection.AccessPolicy;
 import net.minecraft.core.BlockPos;
@@ -46,7 +47,11 @@ public final class MenuTransfers {
 
     public enum OpenStatus { OPENED, NEEDS_ALIGNMENT, FAILED }
 
-    public record OpenResult(OpenStatus status, int containerId, int containerSlotCount, String detail) {
+    public record OpenResult(OpenStatus status, int containerId, long generation, String detail,
+                             @Nullable WorldInteractions.ActionResult input) {
+        private OpenResult(OpenStatus status, int containerId, long generation, String detail) {
+            this(status, containerId, generation, detail, null);
+        }
         public boolean ok() { return status == OpenStatus.OPENED; }
     }
 
@@ -555,7 +560,7 @@ public final class MenuTransfers {
         @Nullable BlockPosDto pos,
         @Nullable PacketEvidenceBus menuTracker
     ) {
-        if (level == null || companion == null || pos == null) {
+        if (level == null || companion == null || pos == null || menuTracker == null) {
             return new OpenResult(OpenStatus.FAILED, -1, 0, "Invalid container open arguments");
         }
         BlockPos mcPos = pos.toBlockPos();
@@ -578,14 +583,19 @@ public final class MenuTransfers {
         if (shouldRejectBothHandsOpen(hasMenuProvider, WorldInteractions.mayPlaceOrModifyAdjacent(companion.getItemInHand(openHand)))) {
             return new OpenResult(OpenStatus.FAILED, -1, 0, "Both hands could modify the container or an adjacent block");
         }
-        // Close any stale menu cleanly first
-        if (companion.containerMenu != companion.inventoryMenu) {
+        var previous = companion.containerMenu;
+        var held = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(openHand));
+        if (previous != companion.inventoryMenu) {
             companion.closeContainer();
-            if (menuTracker != null) {
-                menuTracker.onMenuClosed();
+            menuTracker.onMenuClosed();
+            if (companion.containerMenu != companion.inventoryMenu || !companion.inventoryMenu.getCarried().isEmpty()
+                || !held.equals(PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(openHand)))
+                || !level.hasChunkAt(mcPos) || !targetState.equals(level.getBlockState(mcPos))) {
+                return new OpenResult(OpenStatus.FAILED, -1, 0, "Menu, hand or target changed before opening");
             }
         }
 
+        String hand = openHand.name() + "/" + hit.getDirection().name() + "/" + held.itemId();
         boolean prevShift = companion.isShiftKeyDown();
         InteractionResult interactRes;
         try {
@@ -601,33 +611,40 @@ public final class MenuTransfers {
             }
         }
         WorldInteractions.swingAfterUse(companion, openHand, interactRes);
-        if (companion.containerMenu == companion.inventoryMenu) {
-            return new OpenResult(OpenStatus.FAILED, -1, 0,
-                "Block at " + pos.key() + " did not open a container menu (" + interactRes + ")");
+        var opened = companion.containerMenu;
+        boolean self = opened == companion.inventoryMenu;
+        if (self || opened == previous || opened.containerId <= 0 || companion.serverLevel() != level
+            || !level.hasChunkAt(mcPos) || !opened.stillValid(companion) || companion.containerMenu != opened) {
+            menuTracker.onMenuClosed();
+            boolean loaded = level.hasChunkAt(mcPos);
+            BlockChange change = loaded && !targetState.equals(level.getBlockState(mcPos))
+                ? BlockChange.capture(AccessPolicy.dimensionIdOf(level), pos, targetState, level.getBlockState(mcPos)) : null;
+            var after = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(openHand));
+            boolean handChanged = !held.equals(after);
+            String detail = (self ? "menu_not_opened " : "menu_unreadable ")
+                + (interactRes.consumesAction() ? "accepted " : "") + interactRes
+                + " " + hand + (change == null ? "" : " block_changed")
+                + (handChanged ? " hand_changed " + held.count() + "->" + after.itemId() + " x" + after.count()
+                    + " damage=" + held.damage() + "->" + after.damage() : "")
+                + (!self || held.count() == 0 ? "" : ". Inspect before retrying with empty_hand=true");
+            var status = !loaded ? WorldInteractions.Status.UNKNOWN_EFFECT : change != null || handChanged
+                ? WorldInteractions.Status.COMPLETED_ACTION : interactRes.consumesAction()
+                    ? WorldInteractions.Status.OK : WorldInteractions.Status.FAILED;
+            return new OpenResult(OpenStatus.FAILED, -1, 0, detail,
+                new WorldInteractions.ActionResult(status, detail, null, null, false, change));
         }
-        if (menuTracker != null) {
-            var opened = companion.containerMenu;
-            long generation = menuTracker.onMenuOpened(opened.containerId, pos, AccessPolicy.dimensionIdOf(level));
-            if (!menuTracker.matchesOpenMenu(opened, opened.containerId, generation)) {
-                if (opened.getCarried().isEmpty()) companion.closeContainer();
-                menuTracker.onMenuClosed();
-                return new OpenResult(OpenStatus.FAILED, -1, 0, "Failed to bind the newly opened menu");
-            }
+        long generation = menuTracker.onMenuOpened(opened.containerId, pos, AccessPolicy.dimensionIdOf(level));
+        if (!menuTracker.matchesOpenMenu(opened, opened.containerId, generation)) {
+            menuTracker.onMenuClosed();
+            return new OpenResult(OpenStatus.FAILED, -1, 0, "menu_unreadable after " + hand);
         }
-        companion.containerMenu.broadcastFullState();
-        int containerSlots = computeContainerSlotCount(companion.containerMenu, companion);
-        return new OpenResult(OpenStatus.OPENED, companion.containerMenu.containerId, containerSlots, "opened");
+        // Callers recheck authorization before inspecting slots or writing to the new window.
+        return new OpenResult(OpenStatus.OPENED, opened.containerId, generation,
+            "menu_opened id=" + opened.containerId + " generation=" + generation + " " + hand);
     }
 
     static boolean shouldRejectBothHandsOpen(boolean hasMenuProvider, boolean openHandMayModify) {
         return !hasMenuProvider && openHandMayModify;
-    }
-
-    private static boolean matchesItemId(@Nullable ItemStack stack, @Nullable String itemId) {
-        if (itemId == null || itemId.isBlank() || stack == null || stack.isEmpty()) {
-            return false;
-        }
-        return itemId.equals(PacketEvidenceBus.itemIdOf(stack));
     }
 
     public static boolean isPlayerInventorySlot(@Nullable Slot slot, @Nullable CompanionPlayer companion) {
@@ -1146,462 +1163,6 @@ public final class MenuTransfers {
             && expectedMenu.containerId == expectedContainerId;
     }
 
-    /**
-     * Executes genuine player slot clicks inside companion.containerMenu to take up to `requestedCount`
-     * items of `itemId` into companion's inventory, then invokes broadcastChanges() so the server
-     * emits genuine ClientboundContainerSetSlotPacket sync packets through CompanionConnection.
-     */
-    public static ClickExecutionResult executeTake(
-        CompanionPlayer companion,
-        @Nullable String itemId,
-        int requestedCount
-    ) {
-        return executeTransfer(companion, itemId, requestedCount, true, 0L, 0L, false, null);
-    }
-
-    public static ClickExecutionResult executeTake(
-        CompanionPlayer companion,
-        @Nullable String itemId,
-        int requestedCount,
-        @Nullable BooleanSupplier canContinueClick
-    ) {
-        return executeTransfer(companion, itemId, requestedCount, true, 0L, 0L, false, canContinueClick);
-    }
-
-    public static ClickExecutionResult executeTake(
-        CompanionPlayer companion,
-        @Nullable String itemId,
-        int requestedCount,
-        long expectedMenuGen,
-        long currentMenuGen,
-        boolean confirmAmbiguous,
-        @Nullable BooleanSupplier canContinueClick
-    ) {
-        return executeTransfer(companion, itemId, requestedCount, true, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinueClick);
-    }
-
-    public static ClickExecutionResult executePut(
-        CompanionPlayer companion,
-        @Nullable String itemId,
-        int requestedCount
-    ) {
-        return executeTransfer(companion, itemId, requestedCount, false, 0L, 0L, false, null);
-    }
-
-    public static ClickExecutionResult executePut(
-        CompanionPlayer companion,
-        @Nullable String itemId,
-        int requestedCount,
-        @Nullable BooleanSupplier canContinueClick
-    ) {
-        return executeTransfer(companion, itemId, requestedCount, false, 0L, 0L, false, canContinueClick);
-    }
-
-    public static ClickExecutionResult executePut(
-        CompanionPlayer companion,
-        @Nullable String itemId,
-        int requestedCount,
-        long expectedMenuGen,
-        long currentMenuGen,
-        boolean confirmAmbiguous,
-        @Nullable BooleanSupplier canContinueClick
-    ) {
-        return executeTransfer(companion, itemId, requestedCount, false, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinueClick);
-    }
-
-    private static ClickExecutionResult executeTransfer(
-        CompanionPlayer companion,
-        @Nullable String itemId,
-        int requestedCount,
-        boolean isTake,
-        long expectedMenuGen,
-        long currentMenuGen,
-        boolean confirmAmbiguous,
-        @Nullable BooleanSupplier canContinueClick
-    ) {
-        AbstractContainerMenu menu = companion.containerMenu;
-        if (menu == null || menu == companion.inventoryMenu) {
-            return new ClickExecutionResult(false, false, 0, "No container menu open", true, false, false);
-        }
-        int initialContainerId = menu.containerId;
-        int containerSlots = computeContainerSlotCount(menu, companion);
-        if (expectedMenuGen > 0L && expectedMenuGen != currentMenuGen) {
-            return new ClickExecutionResult(false, false, containerSlots,
-                "Menu generation mismatch (expected=" + expectedMenuGen + ", current=" + currentMenuGen + ")",
-                true, false, false);
-        }
-        boolean scopedConfirm = confirmAmbiguous && expectedMenuGen > 0L && expectedMenuGen == currentMenuGen;
-        if (containerSlots <= 0 && !scopedConfirm) {
-            String msg = "No container slots present in " + menu.getClass().getSimpleName();
-            return new ClickExecutionResult(false, false, containerSlots, msg, true, false, true);
-        }
-        if (itemId == null || itemId.isBlank()) {
-            return new ClickExecutionResult(false, false, containerSlots, "No concrete itemId specified for transfer", true, false, false);
-        }
-        if (!menu.getCarried().isEmpty()) {
-            return new ClickExecutionResult(false, false, containerSlots,
-                "Companion cursor is non-empty (" + PacketEvidenceBus.itemIdOf(menu.getCarried())
-                    + "x" + menu.getCarried().getCount() + "); inspect or place cursor item before transfer",
-                true, false, false);
-        }
-        int remaining = Math.max(0, requestedCount);
-        if (remaining == 0) {
-            ClickDiff satisfied = alreadySatisfiedDiff("Requested 0 items (already satisfied)");
-            return new ClickExecutionResult(false, false, containerSlots, satisfied.detail(), false, false, false, satisfied);
-        }
-
-        boolean srcIsPlayer = !isTake;
-        boolean dstIsPlayer = isTake;
-
-        TransferRoom room = transferRoom(companion, isTake, remaining, stack -> matchesItemId(stack, itemId));
-        if (room.available() <= 0) {
-            return new ClickExecutionResult(false, false, containerSlots,
-                isTake ? "Container has 0 matching pickupable items" : "Companion has 0 matching items to put");
-        }
-        if (room.movable() <= 0) {
-            return new ClickExecutionResult(false, false, containerSlots,
-                (isTake ? "Companion inventory has 0 free capacity for " : "Container has 0 free capacity for ") + itemId);
-        }
-
-        MenuSnapshot before = captureAllMenuSlotCounts(companion, currentMenuGen);
-        boolean anyClicked = false;
-        boolean abortedMid = false;
-        boolean menuReplaced = false;
-        String abortReason = "";
-        var usedSources = new HashSet<Cell>();
-
-        outer:
-        for (int srcSlot = 0; srcSlot < menu.slots.size() && remaining > 0; srcSlot++) {
-            if (!isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                menuReplaced = true;
-                if (!anyClicked) {
-                    MenuSnapshot replacedAfter = captureAllMenuSlotCounts(companion, -1L);
-                    ClickDiff replacedDiff = diffTransfer(before, replacedAfter, srcIsPlayer, itemId);
-                    return new ClickExecutionResult(false, false, replacedAfter.containerSlotCount(),
-                        replacedDiff.detail(), true, false, false, replacedDiff);
-                }
-                abortedMid = true;
-                abortReason = "Menu closed or replaced mid-transfer";
-                break outer;
-            }
-            Slot slot = menu.slots.get(srcSlot);
-            Cell cell = before.cells().get(srcSlot);
-            if (cell == null || (cell.backing() == companion.getInventory()) != srcIsPlayer) continue;
-            if (!slot.isActive() || !slot.mayPickup(companion) || !usedSources.add(cell)) continue;
-            ItemStack stack = slot.getItem();
-            if (!matchesItemId(stack, itemId)) {
-                continue;
-            }
-            int freeNow = computeFreeCapacityByRole(menu, companion, dstIsPlayer, stack);
-            if (freeNow <= 0) {
-                continue;
-            }
-
-            int stackCount = stack.getCount();
-            if ((stackCount <= remaining || freeNow <= remaining) && !hasInactiveSlot(menu)) {
-                MenuClickGateResult gate = checkMenuClickGate(
-                    companion, srcSlot, 0, ClickType.QUICK_MOVE, expectedMenuGen, currentMenuGen, confirmAmbiguous
-                );
-                if (!gate.allowed()) {
-                    if (!anyClicked) {
-                        return new ClickExecutionResult(false, false, containerSlots, gate.detail(), true, false, gate.ambiguousSlot());
-                    }
-                    abortedMid = true;
-                    abortReason = gate.detail();
-                    break outer;
-                }
-                if ((canContinueClick != null && !canContinueClick.getAsBoolean())
-                    || !isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                    if (!isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                        menuReplaced = true;
-                    }
-                    if (!anyClicked) {
-                        if (menuReplaced) {
-                            MenuSnapshot replacedAfter = captureAllMenuSlotCounts(companion, -1L);
-                            ClickDiff replacedDiff = diffTransfer(before, replacedAfter, srcIsPlayer, itemId);
-                            return new ClickExecutionResult(false, false, replacedAfter.containerSlotCount(),
-                                "Menu closed or replaced before issuing click (" + replacedDiff.detail() + ")",
-                                true, false, false, replacedDiff);
-                        }
-                        return new ClickExecutionResult(false, false, containerSlots,
-                            "Transfer revoked before issuing click", true, false);
-                    }
-                    abortedMid = true;
-                    abortReason = menuReplaced ? "Menu closed or replaced mid-transfer" : "Transfer revoked mid-operation";
-                    break outer;
-                }
-                int dstBeforeClick = countLiveMatchingByRole(menu, companion, dstIsPlayer, itemId);
-                menu.clicked(srcSlot, 0, ClickType.QUICK_MOVE, companion);
-                anyClicked = true;
-                if (!isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                    menuReplaced = true;
-                    abortedMid = true;
-                    abortReason = "Menu closed or replaced after QUICK_MOVE click";
-                    break outer;
-                }
-                if (srcSlot >= menu.slots.size()) {
-                    abortedMid = true;
-                    abortReason = "Menu slot layout changed after QUICK_MOVE click";
-                    break outer;
-                }
-                if (!menu.getCarried().isEmpty()) {
-                    abortedMid = true;
-                    abortReason = "Unexpected cursor item after QUICK_MOVE click";
-                    break outer;
-                }
-                ItemStack afterStack = menu.slots.get(srcSlot).getItem();
-                int afterCount = matchesItemId(afterStack, itemId) ? afterStack.getCount() : 0;
-                int srcLost = Math.max(0, stackCount - afterCount);
-                int dstGained = Math.max(0, countLiveMatchingByRole(menu, companion, dstIsPlayer, itemId) - dstBeforeClick);
-                int delta = Math.min(srcLost, dstGained);
-                remaining -= delta;
-            } else {
-                MenuClickGateResult srcGate = checkMenuClickGate(
-                    companion, srcSlot, 0, ClickType.PICKUP, expectedMenuGen, currentMenuGen, confirmAmbiguous
-                );
-                if (!srcGate.allowed()) {
-                    if (!anyClicked) {
-                        return new ClickExecutionResult(false, false, containerSlots, srcGate.detail(), true, false, srcGate.ambiguousSlot());
-                    }
-                    abortedMid = true;
-                    abortReason = srcGate.detail();
-                    break outer;
-                }
-                if ((canContinueClick != null && !canContinueClick.getAsBoolean())
-                    || !isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                    if (!isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                        menuReplaced = true;
-                    }
-                    if (!anyClicked) {
-                        if (menuReplaced) {
-                            MenuSnapshot replacedAfter = captureAllMenuSlotCounts(companion, -1L);
-                            ClickDiff replacedDiff = diffTransfer(before, replacedAfter, srcIsPlayer, itemId);
-                            return new ClickExecutionResult(false, false, replacedAfter.containerSlotCount(),
-                                "Menu closed or replaced before issuing click (" + replacedDiff.detail() + ")",
-                                true, false, false, replacedDiff);
-                        }
-                        return new ClickExecutionResult(false, false, containerSlots,
-                            "Transfer revoked before issuing click", true, false);
-                    }
-                    abortedMid = true;
-                    abortReason = menuReplaced ? "Menu closed or replaced mid-transfer" : "Transfer revoked mid-operation";
-                    break outer;
-                }
-                menu.clicked(srcSlot, 0, ClickType.PICKUP, companion);
-                anyClicked = true;
-                if (!isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                    menuReplaced = true;
-                    abortedMid = true;
-                    abortReason = "Menu closed or replaced after PICKUP click";
-                    break outer;
-                }
-                if (menu.getCarried().isEmpty()) {
-                    continue;
-                }
-                if (!matchesItemId(menu.getCarried(), itemId)) {
-                    abortedMid = true;
-                    abortReason = "Slot mismatch: cursor picked up " + PacketEvidenceBus.itemIdOf(menu.getCarried())
-                        + " instead of " + itemId;
-                    break outer;
-                }
-                while (remaining > 0 && !menu.getCarried().isEmpty()) {
-                    if (!isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                        menuReplaced = true;
-                        abortedMid = true;
-                        abortReason = "Menu closed or replaced mid-transfer";
-                        break;
-                    }
-                    if (canContinueClick != null && !canContinueClick.getAsBoolean()) {
-                        abortedMid = true;
-                        abortReason = "Transfer revoked mid-operation";
-                        break;
-                    }
-                    if (!matchesItemId(menu.getCarried(), itemId)) {
-                        abortedMid = true;
-                        abortReason = "Cursor item mismatch mid-transfer";
-                        break;
-                    }
-                    int targetSlot = findEligibleSlotByRole(menu, companion, dstIsPlayer, menu.getCarried());
-                    if (targetSlot < 0) {
-                        abortedMid = true;
-                        abortReason = "No eligible destination slot mid-transfer";
-                        break;
-                    }
-                    MenuClickGateResult dstGate = checkMenuClickGate(
-                        companion, targetSlot, 1, ClickType.PICKUP, expectedMenuGen, currentMenuGen, confirmAmbiguous
-                    );
-                    if (!dstGate.allowed()) {
-                        abortedMid = true;
-                        abortReason = dstGate.detail();
-                        break;
-                    }
-                    int carriedBefore = menu.getCarried().getCount();
-                    menu.clicked(targetSlot, 1, ClickType.PICKUP, companion);
-                    if (!isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                        menuReplaced = true;
-                        abortedMid = true;
-                        abortReason = "Menu closed or replaced after destination click";
-                        break;
-                    }
-                    int carriedAfter = menu.getCarried().isEmpty() ? 0 : menu.getCarried().getCount();
-                    int placed = Math.max(0, carriedBefore - carriedAfter);
-                    if (placed <= 0) {
-                        abortedMid = true;
-                        abortReason = "Destination slot " + targetSlot + " rejected cursor placement";
-                        break;
-                    }
-                    remaining -= placed;
-                }
-                if (abortedMid) {
-                    // Leave real cursor intact on stop, menu change, or slot mismatch; never issue extra follow-up clicks.
-                    break outer;
-                }
-                if (!menu.getCarried().isEmpty()) {
-                    boolean returnedCleanly = returnCarriedToSourceGuarded(
-                        companion, menu, initialContainerId, srcSlot, srcIsPlayer,
-                        expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinueClick
-                    );
-                    if (!returnedCleanly) {
-                        if (!isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                            menuReplaced = true;
-                            abortReason = "Menu closed or replaced while returning cursor remainder";
-                        } else {
-                            abortReason = "Interrupted while returning cursor remainder";
-                        }
-                        abortedMid = true;
-                        break outer;
-                    }
-                }
-            }
-        }
-
-        // Flush server-side container state and verify synchronously via unified BEFORE vs AFTER ClickDiff.
-        boolean sameWindow = !menuReplaced && isSameLiveExternalMenu(companion, menu, initialContainerId);
-        if (sameWindow) {
-            menu.broadcastChanges();
-        }
-        MenuSnapshot after = captureAllMenuSlotCounts(companion, sameWindow ? currentMenuGen : -1L);
-        ClickDiff diff = diffTransfer(before, after, srcIsPlayer, itemId);
-        boolean anyMoved = diff.isVerifiedChange();
-
-        if (diff.menuReplaced()) {
-            return new ClickExecutionResult(
-                anyClicked, false, after.containerSlotCount(),
-                (abortReason.isEmpty() ? "Menu closed or replaced mid-transfer" : abortReason) + " (" + diff.detail() + ")",
-                false, true, false, diff
-            );
-        }
-        if (abortedMid) {
-            return new ClickExecutionResult(
-                anyClicked, anyMoved, after.containerSlotCount(),
-                (abortReason.isEmpty() ? "Transfer revoked mid-operation" : abortReason) + " (" + diff.detail() + ")",
-                false, true, false, diff
-            );
-        }
-        return new ClickExecutionResult(
-            anyClicked,
-            anyMoved,
-            after.containerSlotCount(),
-            anyMoved
-                ? (isTake ? "Take verified (" + diff.detail() + ")" : "Put verified (" + diff.detail() + ")")
-                : (isTake ? "Take moved 0 items (" + diff.detail() + ")" : "Put moved 0 items (" + diff.detail() + ")"),
-            false,
-            false,
-            false,
-            diff
-        );
-    }
-
-    private static int countLiveMatchingByRole(
-        AbstractContainerMenu menu,
-        CompanionPlayer companion,
-        boolean wantPlayerSlots,
-        String itemId
-    ) {
-        int total = 0;
-        var seen = new HashSet<Cell>();
-        for (Slot slot : menu.slots) {
-            Cell cell = cellOf(slot, companion.getInventory());
-            if (cell == null || (cell.backing() == companion.getInventory()) != wantPlayerSlots || !seen.add(cell)) continue;
-            ItemStack st = slot.getItem();
-            if (matchesItemId(st, itemId)) {
-                total += st.getCount();
-            }
-        }
-        return total;
-    }
-
-    private static boolean returnCarriedToSourceGuarded(
-        CompanionPlayer companion,
-        AbstractContainerMenu menu,
-        int initialContainerId,
-        int srcSlot,
-        boolean wantPlayerSlots,
-        long expectedMenuGen,
-        long currentMenuGen,
-        boolean confirmAmbiguous,
-        @Nullable BooleanSupplier canContinueClick
-    ) {
-        if (menu.getCarried().isEmpty()) {
-            return true;
-        }
-        if (!isSameLiveExternalMenu(companion, menu, initialContainerId)
-            || (canContinueClick != null && !canContinueClick.getAsBoolean())) {
-            return false;
-        }
-        if (srcSlot >= 0 && srcSlot < menu.slots.size()) {
-            Slot slot = menu.slots.get(srcSlot);
-            ItemStack slotStack = slot.getItem();
-            ItemStack carried = menu.getCarried();
-            int slotCap = Math.min(carried.getMaxStackSize(), slotLimit(slot, carried));
-            if (slot.isActive() && isPlayerInventorySlot(slot, companion) == wantPlayerSlots
-                && slot.mayPlace(carried)
-                && (slotStack.isEmpty() || (ItemStack.isSameItemSameTags(slotStack, carried) && slotStack.getCount() < slotCap))) {
-                MenuClickGateResult gate = checkMenuClickGate(
-                    companion, srcSlot, 0, ClickType.PICKUP, expectedMenuGen, currentMenuGen, confirmAmbiguous
-                );
-                if (!gate.allowed()) {
-                    return false;
-                }
-                int beforeCount = carried.getCount();
-                menu.clicked(srcSlot, 0, ClickType.PICKUP, companion);
-                if (!isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                    return false;
-                }
-                int afterCount = menu.getCarried().isEmpty() ? 0 : menu.getCarried().getCount();
-                if (afterCount >= beforeCount) {
-                    return false;
-                }
-            }
-        }
-        for (int attempt = 0; attempt < menu.slots.size() && !menu.getCarried().isEmpty(); attempt++) {
-            if (!isSameLiveExternalMenu(companion, menu, initialContainerId)
-                || (canContinueClick != null && !canContinueClick.getAsBoolean())) {
-                return false;
-            }
-            int returnSlot = findEligibleSlotByRole(menu, companion, wantPlayerSlots, menu.getCarried());
-            if (returnSlot < 0) {
-                return false;
-            }
-            MenuClickGateResult gate = checkMenuClickGate(
-                companion, returnSlot, 0, ClickType.PICKUP, expectedMenuGen, currentMenuGen, confirmAmbiguous
-            );
-            if (!gate.allowed()) {
-                return false;
-            }
-            int beforeCount = menu.getCarried().getCount();
-            menu.clicked(returnSlot, 0, ClickType.PICKUP, companion);
-            if (!isSameLiveExternalMenu(companion, menu, initialContainerId)) {
-                return false;
-            }
-            int afterCount = menu.getCarried().isEmpty() ? 0 : menu.getCarried().getCount();
-            if (afterCount >= beforeCount) {
-                return false;
-            }
-        }
-        return menu.getCarried().isEmpty();
-    }
-
     public static int computeContainerSlotCount(@Nullable AbstractContainerMenu menu, @Nullable CompanionPlayer companion) {
         if (menu == null || companion == null) return 0;
         var external = new HashSet<Cell>();
@@ -1610,60 +1171,6 @@ public final class MenuTransfers {
             if (cell != null && cell.backing() != companion.getInventory()) external.add(cell);
         }
         return external.size();
-    }
-
-    public record TransferRoom(int available, int movable, String firstItem, int firstCount) {}
-
-    /** Simulate merges before using empty slots. A destination can only be promised once across all sources. */
-    public static TransferRoom transferRoom(CompanionPlayer companion, boolean take, int requested,
-                                             java.util.function.Predicate<ItemStack> matches) {
-        var menu = companion.containerMenu;
-        var inventory = companion.getInventory();
-        var destinations = new LinkedHashMap<Slot, Cell>();
-        var contents = new HashMap<Cell, ItemStack>();
-        var sources = new LinkedHashMap<Cell, Slot>();
-        for (var slot : menu.slots) {
-            Cell cell = cellOf(slot, inventory);
-            if (cell == null || !slot.isActive()) continue;
-            if ((cell.backing() == inventory) == take) {
-                destinations.put(slot, cell);
-                contents.computeIfAbsent(cell, ignored -> slot.getItem().copy());
-            } else if (slot.mayPickup(companion)) {
-                sources.putIfAbsent(cell, slot);
-            }
-        }
-        int available = 0;
-        int moved = 0;
-        String firstItem = "";
-        int firstCount = 0;
-        for (var slot : sources.values()) {
-            var sample = slot.getItem();
-            if (!matches.test(sample)) continue;
-            available += sample.getCount();
-            int left = Math.min(sample.getCount(), requested - moved);
-            int before = moved;
-            for (int pass = 0; pass < 2 && left > 0; pass++) {
-                for (var entry : destinations.entrySet()) {
-                    var stack = contents.get(entry.getValue());
-                    if (stack.isEmpty() != (pass == 1)) continue;
-                    var dest = entry.getKey();
-                    if (!stack.isEmpty() && !ItemStack.isSameItemSameTags(stack, sample) || !dest.mayPlace(sample)) continue;
-                    int limit = Math.min(sample.getMaxStackSize(), slotLimit(dest, sample));
-                    int n = Math.min(left, limit - stack.getCount());
-                    if (n <= 0) continue;
-                    contents.put(entry.getValue(), sample.copyWithCount(stack.getCount() + n));
-                    left -= n;
-                    moved += n;
-                    if (left == 0) break;
-                }
-            }
-            if (moved > before && firstCount == 0) {
-                firstItem = PacketEvidenceBus.itemIdOf(sample);
-                firstCount = moved - before;
-            }
-            if (moved == requested) break;
-        }
-        return new TransferRoom(available, moved, firstItem, firstCount);
     }
 
     public static int computeFreeCapacityByRole(
@@ -1686,32 +1193,6 @@ public final class MenuTransfers {
             }
         }
         return free.values().stream().mapToInt(Integer::intValue).sum();
-    }
-
-    private static int findEligibleSlotByRole(
-        AbstractContainerMenu menu,
-        CompanionPlayer companion,
-        boolean wantPlayerSlots,
-        ItemStack carried
-    ) {
-        for (int i = 0; i < menu.slots.size(); i++) {
-            Slot slot = menu.slots.get(i);
-            if (!slot.isActive() || ownerOf(slot, companion.getInventory()) != (wantPlayerSlots ? SlotOwner.PLAYER : SlotOwner.CONTAINER)) continue;
-            ItemStack st = slot.getItem();
-            int slotCap = Math.min(carried.getMaxStackSize(), slotLimit(slot, carried));
-            if (!st.isEmpty() && slot.mayPlace(carried)
-                && ItemStack.isSameItemSameTags(st, carried) && st.getCount() < slotCap) {
-                return i;
-            }
-        }
-        for (int i = 0; i < menu.slots.size(); i++) {
-            Slot slot = menu.slots.get(i);
-            if (!slot.isActive() || ownerOf(slot, companion.getInventory()) != (wantPlayerSlots ? SlotOwner.PLAYER : SlotOwner.CONTAINER)) continue;
-            if (slot.getItem().isEmpty() && slot.mayPlace(carried)) {
-                return i;
-            }
-        }
-        return -1;
     }
 
 }

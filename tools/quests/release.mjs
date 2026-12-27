@@ -36,7 +36,8 @@ async function compileWitness(dir, argsFile, version, folder, witness) {
   const settings = { cwd: dir, windowsHide: true, stdio: "inherit" };
   execFileSync(jdk("javac"), ["-cp", classes, "-proc:none", "-encoding", "UTF-8",
     "-d", "witness", path.join(folder, witness + ".java"),
-    ...(witness === "Probe106" ? [path.join(folder, "Cells116.java")] : []),
+    ...(witness === "Probe106" ? [path.join(folder, "Cells116.java"), path.join(folder, "Exact119.java")] : []),
+    ...(witness === "Probe117" ? [path.join(folder, "Hands122.java")] : []),
     ...(["Probe88", "Probe107", "Probe112"].includes(witness) ? [path.join(fixture, "Local.java")] : [])], settings);
   execFileSync(jdk("jar"), ["cf", "mods/" + witness.toLowerCase() + ".jar", "-C", "witness", "."], settings);
 }
@@ -246,7 +247,11 @@ export async function verifyReleaseServers(ctx) {
   }
   if (wrappers) {
     const { verifyWrappers } = await import("../owner/wrappers.mjs");
-    return run("modded", verifyWrappers);
+    const { verifyOpening } = await import("../owner/opening.mjs");
+    return run("modded", async flags => {
+      await verifyWrappers(flags);
+      await verifyOpening(flags);
+    });
   }
   if (ctx.mode === "controls") {
     const { verifyControls } = await import("../owner/controls.mjs");
@@ -254,8 +259,10 @@ export async function verifyReleaseServers(ctx) {
   }
   if (ctx.mode === "slots") {
     const { verifySlots } = await import("../owner/slots.mjs");
+    const { verifyExact } = await import("../owner/exact.mjs");
     const { verifyCells } = await import("../owner/cells.mjs");
     return run("modded", async flags => {
+      await verifyExact(flags);
       await verifyCells(flags);
       await verifySlots(flags);
     });

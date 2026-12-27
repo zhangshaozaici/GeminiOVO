@@ -9,6 +9,7 @@ import io.github.zhangshaozaici.geminiovo.evidence.PacketEvidenceBus;
 import io.github.zhangshaozaici.geminiovo.interaction.CraftingAndSmelting;
 import io.github.zhangshaozaici.geminiovo.interaction.EntityAndSurvivalInteractions;
 import io.github.zhangshaozaici.geminiovo.interaction.HarvestLoopPlanner;
+import io.github.zhangshaozaici.geminiovo.interaction.ExactTransfer;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuSession;
 import io.github.zhangshaozaici.geminiovo.interaction.TargetReachPolicy;
 import io.github.zhangshaozaici.geminiovo.interaction.WorldInteractions;
@@ -163,6 +164,7 @@ public final class ActionExecutor {
         int pendingAllocationIndex = 0;
         int allocationConfirmedTotal = 0;
         @Nullable TransferProgress transfer;
+        @Nullable ExactTransfer liveTransfer;
         int allocationRequestedTotal = 0;
         boolean allocationsInitialized = false;
         @Nullable String activeResolvedItemId = null;
@@ -189,6 +191,7 @@ public final class ActionExecutor {
             this.activeJobId = null;
             this.activeStep = null;
             this.transfer = null;
+            this.liveTransfer = null;
             this.activeOpId = null;
             this.stepDispatchedTick = -1L;
             this.actionIssued = false;
