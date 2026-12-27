@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.interaction;
 
 import io.github.zhangshaozaici.geminiovo.companion.CompanionPlayer;
+import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers.ItemVariantKey;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers.MenuSnapshot;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
@@ -18,6 +19,7 @@ public final class MenuTargets {
     private BitSet active;
     private MenuSnapshot expected;
     @Nullable private BitSet legacySlots;
+    @Nullable private ItemVariantKey[] legacyItems;
     @Nullable private String viewId;
 
     void clear() {
@@ -26,6 +28,7 @@ public final class MenuTargets {
         active = null;
         expected = null;
         legacySlots = null;
+        legacyItems = null;
         viewId = null;
     }
 
@@ -40,6 +43,8 @@ public final class MenuTargets {
         if (legacySlots == null) {
             legacySlots = new BitSet();
             legacySlots.set(0, sample.slots().size());
+            legacyItems = new ItemVariantKey[sample.slots().size()];
+            retainVariants(sample);
         }
         if (expected != null && !matches(player, sample)) {
             viewId = null;
@@ -65,7 +70,8 @@ public final class MenuTargets {
     }
 
     private boolean matches(CompanionPlayer player, MenuSnapshot sample) {
-        if (expected == null || menu != player.containerMenu || !expected.matchesMenuWindow(sample)
+        if (expected == null || menu != player.containerMenu || menu.slots.size() != slots.size()
+            || !expected.matchesMenuWindow(sample)
             || !expected.cells().equals(sample.cells()) || !expected.playerSlots().equals(sample.playerSlots())
             || !expected.slots().equals(sample.slots()) || expected.carriedDiffersFrom(sample)) return false;
         for (int i = 0; i < slots.size(); i++) {
@@ -85,14 +91,27 @@ public final class MenuTargets {
     }
 
     /** Preserve deliberate pickup/return sequences only across our own verified inputs. */
-    public void advance(CompanionPlayer player, MenuSnapshot before, MenuSnapshot after) {
-        if (expected == null) return;
+    public boolean advance(CompanionPlayer player, MenuSnapshot before, MenuSnapshot after) {
+        if (expected == null) return false;
         if (!matches(player, before) || !before.matchesMenuWindow(after)
             || !before.cells().equals(after.cells()) || !before.playerSlots().equals(after.playerSlots())) {
             invalidate();
-            return;
+            return false;
         }
+        retainVariants(after);
         expected = after;
         viewId = null;
+        return true;
+    }
+
+    // Keep the first occupied variant across an empty cursor round-trip. Even a
+    // verified swap does not authorize an earlier index-only input on the replacement.
+    private void retainVariants(MenuSnapshot sample) {
+        for (int i = legacySlots.nextSetBit(0); i >= 0; i = legacySlots.nextSetBit(i + 1)) {
+            var item = ItemVariantKey.of(sample.slots().get(i));
+            if (item.isAir()) continue;
+            if (legacyItems[i] == null) legacyItems[i] = item;
+            else if (!legacyItems[i].equals(item)) legacySlots.clear(i);
+        }
     }
 }

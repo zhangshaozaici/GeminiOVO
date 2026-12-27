@@ -13,9 +13,13 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.BeaconMenu;
+import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.inventory.DispenserMenu;
+import net.minecraft.world.inventory.HopperMenu;
 import net.minecraft.world.inventory.LecternMenu;
 import net.minecraft.world.inventory.LoomMenu;
+import net.minecraft.world.inventory.ResultSlot;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.inventory.StonecutterMenu;
 import net.minecraft.world.item.ItemStack;
@@ -59,6 +63,7 @@ public final class MenuTransfers {
     public enum ClickOutcome {
         ALREADY_SATISFIED,
         VERIFIED_CHANGE,
+        UNCONFIRMED,
         NO_EXPECTED_CHANGE,
         WAITING_DELAYED_RESULT,
         MENU_REPLACED
@@ -378,6 +383,11 @@ public final class MenuTransfers {
         );
     }
 
+    private static ClickDiff unconfirmedClick() {
+        return new ClickDiff(ClickOutcome.UNCONFIRMED, false, Map.of(), false, Map.of(),
+            0, 0, 0, 0, false, "Cannot verify the original menu, permissions or target after the click");
+    }
+
     public static ClickDiff diffClick(
         MenuSnapshot before,
         MenuSnapshot after,
@@ -386,6 +396,8 @@ public final class MenuTransfers {
         if (!before.matchesMenuWindow(after)) {
             return menuReplacedDiff(before, after);
         }
+        if (!before.cells().equals(after.cells()) || !before.playerSlots().equals(after.playerSlots()))
+            return unconfirmedClick();
         Map<Integer, PacketEvidenceBus.SlotItemSnapshot> changed = before.diffSlotsAgainst(after);
         boolean carriedChanged = before.carriedDiffersFrom(after);
         Map<Integer, Integer> changedData = before.diffDataSlotsAgainst(after);
@@ -597,6 +609,8 @@ public final class MenuTransfers {
         }
 
         String hand = openHand.name() + "/" + hit.getDirection().name() + "/" + held.itemId();
+        var beforeEntity = WorldInteractions.snapshotBlockEntityTag(level, mcPos);
+        long beforeInventory = WorldInteractions.snapshotInventoryFingerprint(companion);
         boolean prevShift = companion.isShiftKeyDown();
         InteractionResult interactRes;
         try {
@@ -614,34 +628,38 @@ public final class MenuTransfers {
         WorldInteractions.swingAfterUse(companion, openHand, interactRes);
         var opened = companion.containerMenu;
         boolean self = opened == companion.inventoryMenu;
-        if (self || opened == previous || opened.containerId <= 0 || companion.serverLevel() != level
-            || !level.hasChunkAt(mcPos) || !opened.stillValid(companion) || companion.containerMenu != opened) {
-            menuTracker.onMenuClosed();
-            boolean loaded = level.hasChunkAt(mcPos);
-            BlockChange change = loaded && !targetState.equals(level.getBlockState(mcPos))
-                ? BlockChange.capture(AccessPolicy.dimensionIdOf(level), pos, targetState, level.getBlockState(mcPos)) : null;
-            var after = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(openHand));
-            boolean handChanged = !held.equals(after);
-            String detail = (self ? "menu_not_opened " : "menu_unreadable ")
-                + (interactRes.consumesAction() ? "accepted " : "") + interactRes
-                + " " + hand + (change == null ? "" : " block_changed")
-                + (handChanged ? " hand_changed " + held.count() + "->" + after.itemId() + " x" + after.count()
-                    + " damage=" + held.damage() + "->" + after.damage() : "")
-                + (!self || held.count() == 0 ? "" : ". Inspect before retrying with empty_hand=true");
-            var status = !loaded ? WorldInteractions.Status.UNKNOWN_EFFECT : change != null || handChanged
-                ? WorldInteractions.Status.COMPLETED_ACTION : interactRes.consumesAction()
-                    ? WorldInteractions.Status.OK : WorldInteractions.Status.FAILED;
-            return new OpenResult(OpenStatus.FAILED, -1, 0, detail,
-                new WorldInteractions.ActionResult(status, detail, null, null, false, change));
+        boolean loaded = level.hasChunkAt(mcPos);
+        BlockChange change = loaded && !targetState.equals(level.getBlockState(mcPos))
+            ? BlockChange.capture(AccessPolicy.dimensionIdOf(level), pos, targetState, level.getBlockState(mcPos)) : null;
+        var after = PacketEvidenceBus.captureItemStack(-1, companion.getItemInHand(openHand));
+        // Keep serialized block data and inventory contents local. A valid window and a
+        // side effect of the same input are independent facts, recorded on one operation.
+        boolean entityChanged = loaded && !Objects.equals(beforeEntity, WorldInteractions.snapshotBlockEntityTag(level, mcPos));
+        boolean inventoryChanged = beforeInventory != WorldInteractions.snapshotInventoryFingerprint(companion);
+        boolean handChanged = !held.equals(after);
+        boolean changed = change != null || entityChanged || inventoryChanged || handChanged;
+        String changes = (change == null ? "" : " block_changed")
+            + (entityChanged ? " block_entity_changed" : "") + (inventoryChanged ? " inventory_changed" : "")
+            + (handChanged ? " hand_changed " + held.count() + "->" + after.itemId() + " x" + after.count()
+                + " damage=" + held.damage() + "->" + after.damage() : "");
+        if (!self && opened != previous && opened.containerId > 0 && companion.serverLevel() == level
+            && loaded && opened.stillValid(companion) && companion.containerMenu == opened) {
+            long generation = menuTracker.onMenuOpened(opened.containerId, pos, AccessPolicy.dimensionIdOf(level));
+            if (menuTracker.matchesOpenMenu(opened, opened.containerId, generation)) {
+                // Callers recheck authorization before inspecting slots or writing to the new window.
+                return new OpenResult(OpenStatus.OPENED, opened.containerId, generation,
+                    "menu_opened id=" + opened.containerId + " generation=" + generation + " " + hand + changes);
+            }
         }
-        long generation = menuTracker.onMenuOpened(opened.containerId, pos, AccessPolicy.dimensionIdOf(level));
-        if (!menuTracker.matchesOpenMenu(opened, opened.containerId, generation)) {
-            menuTracker.onMenuClosed();
-            return new OpenResult(OpenStatus.FAILED, -1, 0, "menu_unreadable after " + hand);
-        }
-        // Callers recheck authorization before inspecting slots or writing to the new window.
-        return new OpenResult(OpenStatus.OPENED, opened.containerId, generation,
-            "menu_opened id=" + opened.containerId + " generation=" + generation + " " + hand);
+        menuTracker.onMenuClosed();
+        String detail = (self ? "menu_not_opened " : "menu_unreadable ")
+            + (interactRes.consumesAction() ? "accepted " : "") + interactRes + " " + hand + changes
+            + (!self || held.count() == 0 ? "" : ". Inspect before retrying with empty_hand=true");
+        var status = !loaded ? WorldInteractions.Status.UNKNOWN_EFFECT : changed
+            ? WorldInteractions.Status.COMPLETED_ACTION : interactRes.consumesAction()
+                ? WorldInteractions.Status.OK : WorldInteractions.Status.FAILED;
+        return new OpenResult(OpenStatus.FAILED, -1, 0, detail,
+            new WorldInteractions.ActionResult(status, detail, null, null, false, change));
     }
 
     static boolean shouldRejectBothHandsOpen(boolean hasMenuProvider, boolean openHandMayModify) {
@@ -666,6 +684,7 @@ public final class MenuTransfers {
     public static String slotWriteIssue(Slot slot, Container inventory, int menuIndex) {
         SlotBinding binding = SlotBinding.resolve(slot, inventory);
         if (binding == null) return unknownOwner(menuIndex);
+        if (slot instanceof ResultSlot) return "Crafting preview in slot " + menuIndex + " requires a craft action.";
         if (!binding.writable()) return "Cannot verify the write path of slot " + menuIndex + ".";
         return null;
     }
@@ -696,6 +715,7 @@ public final class MenuTransfers {
     @Nullable
     public static String directedIssue(CompanionPlayer player, int from, int to, boolean take) {
         var menu = player.containerMenu;
+        if (!SlotBinding.nativeClick(menu)) return "Cannot bound custom menu input to the selected slots";
         boolean restricted = ownershipIssue(menu, player) != null;
         for (int index : List.of(from, to)) {
             if (index < 0 || index >= menu.slots.size()) return "Stale menu index " + index;
@@ -719,6 +739,12 @@ public final class MenuTransfers {
         var visible = new BitSet(inventory.items.size());
         for (int i = 0; i < menu.slots.size(); i++) {
             Slot slot = menu.slots.get(i);
+            // Inactive, identified views are never candidates for exact transfers. Their
+            // callbacks cannot grant write access, nor block the visible workstation.
+            if (!slot.isActive() && cellOf(slot, inventory) != null) continue;
+            // The vanilla preview identifies a crafting grid, never stored stock. Its
+            // presence is valid, while slotWriteIssue still blocks direct inputs to it.
+            if (slot.getClass() == ResultSlot.class && ownerOf(slot, inventory) == SlotOwner.CONTAINER) continue;
             String issue = slotWriteIssue(slot, inventory, i);
             if (issue != null) return issue;
             if (ownerOf(slot, inventory) == SlotOwner.PLAYER && slot.isActive()) visible.set(slot.getContainerSlot());
@@ -1022,6 +1048,8 @@ public final class MenuTransfers {
         ClickType type = clickType == null ? ClickType.PICKUP : clickType;
         String blocker = clickBlocker(companion, menu, slotIndex, type);
         if (blocker != null) return MenuClickGateResult.ambiguous(blocker);
+        if (!SlotBinding.nativeClick(menu, type == ClickType.PICKUP_ALL))
+            return MenuClickGateResult.ambiguous("Cannot verify custom menu input routing");
         if (type == ClickType.PICKUP && ownershipIssue(menu, companion) != null
             && !SlotBinding.localPickup(menu, menu.slots.get(slotIndex))) {
             return MenuClickGateResult.ambiguous("Cannot bound pickup effects to slot " + slotIndex);
@@ -1032,6 +1060,13 @@ public final class MenuTransfers {
             }
             String issue = ownershipIssue(menu, companion);
             if (issue != null) return MenuClickGateResult.ambiguous(issue);
+            Slot clicked = menu.slots.get(slotIndex);
+            if (type == ClickType.QUICK_MOVE && !knownShiftRoute(companion, !isPlayerInventorySlot(clicked, companion)))
+                return MenuClickGateResult.ambiguous("Cannot verify quick move destination");
+            if (type == ClickType.SWAP && !visibleSwap(companion, clicked, button))
+                return MenuClickGateResult.ambiguous("SWAP requires two visible, writable slots with room for both stacks");
+            if (type == ClickType.PICKUP_ALL && menu.slots.stream().anyMatch(slot -> !SlotBinding.localPickup(menu, slot)))
+                return MenuClickGateResult.ambiguous("Cannot verify all matching pickup routes");
         }
         if (!scopedConfirm) {
             String reason = layoutIssue(companion, menu, slotIndex, type,
@@ -1049,6 +1084,47 @@ public final class MenuTransfers {
             }
         }
         return MenuClickGateResult.allow();
+    }
+
+    // Native SWAP writes to the player's inventory directly. Excess can spill to a third slot or drop.
+    private static boolean visibleSwap(CompanionPlayer player, Slot clicked, int button) {
+        if (button > 8 && button != 40) return false;
+        var menu = player.containerMenu;
+        Slot other = null;
+        for (Slot slot : menu.slots) {
+            if (slot.getContainerSlot() != button || !isPlayerInventorySlot(slot, player)) continue;
+            if (other != null || !SlotBinding.localPickup(menu, slot)) return false;
+            other = slot;
+        }
+        return other != null && SlotBinding.localPickup(menu, clicked)
+            && acceptsSwap(clicked, other.getItem()) && acceptsSwap(other, clicked.getItem())
+            && (other.getItem().isEmpty() || other.mayPickup(player));
+    }
+
+    private static boolean acceptsSwap(Slot slot, ItemStack incoming) {
+        return incoming.isEmpty() || slot.mayPlace(incoming) && slotLimit(slot, incoming) >= incoming.getCount();
+    }
+
+    // A native storage menu's shift-click only visits the opposite partition. Require its
+    // actual slots to preserve that split and its destinations to use ordinary stack limits.
+    static boolean knownShiftRoute(CompanionPlayer player, boolean take) {
+        var menu = player.containerMenu;
+        int external;
+        if (menu.getClass() == ChestMenu.class) external = ((ChestMenu) menu).getRowCount() * 9;
+        else if (menu.getClass() == HopperMenu.class || menu.getClass() == DispenserMenu.class)
+            external = menu.slots.size() - player.getInventory().items.size();
+        else return false;
+        if (external <= 0 || menu.slots.size() != external + player.getInventory().items.size()) return false;
+        var seen = new HashSet<Cell>();
+        for (int i = 0; i < menu.slots.size(); i++) {
+            Slot slot = menu.slots.get(i);
+            Cell cell = cellOf(slot, player.getInventory());
+            if (cell == null || !slot.isActive() || !seen.add(cell)
+                || slotWriteIssue(slot, player.getInventory(), i) != null
+                || (cell.backing() == player.getInventory()) != (i >= external)
+                || (i >= external) == take && slot.getClass() != Slot.class) return false;
+        }
+        return true;
     }
 
     // Native multi-slot operations may visit inactive views even when the clicked view is active.
@@ -1069,7 +1145,7 @@ public final class MenuTransfers {
         long expectedMenuGen,
         long currentMenuGen,
         boolean confirmAmbiguous,
-        @Nullable BooleanSupplier canContinue,
+        BooleanSupplier authorized, BooleanSupplier stopped,
         MenuTargets targets, @Nullable String viewId
     ) {
         ClickType effectiveType = clickType == null ? ClickType.PICKUP : clickType;
@@ -1088,7 +1164,7 @@ public final class MenuTransfers {
         if (!gate.allowed()) {
             return new ClickExecutionResult(false, false, containerSlots, gate.detail(), true, false, false);
         }
-        if (canContinue != null && !canContinue.getAsBoolean()) {
+        if (!authorized.getAsBoolean() || stopped.getAsBoolean()) {
             return new ClickExecutionResult(false, false, containerSlots, "Menu click revoked before click", true, false, false);
         }
         int initialContainerId = menu.containerId;
@@ -1096,21 +1172,32 @@ public final class MenuTransfers {
         boolean alreadySatisfied = isSwapAlreadySatisfied(menu, companion, before, slotIndex, button, effectiveType);
         if (expectedMenuGen <= 0 || targets == null
             || !targets.acceptsClick(companion, before, viewId, slotIndex, effectiveType == ClickType.PICKUP)
-            || canContinue == null || !canContinue.getAsBoolean()) {
+            || !authorized.getAsBoolean() || stopped.getAsBoolean()) {
             return new ClickExecutionResult(false, false, containerSlots,
                 "Stale menu target or cursor. Observe the menu before clicking.", true, false, false);
         }
-        companion.forgetCursorReturn();
+        var cursor = menu.getCarried();
         menu.clicked(slotIndex, button, effectiveType, companion);
-        boolean sameWindow = isSameLiveExternalMenu(companion, menu, initialContainerId);
-        if (sameWindow) {
-            menu.broadcastChanges();
+        // Stop forbids another input, but it must not discard evidence from this one.
+        if (isSameLiveExternalMenu(companion, menu, initialContainerId)) menu.broadcastChanges();
+        if (!authorized.getAsBoolean()) {
+            companion.forgetCursorReturn();
+            targets.invalidate();
+            var unknown = unconfirmedClick();
+            return new ClickExecutionResult(true, false, containerSlots, unknown.detail(), false, false, false, unknown);
         }
-        MenuSnapshot after = captureAllMenuSlotCounts(companion, sameWindow ? currentMenuGen : -1L);
+        MenuSnapshot after = captureAllMenuSlotCounts(companion, currentMenuGen);
+        // A full stack can reject placement without touching the original cursor. A
+        // replacement, even if it looks identical, must not inherit that return claim.
+        if (cursor != menu.getCarried() || before.carriedDiffersFrom(after)) companion.forgetCursorReturn();
         ClickDiff diff = diffClick(before, after, alreadySatisfied);
-        if (diff.isVerifiedChange()) targets.advance(companion, before, after);
+        if (!authorized.getAsBoolean()
+            || !targets.acceptsClick(companion, before, viewId, slotIndex, effectiveType == ClickType.PICKUP)
+            || diff.isVerifiedChange() && !targets.advance(companion, before, after)) diff = unconfirmedClick();
+        if (!diff.reconciled()) targets.invalidate();
         String detail = switch (diff.outcome()) {
             case VERIFIED_CHANGE -> "Menu click verified: " + diff.detail();
+            case UNCONFIRMED -> diff.detail();
             case ALREADY_SATISFIED -> "Menu click already satisfied: " + diff.detail();
             case MENU_REPLACED -> "Menu click replaced/closed menu: " + diff.detail();
             default -> "Menu click caused no slot, cursor, or menu state change";

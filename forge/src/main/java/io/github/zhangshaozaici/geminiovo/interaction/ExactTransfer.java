@@ -6,7 +6,6 @@ import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers.ClickDiff;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers.ItemVariantKey;
 import io.github.zhangshaozaici.geminiovo.interaction.MenuTransfers.MenuSnapshot;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
@@ -19,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
@@ -86,21 +86,14 @@ public final class ExactTransfer {
                 available += slot.getItem().getCount();
             }
         }
-        // A scarce empty cell should not go to a one-item variant ahead of a matching full stack.
-        var stockByVariant = new HashMap<ItemVariantKey, Long>();
-        for (int source : sources) {
-            var stack = expected.slots().get(source);
-            stockByVariant.merge(ItemVariantKey.of(stack), (long) stack.count(), Long::sum);
-        }
-        if (stockByVariant.size() > 1) {
-            sources.sort(java.util.Comparator.<Integer>comparingLong(
-                i -> stockByVariant.get(ItemVariantKey.of(expected.slots().get(i)))).reversed());
-        }
-        boolean quick = sourceSlot < 0 && destinationSlot < 0 && knownShiftRoute(player);
+        var assigned = assignEmptyCells(player, sources, destinations, contents);
+        boolean quick = sourceSlot < 0 && destinationSlot < 0 && assigned.isEmpty()
+            && MenuTransfers.knownShiftRoute(player, take);
         if (take && quick) Collections.reverse(destinations);
         boolean splitBlocked = false;
         for (int source : sources) {
             Slot from = slots.get(source);
+            var variant = ItemVariantKey.of(expected.slots().get(source));
             ItemStack sample = from.getItem().copy();
             int stock = sample.getCount();
             if (stock <= 0 || stock > sample.getMaxStackSize()) {
@@ -116,6 +109,7 @@ public final class ExactTransfer {
                     Cell cell = expected.cells().get(dest);
                     ItemStack stored = contents.get(cell);
                     if (stored.isEmpty() != (pass == 1) || reserved.contains(cell)) continue;
+                    if (stored.isEmpty() && !variant.equals(assigned.getOrDefault(cell, variant))) continue;
                     Slot to = slots.get(dest);
                     if (!canMerge(player, to, stored, sample)) continue;
                     if (!to.mayPlace(sample)) continue;
@@ -138,7 +132,6 @@ public final class ExactTransfer {
                 if (amount < limit && left == 0) splitBlocked = true;
             }
             if (amount == 0) continue;
-            var variant = ItemVariantKey.of(expected.slots().get(source));
             int start = route.size();
             if (quick && amount == stock && targets.size() == 1) {
                 route.add(new Press(source, targets.get(0).index, source, 0, ClickType.QUICK_MOVE, -stock, stock, variant));
@@ -160,20 +153,51 @@ public final class ExactTransfer {
         }
     }
 
-    // Only a vanilla storage menu with its original partition has a known shift-click direction.
-    private boolean knownShiftRoute(CompanionPlayer player) {
-        if (menu.getClass() != ChestMenu.class) return false;
-        int external = ((ChestMenu) menu).getRowCount() * 9;
-        if (slots.size() != external + player.getInventory().items.size()) return false;
-        var seen = new HashSet<Cell>();
-        for (int i = 0; i < slots.size(); i++) {
-            Cell cell = expected.cells().get(i);
-            if (cell == null || !slots.get(i).isActive() || !seen.add(cell)
-                || MenuTransfers.slotWriteIssue(slots.get(i), player.getInventory(), i) != null
-                || expected.playerSlots().get(i) != (i >= external)
-                || (i >= external) == take && slots.get(i).getClass() != Slot.class) return false;
+    // Occupied cells are dedicated to one variant. Allocate each shared empty cell to
+    // the largest remaining amount it can actually hold, counting aliases only once.
+    private Map<Cell, ItemVariantKey> assignEmptyCells(CompanionPlayer player, List<Integer> sources,
+                                                       List<Integer> destinations, Map<Cell, ItemStack> contents) {
+        var needed = new LinkedHashMap<ItemVariantKey, Long>();
+        var samples = new HashMap<ItemVariantKey, ItemStack>();
+        for (int source : sources) {
+            var key = ItemVariantKey.of(expected.slots().get(source));
+            var stack = slots.get(source).getItem();
+            samples.putIfAbsent(key, stack);
+            needed.merge(key, (long) stack.getCount(), Long::sum);
         }
-        return true;
+        if (needed.size() < 2) return Map.of();
+        var merged = new HashSet<Cell>();
+        for (int dest : destinations) {
+            Cell cell = expected.cells().get(dest);
+            var stored = contents.get(cell);
+            var key = ItemVariantKey.of(expected.slots().get(dest));
+            var sample = samples.get(key);
+            var to = slots.get(dest);
+            if (sample != null && canMerge(player, to, stored, sample) && to.mayPlace(sample) && merged.add(cell))
+                needed.merge(key, -(long) Math.max(0, capacity(to, sample) - stored.getCount()), Long::sum);
+        }
+        var assigned = new HashMap<Cell, ItemVariantKey>();
+        for (int dest : destinations) {
+            Cell cell = expected.cells().get(dest);
+            if (!contents.get(cell).isEmpty() || assigned.containsKey(cell)) continue;
+            var to = slots.get(dest);
+            long largest = 0;
+            ItemVariantKey best = null;
+            for (var entry : needed.entrySet()) {
+                if (entry.getValue() <= largest) continue;
+                var sample = samples.get(entry.getKey());
+                long amount = Math.min(entry.getValue(), capacity(to, sample));
+                if (amount > largest && to.mayPlace(sample)) {
+                    best = entry.getKey();
+                    largest = amount;
+                }
+            }
+            if (best != null) {
+                assigned.put(cell, best);
+                needed.merge(best, -largest, Long::sum);
+            }
+        }
+        return assigned;
     }
 
     private record Target(int index, int free) {}
@@ -300,7 +324,8 @@ public final class ExactTransfer {
         Slot source = slots.get(press.source);
         if (!source.isActive() || MenuTransfers.slotWriteIssue(source, player.getInventory(), press.source) != null
             || MenuTransfers.clickBlocker(player, menu, press.slot, press.type) != null) return false;
-        if (press.type == ClickType.QUICK_MOVE && !knownShiftRoute(player)) return false;
+        if (!SlotBinding.nativeClick(menu)
+            || press.type == ClickType.QUICK_MOVE && !MenuTransfers.knownShiftRoute(player, take)) return false;
         if (press.sourceDelta < 0) return verifyPlacements(player, clicks, null);
         return fits(player, press.slot, menu.getCarried(), slots.get(press.slot).getItem(),
             press.sourceDelta + press.destDelta, press.button);

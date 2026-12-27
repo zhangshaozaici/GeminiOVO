@@ -275,7 +275,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         this.actionExecutor = new ActionExecutor(accessPolicy, operationJournal);
         this.idleDropPathFollower = actionExecutor.idleFollower();
         this.eventCursor = new EventCursor();
-        this.ownerRegistry.onIdentityChanged(() -> eventCursor.retireOwner(serverTickCount));
+        this.ownerRegistry.onIdentityChanged(() -> {
+            eventCursor.retireOwner(serverTickCount);
+            // The identity can be refreshed by an HTTP thread. Retire game-owned views on the server.
+            server.execute(this::invalidateMenuViews);
+        });
         this.actionControl = new ActionControl(
             ownerRegistry,
             accessPolicy,
@@ -2316,17 +2320,31 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             "carried", decisionStack(menu.getCarried()));
     }
 
+    private void invalidateMenuViews() {
+        var session = actionExecutor.getMenuSession();
+        session.controls().invalidate();
+        session.targets().invalidate();
+    }
+
+    private boolean menuReaderBound() {
+        ownerRegistry.reload();
+        if (running && stateLoaded && ownerRegistry.isBound()) return true;
+        invalidateMenuViews();
+        return false;
+    }
+
     private Map<String, Object> observeMenuList(@Nullable CompanionPlayer comp, ServerLevel target, MenuListQuery query) {
         var controls = actionExecutor.getMenuSession().controls();
+        if (!menuReaderBound()) return Map.of("source", query.source(), "state", "unreadable");
         if (comp == null || comp.isRemoved() || comp.serverLevel() != target
             || comp.containerMenu == null || comp.containerMenu == comp.inventoryMenu) {
-            controls.invalidate();
+            invalidateMenuViews();
             return Map.of("source", query.source(), "state", "unavailable");
         }
         if (!MenuSession.canInspectExternalMenu(comp.containerMenu, accessPolicy, target, actionExecutor.getOpenContainerPos(),
                 actionExecutor.getOpenContainerDimension(), actionExecutor.getOpenContainerMenuGen(), evidenceBus)
             || !comp.containerMenu.stillValid(comp)) {
-            controls.invalidate();
+            invalidateMenuViews();
             return Map.of("source", query.source(), "state", "unreadable");
         }
         return controls.list(comp, actionExecutor.syncMenuSession(comp, target), query, accessPolicy);
@@ -2514,6 +2532,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         }
 
         if ("menu".equals(scope)) {
+            if (!menuReaderBound()) {
+                out.put("menu", Map.of("slots", List.of(), "blocked_reason", "source_unreadable",
+                    "controls", Map.of("state", "unreadable")));
+                return out;
+            }
             ServerLevel compLevel = (comp != null && !comp.isRemoved()) ? comp.serverLevel() : null;
             String trackedDim = actionExecutor.getOpenContainerDimension();
             String openDim = trackedDim != null ? trackedDim : (compLevel != null ? AccessPolicy.dimensionIdOf(compLevel) : null);
@@ -3272,12 +3295,12 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         var receipt = snap.receipt();
         if (!snap.status().isSettled() || receipt == null) return null;
         var supply = receipt.supply();
-        boolean inspect = supply != null && ("cursor_pending".equals(supply.state()) || "interrupted".equals(supply.state()));
+        boolean inspect = supply != null && supply.needsMenuInspection();
         boolean pending = receipt.pendingUnknownCount() > 0;
         for (var op : receipt.operations()) {
             if (op.effects() != EffectsState.UNKNOWN) continue;
             switch (op.kind()) {
-                case "menu_button", "take", "put", "smelt_collect" -> inspect = true;
+                case "menu_button", "menu_click", "take", "put", "smelt_collect" -> inspect = true;
                 default -> pending = true;
             }
         }
