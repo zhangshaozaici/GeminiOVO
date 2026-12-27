@@ -1033,7 +1033,7 @@ public final class WorldActionHandler {
     }
 
     /** Prepare once, then recheck the target, permissions and actual hand before the next click. */
-    private TickOutcome prepareEmptyHand(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long tick) {
+    TickOutcome prepareEmptyHand(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long tick) {
         var inventory = companion.getInventory();
         int free = inventory.getFreeSlot();
         if (free < 0 || free >= 36) {
