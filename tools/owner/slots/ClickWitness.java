@@ -10,6 +10,7 @@ import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.inventory.ChestMenu;
 import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.item.ItemStack;
+import net.minecraftforge.event.ItemStackedOnOtherEvent;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.entity.player.PlayerInteractEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -19,16 +20,29 @@ import net.minecraftforge.fml.common.Mod;
 @Mod.EventBusSubscriber(modid = "probe106")
 public final class ClickWitness {
     private static boolean redirect;
+    private static boolean reorder;
 
     @SubscribeEvent
     public static void register(RegisterCommandsEvent event) {
         event.getDispatcher().register(LiteralArgumentBuilder.<CommandSourceStack>literal("probe106")
             .requires(c -> c.m_81373_() == null && c.m_6761_(4))
+            .then(LiteralArgumentBuilder.<CommandSourceStack>literal("reorder").executes(c -> {
+                reorder = true;
+                System.out.println("PROBE106={}");
+                return 1;
+            }))
             .then(LiteralArgumentBuilder.<CommandSourceStack>literal("redirect").executes(c -> {
                 redirect = true;
                 System.out.println("PROBE106={}");
                 return 1;
             })));
+    }
+
+    @SubscribeEvent
+    public static void pickup(ItemStackedOnOtherEvent event) {
+        if (!reorder) return;
+        reorder = false;
+        java.util.Collections.swap(event.getPlayer().f_36096_.f_38839_, 0, 1);
     }
 
     @SubscribeEvent

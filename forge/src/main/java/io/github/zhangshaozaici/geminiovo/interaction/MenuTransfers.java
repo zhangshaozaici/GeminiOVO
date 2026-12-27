@@ -62,6 +62,7 @@ public final class MenuTransfers {
     public enum ClickOutcome {
         ALREADY_SATISFIED,
         VERIFIED_CHANGE,
+        UNCONFIRMED,
         NO_EXPECTED_CHANGE,
         WAITING_DELAYED_RESULT,
         MENU_REPLACED
@@ -381,6 +382,11 @@ public final class MenuTransfers {
         );
     }
 
+    private static ClickDiff unconfirmedClick() {
+        return new ClickDiff(ClickOutcome.UNCONFIRMED, false, Map.of(), false, Map.of(),
+            0, 0, 0, 0, false, "Cannot verify the original menu, permissions or target after the click");
+    }
+
     public static ClickDiff diffClick(
         MenuSnapshot before,
         MenuSnapshot after,
@@ -389,6 +395,8 @@ public final class MenuTransfers {
         if (!before.matchesMenuWindow(after)) {
             return menuReplacedDiff(before, after);
         }
+        if (!before.cells().equals(after.cells()) || !before.playerSlots().equals(after.playerSlots()))
+            return unconfirmedClick();
         Map<Integer, PacketEvidenceBus.SlotItemSnapshot> changed = before.diffSlotsAgainst(after);
         boolean carriedChanged = before.carriedDiffersFrom(after);
         Map<Integer, Integer> changedData = before.diffDataSlotsAgainst(after);
@@ -1126,7 +1134,7 @@ public final class MenuTransfers {
         long expectedMenuGen,
         long currentMenuGen,
         boolean confirmAmbiguous,
-        @Nullable BooleanSupplier canContinue,
+        BooleanSupplier authorized, BooleanSupplier stopped,
         MenuTargets targets, @Nullable String viewId
     ) {
         ClickType effectiveType = clickType == null ? ClickType.PICKUP : clickType;
@@ -1145,7 +1153,7 @@ public final class MenuTransfers {
         if (!gate.allowed()) {
             return new ClickExecutionResult(false, false, containerSlots, gate.detail(), true, false, false);
         }
-        if (canContinue != null && !canContinue.getAsBoolean()) {
+        if (!authorized.getAsBoolean() || stopped.getAsBoolean()) {
             return new ClickExecutionResult(false, false, containerSlots, "Menu click revoked before click", true, false, false);
         }
         int initialContainerId = menu.containerId;
@@ -1153,21 +1161,28 @@ public final class MenuTransfers {
         boolean alreadySatisfied = isSwapAlreadySatisfied(menu, companion, before, slotIndex, button, effectiveType);
         if (expectedMenuGen <= 0 || targets == null
             || !targets.acceptsClick(companion, before, viewId, slotIndex, effectiveType == ClickType.PICKUP)
-            || canContinue == null || !canContinue.getAsBoolean()) {
+            || !authorized.getAsBoolean() || stopped.getAsBoolean()) {
             return new ClickExecutionResult(false, false, containerSlots,
                 "Stale menu target or cursor. Observe the menu before clicking.", true, false, false);
         }
         companion.forgetCursorReturn();
         menu.clicked(slotIndex, button, effectiveType, companion);
-        boolean sameWindow = isSameLiveExternalMenu(companion, menu, initialContainerId);
-        if (sameWindow) {
-            menu.broadcastChanges();
+        // Stop forbids another input, but it must not discard evidence from this one.
+        if (isSameLiveExternalMenu(companion, menu, initialContainerId)) menu.broadcastChanges();
+        if (!authorized.getAsBoolean()) {
+            targets.invalidate();
+            var unknown = unconfirmedClick();
+            return new ClickExecutionResult(true, false, containerSlots, unknown.detail(), false, false, false, unknown);
         }
-        MenuSnapshot after = captureAllMenuSlotCounts(companion, sameWindow ? currentMenuGen : -1L);
+        MenuSnapshot after = captureAllMenuSlotCounts(companion, currentMenuGen);
         ClickDiff diff = diffClick(before, after, alreadySatisfied);
-        if (diff.isVerifiedChange()) targets.advance(companion, before, after);
+        if (!authorized.getAsBoolean()
+            || !targets.acceptsClick(companion, before, viewId, slotIndex, effectiveType == ClickType.PICKUP)
+            || diff.isVerifiedChange() && !targets.advance(companion, before, after)) diff = unconfirmedClick();
+        if (!diff.reconciled()) targets.invalidate();
         String detail = switch (diff.outcome()) {
             case VERIFIED_CHANGE -> "Menu click verified: " + diff.detail();
+            case UNCONFIRMED -> diff.detail();
             case ALREADY_SATISFIED -> "Menu click already satisfied: " + diff.detail();
             case MENU_REPLACED -> "Menu click replaced/closed menu: " + diff.detail();
             default -> "Menu click caused no slot, cursor, or menu state change";

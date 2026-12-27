@@ -79,5 +79,28 @@ export async function verifySafeClicks({ call, consoleCmd, probe, check }) {
   assert.equal(mixed.supply.confirmed, 80);
   assert.equal(mixed.status, "completed", mixed.detail);
   check(true, "strict transfer reserves 30 merge spaces and the only empty cell for the other 50 tagged items");
+  await open();
+  const ordered = await menu();
+  await probe("reorder");
+  const reordered = await act(click(ordered));
+  assert.equal((await probe("pair")).cursor, 3);
+  assert.notEqual(reordered.status, "completed");
+  assert.equal(reordered.receipt.operations.at(-1).effects, "unknown");
+  assert.equal(reordered.next_action, "inspect_menu");
+  check(true, "reordering the same cells during a click invalidates the affected view");
+  await clear();
+  consoleCmd("setblock 0 -60 2 furnace");
+  consoleCmd("item replace block 0 -60 2 container.2 with iron_ingot 33");
+  assert.equal((await act({ type: "open_container", pos })).status, "completed");
+  const output = await menu();
+  await probe("replaceSource");
+  const changed = await act({ ...click(output), slot_index: 2 });
+  const actual = await probe("exact");
+  assert.deepEqual([actual.output, actual.bag, actual.cursor], [0, 32, 1]);
+  assert.notEqual(changed.status, "completed");
+  assert.equal(changed.receipt.operations.at(-1).effects, "unknown");
+  assert.equal(changed.next_action, "inspect_menu");
+  assert.equal((await call("plan_query", { job_id: changed.job_id, detail: "brief" })).next_action, "inspect_menu");
+  check(true, "a same-window remap during pickup leaves an unconfirmed click to inspect");
   await clear();
 }

@@ -70,7 +70,8 @@ public final class MenuTargets {
     }
 
     private boolean matches(CompanionPlayer player, MenuSnapshot sample) {
-        if (expected == null || menu != player.containerMenu || !expected.matchesMenuWindow(sample)
+        if (expected == null || menu != player.containerMenu || menu.slots.size() != slots.size()
+            || !expected.matchesMenuWindow(sample)
             || !expected.cells().equals(sample.cells()) || !expected.playerSlots().equals(sample.playerSlots())
             || !expected.slots().equals(sample.slots()) || expected.carriedDiffersFrom(sample)) return false;
         for (int i = 0; i < slots.size(); i++) {
@@ -90,16 +91,17 @@ public final class MenuTargets {
     }
 
     /** Preserve deliberate pickup/return sequences only across our own verified inputs. */
-    public void advance(CompanionPlayer player, MenuSnapshot before, MenuSnapshot after) {
-        if (expected == null) return;
+    public boolean advance(CompanionPlayer player, MenuSnapshot before, MenuSnapshot after) {
+        if (expected == null) return false;
         if (!matches(player, before) || !before.matchesMenuWindow(after)
             || !before.cells().equals(after.cells()) || !before.playerSlots().equals(after.playerSlots())) {
             invalidate();
-            return;
+            return false;
         }
         retainVariants(after);
         expected = after;
         viewId = null;
+        return true;
     }
 
     // Keep the first occupied variant across an empty cursor round-trip. Even a

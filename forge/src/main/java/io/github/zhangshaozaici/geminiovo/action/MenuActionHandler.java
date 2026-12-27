@@ -517,10 +517,14 @@ final class MenuActionHandler {
         if (!gate.allowed()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, gate.detail()));
         }
-        BooleanSupplier revoked = menuRevoked(level, companion, exec.openContainerPos, effectiveExpectedGen);
-        BooleanSupplier canContinue = () -> !revoked.getAsBoolean();
+        var window = companion.containerMenu;
+        var origin = exec.openContainerPos;
+        BooleanSupplier authorized = () -> companion.isAlive() && !companion.isRemoved()
+            && companion.containerMenu == window && window.stillValid(companion)
+            && exec.isOpenMenuAuthorizedForClick(level, companion, origin, effectiveExpectedGen);
         MenuTransfers.ClickExecutionResult clickRes = MenuTransfers.executeMenuClick(
-            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous, canContinue,
+            companion, slotIndex, button, clickType, expectedMenuGen, currentMenuGen, confirmAmbiguous,
+            authorized, exec.isStoppedSupplier,
             exec.menuSession.targets(), (String) step.rawExtras().get("slot_view_id")
         );
         if (clickRes.ambiguousSlot()) {
@@ -551,6 +555,10 @@ final class MenuActionHandler {
             case ALREADY_SATISFIED -> {
                 String opId = exec.recordOp("menu_click", EffectsState.NONE, 1, 0, clickRes.detail(), currentTick);
                 yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, clickRes.detail(), opId));
+            }
+            case UNCONFIRMED -> {
+                String opId = exec.recordOp("menu_click", EffectsState.UNKNOWN, 1, 0, clickRes.detail(), currentTick);
+                yield exec.finishStep(companion, new TickOutcome(StepExecutionStatus.FAILED, clickRes.detail(), opId));
             }
             case MENU_REPLACED -> {
                 if (external) {
