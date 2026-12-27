@@ -1260,7 +1260,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
         props.put("button", Map.of("oneOf", List.of(integer, Map.of("type", "string", "enum", ActionRegistry.BLOCK_BUTTONS)),
             "description", "use_block defaults to right. left taps once with main hand and needs break_budget for instant mining. menu_click uses an integer."));
         props.put("control", Map.of("type", "string", "enum", List.of("set_page"),
-            "description", "menu_button uses a named operation from menu.controls, never a numeric button ID."));
+            "description", "menu_click named control (alias menu_button) from menu.controls. Omit slot and button fields."));
         props.put("control_view_id", Map.of("type", "string", "description", "Copy menu.controls.control_view_id."));
         props.put("expected_menu_gen", Map.of("type", "integer", "description", "Copy menu.menu_generation."));
         props.put("page", Map.of("type", "integer", "minimum", 1, "description", "Target page for set_page (1-based)."));
@@ -4072,11 +4072,11 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             String id = o.has("id") && !o.get("id").isJsonNull() ? o.get("id").getAsString() : ("step_" + idx);
             String inputType = o.get("type").getAsString();
             String type = ActionRegistry.canonicalInputType(inputType);
-            if ("menu_button".equals(type)) {
+            boolean namedControl = "menu_click".equals(type) && ("menu_button".equals(inputType)
+                || o.has("control") || o.has("control_view_id") || o.has("page"));
+            if (namedControl) {
                 if (!Set.of("id", "type", "expected_menu_gen", "control", "control_view_id", "page").containsAll(o.keySet()))
                     throw new IllegalArgumentException("menu_button accepts named controls only, not slot clicks or raw button numbers");
-            } else if ("menu_click".equals(type) && (o.has("control") || o.has("control_view_id") || o.has("page"))) {
-                throw new IllegalArgumentException("Named menu controls require menu_button");
             }
             BlockPosDto targetPos = null;
             for (String field : List.of("pos", "target", "origin")) {
@@ -4122,7 +4122,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             String clickType = o.has("click_type") && !o.get("click_type").isJsonNull()
                 ? o.get("click_type").getAsString() : null;
             Long expectedMenuGen = null;
-            if ("menu_button".equals(type)) {
+            if (namedControl) {
                 expectedMenuGen = nonNegativeLong(o.get("expected_menu_gen"), "menu_button requires integer expected_menu_gen");
             } else if (o.has("expected_menu_gen") && !o.get("expected_menu_gen").isJsonNull()) {
                 expectedMenuGen = o.get("expected_menu_gen").getAsLong();
@@ -4164,7 +4164,7 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
             Boolean skipIfAir = optBoolPair(o, "skip_if_air", "skipIfAir");
             String onFail = optStringPair(o, "on_fail", "onFail");
             Boolean allowPlace = optBoolPair(o, "allow_place", "allowPlace");
-            if ("menu_button".equals(type)) {
+            if (namedControl) {
                 for (String key : List.of("control", "control_view_id")) {
                     JsonElement value = o.get(key);
                     if (value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString())
