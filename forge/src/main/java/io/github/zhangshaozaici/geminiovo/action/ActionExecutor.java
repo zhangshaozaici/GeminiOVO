@@ -333,6 +333,7 @@ public final class ActionExecutor {
     public ActionExecutor(AccessPolicy accessPolicy, OperationJournal journal) {
         this.accessPolicy = accessPolicy;
         if (accessPolicy != null) accessPolicy.addChangeListener(menuSession.controls()::invalidate);
+        if (accessPolicy != null) accessPolicy.addChangeListener(menuSession.targets()::invalidate);
         this.journal = journal;
         this.pathFollower.setAccessPolicy(accessPolicy);
         this.pathFollower.setSharedTickBudget(this.sharedTickBudget);

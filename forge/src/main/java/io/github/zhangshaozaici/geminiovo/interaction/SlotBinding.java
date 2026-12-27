@@ -1,6 +1,7 @@
 package io.github.zhangshaozaici.geminiovo.interaction;
 
 import net.minecraft.world.Container;
+import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.Slot;
 import net.minecraftforge.items.IItemHandler;
 import net.minecraftforge.items.SlotItemHandler;
@@ -12,6 +13,24 @@ import javax.annotation.Nullable;
 /** A read path to a physical inventory cell. A custom writer cannot inherit that proof. */
 record SlotBinding(Container container, int index, boolean writable) {
     private enum Route { INHERITED, CUSTOM_TAKE, READ_ONLY, UNKNOWN }
+
+    /** With opaque neighbours, neither a custom menu click nor an output callback is local by construction. */
+    static boolean localPickup(AbstractContainerMenu menu, Slot slot) {
+        if (ROUTES.get(slot.getClass()) != Route.INHERITED) return false;
+        try {
+            for (Class<?> type = menu.getClass(); type != AbstractContainerMenu.class; type = type.getSuperclass()) {
+                for (var method : type.getDeclaredMethods()) {
+                    switch (method.getName()) {
+                        case "clicked", "m_150399_", "getSlot", "m_38853_", "getCarried", "m_142621_",
+                             "setCarried", "m_142503_" -> { return false; }
+                    }
+                }
+            }
+            return true;
+        } catch (LinkageError | SecurityException unavailable) {
+            return false;
+        }
+    }
 
     // Only the method dispatch is stable per class. Never cache a handler, owner, or permission.
     // Vanilla names are Mojang names in development and SRG names in the release server.
