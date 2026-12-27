@@ -315,6 +315,16 @@ final class MenuActionHandler {
             }
             exec.stepState.liveTransfer = transfer;
         }
+        return advanceTransfer(level, companion, step, pos, transfer, dir, label, moved, currentTick);
+    }
+
+    private TickOutcome advanceTransfer(ServerLevel level, CompanionPlayer companion, PlanStepDto step, BlockPosDto pos,
+                                        ExactTransfer transfer, String dir, String label, int moved, long currentTick) {
+        var previous = exec.stepState.transfer;
+        int requestedCount = step.count() != null ? step.count() : 1;
+        int remaining = requestedCount - moved;
+        String curDim = AccessPolicy.dimensionIdOf(level);
+        long effectiveExpectedGen = transfer.generation();
         BooleanSupplier authorized = () -> companion.isAlive() && !companion.isRemoved()
             && exec.isOpenMenuAuthorizedForClick(level, companion, pos, effectiveExpectedGen);
         var click = transfer.next(companion, authorized, exec.isStoppedSupplier);
@@ -342,8 +352,13 @@ final class MenuActionHandler {
         if (click.finished()) {
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED, detail, op));
         }
-        exec.stepState.transfer = new ActionExecutor.TransferProgress(pos, curDim, exec.openContainerIsEntity,
-            moved, op, concrete);
+        if ("smelt_collect".equals(dir)) {
+            exec.stepState.smeltCollectedTotal = moved;
+            exec.stepState.smeltBaselineOutputCount -= click.delta();
+        } else {
+            exec.stepState.transfer = new ActionExecutor.TransferProgress(pos, curDim, exec.openContainerIsEntity,
+                moved, op, concrete);
+        }
         return new TickOutcome(StepExecutionStatus.IN_PROGRESS, detail, op);
     }
 
@@ -706,10 +721,7 @@ final class MenuActionHandler {
                 st.smeltWaitStartTick = currentTick;
                 st.actionIssued = true;
                 if (smeltLayout != null && preSnap != null) {
-                    return issueSmeltCollect(
-                        level, companion, step, smeltLayout, preSnap, requestedCount, allowPartial,
-                        prepared.menuGeneration(), currentTick
-                    );
+                    return issueSmeltCollect(level, companion, step, smeltLayout, prepared.menuGeneration(), currentTick);
                 }
                 return new TickOutcome(StepExecutionStatus.WAITING_FURNACE, "Furnace output already ready; collecting");
             }
@@ -843,6 +855,10 @@ final class MenuActionHandler {
             }
             return exec.denyMenuAccess(companion, "Furnace is no longer authorized");
         }
+        if (st.liveTransfer != null) {
+            return advanceTransfer(level, companion, step, st.activeSmeltPos, st.liveTransfer, "smelt_collect",
+                st.expectedSmeltOutputItemId, st.smeltCollectedTotal, currentTick);
+        }
         TickOutcome blocked = checkTransferSlots(companion);
         if (blocked != null) return blocked;
         CraftingAndSmelting.SmeltingLayout layout = resolveSmeltLayoutForCurrentWindow(companion, currentMenuGen, null);
@@ -862,7 +878,7 @@ final class MenuActionHandler {
             || (status.resultCount() > 0 && status.inputCount() == 0 && !status.isLit())
             || (status.resultCount() > 0 && waited >= st.smeltMaxWaitTicks);
         if (readyToCollect) {
-            return issueSmeltCollect(level, companion, step, layout, status, requestedCount, allowPartial, currentMenuGen, currentTick);
+            return issueSmeltCollect(level, companion, step, layout, currentMenuGen, currentTick);
         }
         // An empty fuel slot can mean the machine has just consumed the fuel. Only refill on known burnout.
         if (status.progressKnown() && layout.fuelSlot() >= 0 && status.inputCount() > 0
@@ -873,7 +889,7 @@ final class MenuActionHandler {
                 return new TickOutcome(StepExecutionStatus.IN_PROGRESS, "Furnace needs fuel refill");
             }
             if (status.resultCount() > 0) {
-                return issueSmeltCollect(level, companion, step, layout, status, requestedCount, allowPartial, currentMenuGen, currentTick);
+                return issueSmeltCollect(level, companion, step, layout, currentMenuGen, currentTick);
             }
             return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
                 "Furnace ran out of fuel before producing output"));
@@ -889,66 +905,27 @@ final class MenuActionHandler {
         return new TickOutcome(StepExecutionStatus.WAITING_FURNACE, progressDetail);
     }
 
-    private TickOutcome issueSmeltCollect(
-        ServerLevel level,
-        CompanionPlayer companion,
-        PlanStepDto step,
-        CraftingAndSmelting.SmeltingLayout layout,
-        CraftingAndSmelting.FurnaceStatusSnapshot status,
-        int requestedCount,
-        boolean allowPartial,
-        long currentMenuGen,
-        long currentTick
-    ) {
+    private TickOutcome issueSmeltCollect(ServerLevel level, CompanionPlayer companion, PlanStepDto step,
+                                           CraftingAndSmelting.SmeltingLayout layout, long generation, long tick) {
         StepExecutionState st = exec.stepState;
-        int remainingNeeded = Math.max(0, st.activeSmeltRequestedCount - st.smeltCollectedTotal);
-        if (remainingNeeded <= 0) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED,
-                "Collected " + st.smeltCollectedTotal + " smelted item(s)"));
+        int remaining = st.activeSmeltRequestedCount - st.smeltCollectedTotal;
+        String item = st.expectedSmeltOutputItemId;
+        // Only the identified output is a source. Never shift-click a workstation or put a surplus in its inputs.
+        var transfer = ExactTransfer.plan(companion, true, remaining, PlanEngine.shouldAllowPartial(step),
+            stack -> ActionExecutor.outputMatchesExpected(PacketEvidenceBus.itemIdOf(stack), item),
+            layout.outputSlot(), -1, generation);
+        if (transfer.movable() == 0) {
+            String reason = transfer.reason();
+            exec.journal.recordSupply(st.activeJobId, new SupplyProgress(step.id(), "smelt_collect", item,
+                st.activeSmeltRequestedCount, st.smeltCollectedTotal, reason, item));
+            String op = exec.recordOp("smelt_collect", EffectsState.NONE, remaining, 0, reason, tick, item);
+            return exec.finishStep(companion, new TickOutcome("source_short".equals(reason) || "capacity_short".equals(reason)
+                ? StepExecutionStatus.INSUFFICIENT_STOCK : StepExecutionStatus.FAILED, "Cannot collect furnace output: " + reason, op));
         }
-        AbstractContainerMenu menu = companion.containerMenu;
-        ItemStack resultStack = menu.slots.get(layout.outputSlot()).getItem();
-        if (resultStack.isEmpty()) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK, "Furnace output slot is empty"));
-        }
-        int freeCap = MenuTransfers.computeFreeCapacityByRole(menu, companion, true, resultStack);
-        if (freeCap <= 0) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
-                "Companion inventory has 0 free capacity for " + status.resultItemId()));
-        }
-        long expectedCollectGen = (!st.smeltReopenedAfterPreemption && step.expectedMenuGen() != null)
-            ? step.expectedMenuGen() : 0L;
-        CraftingAndSmelting.MenuDeltaExecutionResult collect = CraftingAndSmelting.executeSmeltCollectClick(
-            level, companion, exec.accessPolicy, st.activeSmeltPos,
-            expectedCollectGen,
-            currentMenuGen, st.expectedSmeltOutputItemId, remainingNeeded,
-            menuRevoked(level, companion, st.activeSmeltPos, currentMenuGen)
-        );
-        if (collect.status() == CraftingAndSmelting.ResultStatus.NO_OP) {
-            String opId = exec.recordOp("smelt_collect", EffectsState.NONE, requestedCount, 0, collect.detail(), currentTick);
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK, collect.detail(), opId));
-        }
-        if (collect.status() != CraftingAndSmelting.ResultStatus.ISSUED) {
-            boolean mutated = !collect.changedSlots().isEmpty() || collect.carriedChanged();
-            if (collect.status() == CraftingAndSmelting.ResultStatus.FAILED
-                && (companion.containerMenu == companion.inventoryMenu
-                    || !exec.isOpenMenuAuthorizedForClick(level, companion, st.activeSmeltPos, currentMenuGen))) {
-                clearStaleExternalMenuTracking(companion, level);
-            }
-            String opId = exec.recordOp("smelt_collect", mutated ? EffectsState.UNKNOWN : EffectsState.NONE,
-                requestedCount, 0, collect.detail(), currentTick);
-            return exec.finishStep(companion, new TickOutcome(ActionExecutor.mapCraftStatus(collect.status()), collect.detail(), opId));
-        }
-        int collected = Math.max(0, Math.min(remainingNeeded, collect.expectedOutputCount()));
-        st.smeltCollectedTotal += collected;
-        String opId = exec.recordOp("smelt_collect", collected > 0 ? EffectsState.CONFIRMED : EffectsState.NONE,
-            requestedCount, collected, collect.detail(), currentTick);
-        if (st.smeltCollectedTotal <= 0 || (!allowPartial && st.smeltCollectedTotal < requestedCount)) {
-            return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.INSUFFICIENT_STOCK,
-                "Smelted only " + st.smeltCollectedTotal + "/" + requestedCount, opId));
-        }
-        return exec.finishStep(companion, new TickOutcome(StepExecutionStatus.SUCCEEDED,
-            "Collected " + st.smeltCollectedTotal + " smelted item(s)", opId));
+        st.liveTransfer = transfer;
+        st.smeltBaselineOutputCount = companion.containerMenu.slots.get(layout.outputSlot()).getItem().getCount();
+        return advanceTransfer(level, companion, step, st.activeSmeltPos, transfer, "smelt_collect", item,
+            st.smeltCollectedTotal, tick);
     }
 
     TickOutcome executeDropItem(ServerLevel level, CompanionPlayer companion, PlanStepDto step, long currentTick) {

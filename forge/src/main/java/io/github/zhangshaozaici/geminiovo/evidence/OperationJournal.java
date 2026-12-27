@@ -157,7 +157,7 @@ public final class OperationJournal {
         int delivered = 0;
         int deficit = 0;
         switch (normKind) {
-            case "take" -> {
+            case "take", "smelt_collect" -> {
                 taken = safeConf;
                 deficit = Math.max(0, safeReq - safeConf);
             }
