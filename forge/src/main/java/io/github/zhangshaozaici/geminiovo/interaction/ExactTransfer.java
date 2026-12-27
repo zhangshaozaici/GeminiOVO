@@ -17,6 +17,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
 
@@ -81,6 +82,16 @@ public final class ExactTransfer {
                 available += slot.getItem().getCount();
             }
         }
+        // A scarce empty cell should not go to a one-item variant ahead of a matching full stack.
+        var stockByVariant = new HashMap<ItemVariantKey, Long>();
+        for (int source : sources) {
+            var stack = expected.slots().get(source);
+            stockByVariant.merge(ItemVariantKey.of(stack), (long) stack.count(), Long::sum);
+        }
+        if (stockByVariant.size() > 1) {
+            sources.sort(java.util.Comparator.<Integer>comparingLong(
+                i -> stockByVariant.get(ItemVariantKey.of(expected.slots().get(i)))).reversed());
+        }
         boolean quick = sourceSlot < 0 && destinationSlot < 0 && knownShiftRoute(player);
         if (take && quick) Collections.reverse(destinations);
         boolean splitBlocked = false;
@@ -120,24 +131,22 @@ public final class ExactTransfer {
                 int rest = stock;
                 while (stock - rest / 2 <= limit) rest /= 2;
                 amount = stock - rest;
-                if (amount < limit) splitBlocked = true;
+                if (amount < limit && left == 0) splitBlocked = true;
             }
             if (amount == 0) continue;
             var variant = ItemVariantKey.of(expected.slots().get(source));
+            int start = route.size();
             if (quick && amount == stock && targets.size() == 1) {
                 route.add(new Press(source, targets.get(0).index, source, 0, ClickType.QUICK_MOVE, -stock, stock, variant));
             } else {
                 split(source, variant, stock, amount, targets);
             }
-            movable += amount;
-            int remaining = amount;
-            for (Target t : targets) {
-                var cell = expected.cells().get(t.index);
-                int added = Math.min(remaining, t.free);
-                contents.put(cell, sample.copyWithCount(contents.get(cell).getCount() + added));
-                remaining -= added;
-                if (remaining == 0) break;
+            if (!verifyPlacements(player, start, contents)) {
+                route.subList(start, route.size()).clear();
+                splitBlocked = true;
+                continue;
             }
+            movable += amount;
             if (movable == requested) return;
         }
         reason = available < requested ? "source_short" : splitBlocked ? "cannot_split" : "capacity_short";
@@ -157,7 +166,8 @@ public final class ExactTransfer {
             Cell cell = expected.cells().get(i);
             if (cell == null || !slots.get(i).isActive() || !seen.add(cell)
                 || MenuTransfers.slotWriteIssue(slots.get(i), player.getInventory(), i) != null
-                || expected.playerSlots().get(i) != (i >= external)) return false;
+                || expected.playerSlots().get(i) != (i >= external)
+                || (i >= external) == take && slots.get(i).getClass() != Slot.class) return false;
         }
         return true;
     }
@@ -245,18 +255,47 @@ public final class ExactTransfer {
     private boolean eligible(CompanionPlayer player, Press press) {
         Slot source = slots.get(press.source);
         if (!source.isActive() || MenuTransfers.slotWriteIssue(source, player.getInventory(), press.source) != null
-            || !MenuTransfers.checkMenuClickGate(player, press.slot, press.button, press.type, generation(),
-                generation(), true).allowed()) return false;
-        if (press.sourceDelta < 0 && !source.mayPickup(player)) return false;
+            || MenuTransfers.clickBlocker(player, menu, press.slot, press.type) != null) return false;
         if (press.type == ClickType.QUICK_MOVE && !knownShiftRoute(player)) return false;
-        if (press.sourceDelta < 0 && press.dest < 0) return true;
-        ItemStack sample = press.type == ClickType.QUICK_MOVE ? source.getItem() : menu.getCarried();
-        Slot target = press.dest < 0 ? source : slots.get(press.dest);
-        ItemStack stored = target.getItem();
-        int count = press.dest < 0 ? press.sourceDelta : press.destDelta;
-        return target.isActive() && !sample.isEmpty() && target.mayPlace(sample)
+        if (press.sourceDelta < 0) return verifyPlacements(player, clicks, null);
+        return fits(player, press.slot, menu.getCarried(), slots.get(press.slot).getItem(),
+            press.sourceDelta + press.destDelta, press.button);
+    }
+
+    // Dry-run all deposits from one source, with each actual cursor size. At execution time check
+    // the path to the next empty cursor again, including the receiving slots, before taking anything.
+    private boolean verifyPlacements(CompanionPlayer player, int start, @Nullable Map<Cell, ItemStack> contents) {
+        ItemStack sample = slots.get(route.get(start).source).getItem();
+        int stock = sample.getCount();
+        int held = 0;
+        var deposits = new HashMap<Cell, ItemStack>();
+        for (int i = start; i < route.size(); i++) {
+            Press press = route.get(i);
+            if (press.sourceDelta > 0 && !fits(player, press.source, sample.copyWithCount(held),
+                sample.copyWithCount(stock), press.sourceDelta, press.button)) return false;
+            stock += press.sourceDelta;
+            held -= press.sourceDelta;
+            if (press.destDelta > 0) {
+                Cell cell = expected.cells().get(press.dest);
+                ItemStack stored = deposits.get(cell);
+                if (stored == null) stored = contents == null ? slots.get(press.dest).getItem() : contents.get(cell);
+                if (!fits(player, press.dest, sample.copyWithCount(held), stored, press.destDelta, press.button)) return false;
+                deposits.put(cell, sample.copyWithCount(stored.getCount() + press.destDelta));
+                held -= press.destDelta;
+            }
+            if (contents == null && held == 0) return true;
+        }
+        if (held != 0) return false;
+        if (contents != null) contents.putAll(deposits);
+        return true;
+    }
+
+    private boolean fits(CompanionPlayer player, int index, ItemStack sample, ItemStack stored, int count, int button) {
+        Slot target = slots.get(index);
+        return target.isActive() && !sample.isEmpty() && MenuTransfers.slotWriteIssue(target, player.getInventory(), index) == null
+            && target.mayPlace(sample)
             && (stored.isEmpty() || target.mayPickup(player) && ItemStack.isSameItemSameTags(stored, sample))
-            && capacity(target, sample) - stored.getCount() >= count;
+            && Math.min(capacity(target, sample) - stored.getCount(), button == 1 ? 1 : sample.getCount()) == count;
     }
 
     private static boolean asPlanned(Press press, MenuSnapshot before, MenuSnapshot after, ClickDiff diff) {
