@@ -2479,6 +2479,8 @@ public final class ServerRuntime implements LocalMcpEndpoint.ToolDispatcher, Com
                 Map<String, Object> sm = new LinkedHashMap<>();
                 sm.put("index", sl.index());
                 sm.put("owner_kind", sl.ownerKind());
+                sm.put("active", sl.active());
+                if (sl.aliasOf() != null) sm.put("alias_of", sl.aliasOf());
                 sm.put("item", sl.item() == null ? null : itemToMap(sl.item()));
                 sm.put("max_stack_size", sl.maxStackSize());
                 sm.put("max_stack", sl.maxStack());
